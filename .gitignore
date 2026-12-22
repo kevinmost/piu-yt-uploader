@@ -1,0 +1,9 @@
+# Local config and secrets
+config.json
+.env
+data/
+
+# Built binaries
+/piu-yt-uploader
+/piu-yt-uploader.exe
+/dist/

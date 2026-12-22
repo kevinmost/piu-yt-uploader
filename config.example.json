@@ -1,0 +1,14 @@
+{
+  "listen_addr": "127.0.0.1:8080",
+  "public_base_url": "https://piu-yt.kevinmost.com",
+  "data_dir": "./data",
+  "obs_ws_url": "ws://127.0.0.1:4455",
+  "obs_save_timeout_sec": 30,
+  "max_duration_sec": 895,
+  "ffmpeg_path": "ffmpeg",
+  "ffprobe_path": "ffprobe",
+  "upload_workers": 2,
+  "title_prefix": "PIU Replay",
+  "session_ttl_days": 90,
+  "github_repo": "kevinmost/piu-yt-uploader"
+}
