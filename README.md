@@ -33,7 +33,7 @@ Windows OBS PC (piu-yt-agent.exe)
 
 ## Features
 
-- **Simple browser deployment:** Stand up a site in minutes using the hosted web installer ([`cmd/installer`](cmd/installer)), a hermetic `mise` + `gcloud` local deploy, or the optional Cloud Run Button—then finish Google OAuth in a single pass with your exact callback URL already printed.
+- **Simple browser deployment:** Stand up a site in minutes using the hosted web installer ([`cmd/installer`](cmd/installer)) or a hermetic `mise` + `gcloud` local deploy—then finish Google OAuth in a single pass with your exact callback URL already printed.
 - **Multi-cab with granular allowlists:** Manage `allowed_emails`, `trigger_emails`, and `admin_emails` per cabinet in the in-app **Admin** tab or directly in **Firestore Studio** (`cabs/<cab-id>`).
 - **Admin live health dashboard:** Inspect daemon online status, agent version, OBS WebSocket connection, Replay Buffer state, and 48-hour replay count in real time—plus run a live **Test Trigger OBS Save** check right from each cab card.
 - **Fast mobile previews:** Each saved replay generates an end-of-clip JPEG thumbnail (results screen / player) and a ~1 MB silent 480p 30× time-lapse of the last 5 minutes so players can find their run quickly on cellular data.
@@ -115,12 +115,6 @@ export GOOGLE_OAUTH_JSON="$HOME/Downloads/client_secret_xxx.json" # optional
 
 bash deploy/gcp-deploy.sh
 ```
-
-#### Optional — Run on Google Cloud Button
-
-[![Run on Google Cloud](https://deploy.cloud.run/button.svg)](https://deploy.cloud.run?git_repo=https://github.com/kevinmost/piu-yt-uploader.git&revision=main)
-
-Uses [`app.json`](app.json) inside Google Cloud Shell with no local setup. *(Note: Google's shared Cloud Run Button launcher occasionally hits `429` rate limits or Cloud Shell session caps; use the hosted installer or local CLI above if that happens.)*
 
 #### Custom Domain (Optional)
 

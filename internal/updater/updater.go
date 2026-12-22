@@ -34,7 +34,7 @@ func IsValidTag(tag string) bool {
 type Updater struct {
 	Repo           string // "owner/repo"
 	CurrentVersion string
-	AssetPrefix    string // Defaults to "piu-yt-uploader"
+	AssetPrefix    string // Defaults to "piu-yt-agent"
 	ExecutablePath string
 	GitHubToken    string // Optional, only needed for private repositories.
 	APIBaseURL     string // Overridable for tests.
@@ -126,7 +126,7 @@ func (u *Updater) applyRelease(ctx context.Context, rel githubRelease) (Result, 
 
 	prefix := u.AssetPrefix
 	if prefix == "" {
-		prefix = "piu-yt-uploader"
+		prefix = "piu-yt-agent"
 	}
 	assetName, err := releaseAssetName(prefix, runtime.GOOS, runtime.GOARCH)
 	if err != nil {

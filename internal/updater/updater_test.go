@@ -14,13 +14,13 @@ import (
 )
 
 func TestCheckAndUpdateVerifiesChecksumAndSwapsBinary(t *testing.T) {
-	asset, err := releaseAssetName("piu-yt-uploader", runtime.GOOS, runtime.GOARCH)
+	asset, err := releaseAssetName("piu-yt-agent", runtime.GOOS, runtime.GOARCH)
 	if err != nil {
 		t.Skip(err.Error())
 	}
 
 	dir := t.TempDir()
-	exePath := filepath.Join(dir, "piu-yt-uploader")
+	exePath := filepath.Join(dir, "piu-yt-agent")
 	if err := os.WriteFile(exePath, []byte("old-binary-v0.1.0"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -76,13 +76,13 @@ func TestCheckAndUpdateVerifiesChecksumAndSwapsBinary(t *testing.T) {
 }
 
 func TestCheckAndUpdateRejectsBadChecksum(t *testing.T) {
-	asset, err := releaseAssetName("piu-yt-uploader", runtime.GOOS, runtime.GOARCH)
+	asset, err := releaseAssetName("piu-yt-agent", runtime.GOOS, runtime.GOARCH)
 	if err != nil {
 		t.Skip(err.Error())
 	}
 
 	dir := t.TempDir()
-	exePath := filepath.Join(dir, "piu-yt-uploader")
+	exePath := filepath.Join(dir, "piu-yt-agent")
 	if err := os.WriteFile(exePath, []byte("orig"), 0o755); err != nil {
 		t.Fatal(err)
 	}

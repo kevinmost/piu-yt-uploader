@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Shared single-pass Google OAuth setup helper sourced by deploy/gcp-deploy.sh
-# and deploy/cloudrun-postcreate.sh.
+# and deploy/deploy-installer.sh.
 #
 # Because Cloud Run is deployed first (in setup-pending mode if OAuth secrets
 # aren't present yet), this helper prints the ALREADY-KNOWN Authorized redirect

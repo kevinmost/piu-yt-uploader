@@ -37,4 +37,3 @@ jobs:
           GOOS=linux GOARCH=amd64 go build -o /tmp/server ./cmd/server
           GOOS=linux GOARCH=amd64 go build -o /tmp/installer ./cmd/installer
           GOOS=windows GOARCH=amd64 go build -o /tmp/piu-yt-agent-windows-amd64.exe ./cmd/agent
-          GOOS=windows GOARCH=amd64 go build -o /tmp/piu-yt-uploader-windows-amd64.exe ./cmd/piu-yt-uploader

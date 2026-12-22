@@ -53,10 +53,6 @@ jobs:
             -o dist/piu-yt-agent-windows-amd64.exe ./cmd/agent
           GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${TAG}" \
             -o dist/piu-yt-agent-linux-amd64 ./cmd/agent
-          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${TAG}" \
-            -o dist/piu-yt-uploader-windows-amd64.exe ./cmd/piu-yt-uploader
-          GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${TAG}" \
-            -o dist/piu-yt-uploader-linux-amd64 ./cmd/piu-yt-uploader
           (cd dist && sha256sum piu-yt-* > checksums.txt)
           cat dist/checksums.txt
 

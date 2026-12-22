@@ -13,7 +13,6 @@ import (
 
 	"github.com/kevinmost/piu-yt-uploader/internal/cloudstore"
 	"github.com/kevinmost/piu-yt-uploader/internal/crypto"
-	"github.com/kevinmost/piu-yt-uploader/internal/store"
 )
 
 const (
@@ -180,35 +179,6 @@ func (g *GoogleClient) FetchUserInfo(ctx context.Context, accessToken string) (U
 		return UserInfo{}, errors.New("userinfo missing sub")
 	}
 	return info, nil
-}
-
-// ValidAccessToken returns a valid access token for googleSub, refreshing and persisting it
-// in SQLite when expired or within 2 minutes of expiry.
-func (g *GoogleClient) ValidAccessToken(ctx context.Context, st *store.Store, googleSub string) (string, error) {
-	u, err := st.GetUser(ctx, googleSub)
-	if err != nil {
-		return "", err
-	}
-	if u.AccessToken != "" && time.Now().UTC().Add(2*time.Minute).Before(u.TokenExpiry) {
-		return u.AccessToken, nil
-	}
-	if u.RefreshToken == "" {
-		return "", ErrReauthRequired
-	}
-
-	tr, err := g.Refresh(ctx, u.RefreshToken)
-	if err != nil {
-		if errors.Is(err, ErrReauthRequired) {
-			_ = st.ClearUserTokens(ctx, googleSub)
-		}
-		return "", err
-	}
-
-	expiry := time.Now().UTC().Add(time.Duration(tr.ExpiresIn) * time.Second)
-	if err := st.UpdateUserTokens(ctx, googleSub, tr.AccessToken, tr.RefreshToken, expiry); err != nil {
-		return "", fmt.Errorf("persist refreshed token: %w", err)
-	}
-	return tr.AccessToken, nil
 }
 
 // ValidAccessTokenCloud returns a valid short-lived Google access token for googleSub using cloudstore.Store.

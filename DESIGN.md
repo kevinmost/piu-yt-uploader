@@ -50,21 +50,27 @@ Windows OBS PC (cmd/agent -> piu-yt-agent.exe)
 piu-yt-uploader/
 ├── cmd/
 │   ├── server/           # GCP Cloud Run server (Firestore+GCS or SQLite+disk)
-│   ├── agent/            # Outbound Windows Cab Agent (piu-yt-agent.exe)
-│   └── piu-yt-uploader/  # Legacy self-hosted single-box binary
+│   ├── installer/        # Stateless hosted web installer (cmd/installer)
+│   └── agent/            # Outbound Windows Cab Agent (piu-yt-agent.exe)
 ├── internal/
 │   ├── cloudstore/       # Firestore + GCS and SQLite + Disk multi-cab stores
 │   ├── cloudserver/      # Multi-cab HTTP/OAuth/Admin/Agent API + embedded mobile UI
+│   ├── cloudrunupdate/   # Cloud Run self-updater (GHCR tag-locked revisions)
+│   ├── installer/        # Web installer OAuth, GCP REST API provisioning & SSE UI
 │   ├── agent/            # Outbound agent sync, command runner, and direct YT upload worker
 │   ├── auth/             # Google OAuth2 (PKCE, state, token refresh)
 │   ├── crypto/           # AES-256-GCM encryption & token hashing
+│   ├── logging/          # Structured JSON Cloud Logging & rolling file logs
 │   ├── media/            # Replay scanner, end-of-clip thumb, 5-min time-lapse, 14:55 start-trimmer
 │   ├── obs/              # OBS WebSocket v5 client (discovery + gated SaveReplayBuffer)
 │   ├── secrets/          # Windows DPAPI vault (zero plaintext secrets on disk)
-│   ├── updater/          # SHA-256 verified GitHub Releases self-updater
+│   ├── updater/          # SHA-256 verified GitHub Releases tag-pinned updater
 │   └── youtube/          # YouTube Data API v3 resumable chunked uploader
 ├── Dockerfile            # Minimal distroless Cloud Run container for cmd/server
-├── deploy/gcp-deploy.sh  # One-command GCP provisioning + Cloud Run deploy script
+├── Dockerfile.installer  # Minimal distroless Cloud Run container for cmd/installer
+├── deploy/
+│   ├── deploy-installer.sh # Deploy hosted web installer (mise + fnox + age)
+│   └── gcp-deploy.sh       # One-command local GCP provisioning + Cloud Run deploy script
 ├── scripts/install-agent.ps1 # One-liner Windows Cab Agent installer (headless Task Scheduler)
-└── .github/workflows/    # CI + multi-binary GitHub Releases
+└── .github/workflows/    # CI + multi-binary GitHub Releases + installer deploy
 ```

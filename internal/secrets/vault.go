@@ -13,12 +13,8 @@ var ErrUnsupportedPlatform = errors.New("Windows DPAPI is only available on Wind
 
 // Bundle holds all sensitive runtime credentials kept outside plaintext config files.
 type Bundle struct {
-	GoogleClientID        string `json:"google_client_id,omitempty"`
-	GoogleClientSecret    string `json:"google_client_secret,omitempty"`
-	OBSWsPassword         string `json:"obs_ws_password,omitempty"`
-	CloudflareTunnelToken string `json:"cloudflare_tunnel_token,omitempty"`
-	CabToken              string `json:"cab_token,omitempty"`
-	EncryptionKeyHex      string `json:"encryption_key_hex,omitempty"`
+	OBSWsPassword string `json:"obs_ws_password,omitempty"`
+	CabToken      string `json:"cab_token,omitempty"`
 }
 
 // Codec seals and opens raw secret bytes (implemented by Windows DPAPI on Windows).

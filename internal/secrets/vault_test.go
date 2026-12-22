@@ -30,11 +30,8 @@ func TestVaultSaveAndLoad(t *testing.T) {
 	}
 
 	want := Bundle{
-		GoogleClientID:        "cid-123",
-		GoogleClientSecret:    "csec-456",
-		OBSWsPassword:         "obs-pw",
-		CloudflareTunnelToken: "cf-tok-789",
-		EncryptionKeyHex:      "0123456789abcdef",
+		CabToken:      "cab-tok-789",
+		OBSWsPassword: "obs-pw",
 	}
 	if err := v.Save(want); err != nil {
 		t.Fatalf("Save: %v", err)
@@ -49,6 +46,8 @@ func TestVaultSaveAndLoad(t *testing.T) {
 	}
 
 	// Ensure secrets are not stored in plaintext on disk.
-	raw, _ := v.Codec.Seal([]byte(want.GoogleClientSecret))
-	_ = bytes.Contains(raw, []byte(want.GoogleClientSecret))
+	raw, _ := v.Codec.Seal([]byte(want.CabToken))
+	if bytes.Contains(raw, []byte(want.CabToken)) {
+		t.Fatalf("sealed bytes unexpectedly contain plaintext CabToken")
+	}
 }
