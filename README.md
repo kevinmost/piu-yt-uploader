@@ -185,10 +185,8 @@ fnox set INSTALLER_GCP_PROJECT_ID
 fnox set INSTALLER_PUBLIC_BASE_URL      # e.g. https://piu-yt-installer.example.com
 mise run gcloud:auth
 mise run installer:bootstrap-sa         # creates deployer SA and encrypts its JSON key into fnox.toml
-mise run installer:deploy               # deploys Cloud Run, maps domain & prints OAuth callback URI
-fnox set INSTALLER_GOOGLE_CLIENT_ID
-fnox set INSTALLER_GOOGLE_CLIENT_SECRET
-mise run installer:deploy               # enables Google Sign-In
+mise run fnox:store-gcloud-api-credentials # prints project-scoped OAuth steps & encrypts ID/secret into fnox.toml
+mise run installer:deploy               # deploys Cloud Run, syncs OAuth secrets & maps domain
 ```
 
 Once `FNOX_AGE_KEY` is configured as a GitHub Actions secret, pushes to `main` automatically run tests and redeploy the installer via [`.github/workflows/deploy-installer.yml`](.github/workflows/deploy-installer.yml). See [`docs/installer.md`](docs/installer.md) for the complete walkthrough, security boundary, and environment variable reference.

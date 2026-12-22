@@ -77,6 +77,10 @@ run = "fnox list"
 description = "Verify fnox secrets resolve cleanly"
 run = "fnox check --all"
 
+[tasks."fnox:store-gcloud-api-credentials"]
+description = "Guided setup to create the installer's Google OAuth client and encrypt its ID/secret into fnox.toml"
+run = "fnox exec -- bash deploy/store-installer-oauth.sh"
+
 [tasks."gcloud:auth"]
 description = "Sign into Google Cloud interactively inside the hermetic .gcloud/ dir"
 run = "gcloud auth login"

@@ -58,25 +58,23 @@ mise run installer:bootstrap-sa
 
 *(Alternatively, if you already have a deployer SA key JSON, run `fnox set GOOGLE_APPLICATION_CREDENTIALS --from-file /path/to/key.json`.)*
 
-### Step 4: First deploy (discovers callback URL & maps domain)
+### Step 4: Store the installer's OAuth client (guided)
+
+```bash
+mise run fnox:store-gcloud-api-credentials
+```
+
+This prints direct Google Auth Platform links with your project ID, exact **Authorized JavaScript origin**, and **Authorized redirect URI** already interpolated, then prompts for the Client ID & Secret (or a downloaded `client_secret_*.json` path) and encrypts both directly into `fnox.toml`.
+
+### Step 5: Deploy Cloud Run & map your domain
 
 ```bash
 mise run installer:deploy
 ```
 
-This enables host APIs, builds `Dockerfile.installer` via Cloud Build, deploys Cloud Run (`min-instances=0`, `max-instances=2`, `128Mi`), maps your custom domain derived from `INSTALLER_PUBLIC_BASE_URL`, and prints:
-- The DNS `CNAME` record (`Target: ghs.googlehosted.com`; on Cloudflare set Proxy Status to **DNS Only / Gray Cloud** until TLS finishes provisioning).
-- Direct Google Auth Platform links with your exact **Authorized JavaScript origin** and **Authorized redirect URI** (`https://<your-domain>/auth/google/callback`).
+This enables host APIs, builds `Dockerfile.installer` via Cloud Build, deploys Cloud Run (`min-instances=0`, `max-instances=2`, `128Mi`), syncs the installer's OAuth secrets from `fnox.toml` into Secret Manager, maps your custom domain derived from `INSTALLER_PUBLIC_BASE_URL`, and prints the DNS `CNAME` record (`Target: ghs.googlehosted.com`; on Cloudflare set Proxy Status to **DNS Only / Gray Cloud** until TLS finishes provisioning).
 
-### Step 5: Store the installer's OAuth client & finish
-
-1. Create an **OAuth 2.0 Web Client** using the printed links and URIs, requesting `openid`, `email`, `profile`, and `https://www.googleapis.com/auth/cloud-platform`.
-2. Encrypt the credentials into `fnox.toml` and re-deploy:
-   ```bash
-   fnox set INSTALLER_GOOGLE_CLIENT_ID
-   fnox set INSTALLER_GOOGLE_CLIENT_SECRET
-   mise run installer:deploy
-   ```
+*(If you don't have a custom domain yet, you can run `mise run installer:deploy` first to get a `*.run.app` URL, then run `mise run fnox:store-gcloud-api-credentials` and re-run `mise run installer:deploy`.)*
 
 ### Step 6: Automatic CI/CD deploys
 

@@ -166,8 +166,7 @@ if [[ ( -z "${CID}" || -z "${CSEC}" ) && "${READY}" != "true" ]]; then
   echo "     Authorized JavaScript origin: ${PUBLIC_URL}"
   echo "     Authorized redirect URI:      ${PUBLIC_URL}/auth/google/callback"
   echo "  3. Store them encrypted with fnox (recommended):"
-  echo "     fnox set INSTALLER_GOOGLE_CLIENT_ID"
-  echo "     fnox set INSTALLER_GOOGLE_CLIENT_SECRET"
+  echo "     mise run fnox:store-gcloud-api-credentials"
   echo "========================================================================"
   if [[ -t 0 && "${CI:-}" != "true" ]]; then
     read -rp "Paste OAuth Client ID or client_secret_*.json path (Enter to finish later): " ans || true
@@ -245,7 +244,6 @@ fi
 if [[ "${READY}" != "true" ]]; then
   echo ""
   echo "Next steps (OAuth pending):"
-  echo "  1. Create an OAuth 2.0 Web Client with redirect URI ${PUBLIC_URL}/auth/google/callback"
-  echo "  2. Run: fnox set INSTALLER_GOOGLE_CLIENT_ID && fnox set INSTALLER_GOOGLE_CLIENT_SECRET"
-  echo "  3. Re-run: mise run installer:deploy"
+  echo "  1. Run: mise run fnox:store-gcloud-api-credentials"
+  echo "  2. Re-run: mise run installer:deploy"
 fi
