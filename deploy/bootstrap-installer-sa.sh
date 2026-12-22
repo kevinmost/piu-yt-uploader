@@ -52,10 +52,11 @@ fi
 SA_NAME="${DEPLOYER_SA_NAME:-piu-installer-deployer}"
 SA_EMAIL="${SA_NAME}@${GCP_PROJECT_ID}.iam.gserviceaccount.com"
 
-echo "=== Enabling IAM & Resource Manager APIs on ${GCP_PROJECT_ID} ==="
+echo "=== Enabling IAM, Resource Manager & Service Usage APIs on ${GCP_PROJECT_ID} ==="
 gcloud services enable \
   iam.googleapis.com \
   cloudresourcemanager.googleapis.com \
+  serviceusage.googleapis.com \
   --project="${GCP_PROJECT_ID}"
 
 echo "=== Ensuring deployer service account ${SA_EMAIL} ==="
