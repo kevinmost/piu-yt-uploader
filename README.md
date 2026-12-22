@@ -2,7 +2,7 @@
 
 A multi-cab Pump It Up OBS replay uploader for arcade clubs and communities. Players sign in on their phone with Google, preview recent replays as short 30× time-lapses, and send their own run directly to their personal YouTube account as an unlisted video—without storing any Google OAuth credentials on the arcade PC.
 
-[![Open in Cloud Shell](https://gstatic.com/cloudssh/images/open-btn.svg)](https://shell.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https://github.com/kevinmost/piu-yt-uploader.git&cloudshell_git_branch=main&cloudshell_tutorial=docs/cloudshell-tutorial.md)
+[![Run on Google Cloud](https://deploy.cloud.run/button.svg)](https://deploy.cloud.run?git_repo=https://github.com/kevinmost/piu-yt-uploader.git&revision=main)
 
 See [DESIGN.md](DESIGN.md) for the full architecture and design notes.
 
@@ -30,7 +30,7 @@ Windows OBS PC (piu-yt-agent.exe)
 
 ## Features
 
-- **Browser-based Cloud Shell deployment:** Launch Google Cloud Shell directly from the button above and run one interactive script to provision Firestore, the auto-expiring Cloud Storage bucket, Secret Manager, nightly updates, and Cloud Run with an automatic `https://<service>.run.app` URL.
+- **One-click Cloud Run deployment:** Click **Run on Google Cloud** above to provision Firestore, the auto-expiring Cloud Storage bucket, Secret Manager, nightly updates, and Cloud Run with an automatic `https://<service>.run.app` URL—then finish Google OAuth in a single pass with your exact callback URL already printed.
 - **Multi-cab with granular allowlists:** Manage `allowed_emails`, `trigger_emails`, and `admin_emails` per cabinet in the in-app **Admin** tab or directly in **Firestore Studio** (`cabs/<cab-id>`).
 - **Admin live health dashboard:** Inspect daemon online status, agent version, OBS WebSocket connection, Replay Buffer state, and 48-hour replay count in real time—plus run a live **Test Trigger OBS Save** check right from each cab card.
 - **Fast mobile previews:** Each saved replay generates an end-of-clip JPEG thumbnail (results screen / player) and a ~1 MB silent 480p 30× time-lapse of the last 5 minutes so players can find their run quickly on cellular data.
@@ -43,56 +43,41 @@ Windows OBS PC (piu-yt-agent.exe)
 
 ## Quickstart Setup
 
-### 1. Create Google OAuth Credentials
+### 1. Deploy to Google Cloud Run (Single-Pass OAuth Setup)
 
-In the Google Cloud project where you want to host the app:
+Click the button below to deploy directly from Google Cloud Shell—no local `gcloud` or Docker required:
 
-1. Enable **YouTube Data API v3**.
-2. Open **Google Auth Platform** and configure the consent screen (**External**), adding scopes:
-   - `openid`
-   - `email`
-   - `profile`
-   - `https://www.googleapis.com/auth/youtube.upload`
-   - *Note:* As of November 2026, YouTube allows `unlisted` uploads from unverified API projects, with a default quota of **100 uploads/day**. Publish to **Production** (supports up to 100 lifetime users behind Google's unverified-app warning) or submit free Sensitive Scope verification (~3–5 business days) to lift both limits.
-3. Create an **OAuth 2.0 Web application** client and copy the **Client ID** and **Client Secret** (you'll add the authorized redirect URI right after step 2).
+[![Run on Google Cloud](https://deploy.cloud.run/button.svg)](https://deploy.cloud.run?git_repo=https://github.com/kevinmost/piu-yt-uploader.git&revision=main)
 
-### 2. Deploy to Google Cloud Run
+When prompted (defined in [`app.json`](app.json)), enter your admin email(s) (`ADMIN_EMAILS`), plus optional `TIMEZONE`, `CUSTOM_DOMAIN`, and `AUTO_UPDATE`.
 
-#### Option A: Deploy in Browser with Cloud Shell (Recommended)
+Because Cloud Run deploys **first** (in setup-pending mode), the post-create hook already knows your live URL and prints:
+1. Direct links to **Google Auth Platform** for your project (`Consent Screen` + `Create OAuth 2.0 Web Client`).
+   - Scopes: `openid`, `email`, `profile`, `https://www.googleapis.com/auth/youtube.upload` (*Note:* YouTube allows `unlisted` uploads from unverified projects with 100 uploads/day default quota; publish to **Production** or complete free Sensitive Scope verification to lift the 100-user cap.)
+2. Your exact **Authorized JavaScript origin** and **Authorized redirect URI** (`https://<service>.run.app/auth/google/callback`) to paste in one visit.
+3. A prompt to paste your **Client ID & Secret**—or simply drop the path to the downloaded `client_secret_*.json` file. Everything is stored straight in Secret Manager (reused automatically on any future re-run).
 
-Click the button below to clone this repo into Google Cloud Shell with a guided walkthrough alongside the terminal—no local `gcloud` or Docker installation required:
-
-[![Open in Cloud Shell](https://gstatic.com/cloudssh/images/open-btn.svg)](https://shell.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https://github.com/kevinmost/piu-yt-uploader.git&cloudshell_git_branch=main&cloudshell_tutorial=docs/cloudshell-tutorial.md)
-
-When prompted, tick **Trust repo** and click **Confirm**, then run:
+*Tip:* If Google's Cloud Run Button launcher ever hits a transient `429` rate limit, run the exact same flow directly in Cloud Shell or locally:
 
 ```bash
 bash deploy/gcp-deploy.sh
 ```
 
-The interactive script prompts for your GCP Project ID, admin email(s), OAuth Client ID & Secret (masked), region, timezone, optional custom domain, and nightly auto-update toggle. It automatically enables required GCP APIs, creates the Firestore database, 2-day auto-expiring GCS bucket, Artifact Registry remote repo mirroring `ghcr.io`, and Secret Manager wiring, deploys the latest tagged release image from GHCR to Cloud Run, schedules nightly updates, and configures `PUBLIC_BASE_URL`.
-
-#### Option B: Deploy from Your Machine
-
-With `gcloud` installed and authenticated locally, run `bash deploy/gcp-deploy.sh` interactively—or pass environment variables directly for non-interactive runs:
+Or non-interactively:
 
 ```bash
 export GCP_PROJECT_ID="your-gcp-project-id"
 export ADMIN_EMAILS="you@gmail.com"
-export GOOGLE_CLIENT_ID="YOUR_CLIENT_ID.apps.googleusercontent.com"
-export GOOGLE_CLIENT_SECRET="YOUR_CLIENT_SECRET"
-export TIMEZONE="America/New_York"          # optional
-# export CUSTOM_DOMAIN="piu-yt.example.com" # optional
-# export AUTO_UPDATE="false"                # optional: disable nightly updates
-# export RELEASE_TAG="v0.3.0"               # optional: pin a specific GHCR tag (default: latest)
-# export DEPLOY_FROM_SOURCE="true"          # optional: build from local source instead of GHCR
+export GOOGLE_OAUTH_JSON="$HOME/Downloads/client_secret_xxx.json" # optional
+# export CUSTOM_DOMAIN="piu-yt.example.com"                      # optional
+# export AUTO_UPDATE="false"                                     # optional
+# export RELEASE_TAG="v0.3.1"                                    # optional
+# export DEPLOY_FROM_SOURCE="true"                               # optional
 
 bash deploy/gcp-deploy.sh
 ```
 
-After either option finishes, copy the printed callback URL (`https://<service>.run.app/auth/google/callback`, or `https://piu-yt.example.com/auth/google/callback` if using a custom domain) and add it to your Google OAuth Web Client's **Authorized redirect URIs**.
-
-### 3. Register Your Cab & Install the Windows Agent
+### 2. Register Your Cab & Install the Windows Agent
 
 1. Open your deployed URL, sign in with Google, go to the **Admin** tab, and click **Create Cab & Generate Token**.
 2. Copy the one-time **Cab Agent Token** and add players to `allowed_emails` (and trusted staff/officers to `trigger_emails`).

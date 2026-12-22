@@ -34,8 +34,7 @@ func main() {
 	googleClientID := strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_ID"))
 	googleClientSecret := strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_SECRET"))
 	if googleClientID == "" || googleClientSecret == "" {
-		logger.Error("GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are required")
-		os.Exit(1)
+		logger.Warn("Google OAuth credentials not configured yet; starting in setup-pending mode")
 	}
 
 	dataDir := envOr("DATA_DIR", "./data-server")

@@ -607,3 +607,53 @@ func TestInternalAutoUpdateAndAdminVersionEndpoints(t *testing.T) {
 		t.Fatalf("global admin server-update = %d %+v tag=%q calls=%d", gUp.StatusCode, gUpData, fake.updatedTag, fake.calls)
 	}
 }
+
+func TestOAuthSetupPendingMode(t *testing.T) {
+	h := newAdminTestHarness(t)
+	h.server.Close()
+
+	blobs, err := cloudstore.OpenDiskBlobStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = blobs.Close() })
+
+	srv := New(h.store, blobs, auth.NewGoogleClient("", "", "http://cloud.local/auth/google/callback"), Config{
+		GlobalAdmins:  []string{"global@example.com"},
+		SessionTTL:    24 * time.Hour,
+		ServerVersion: "v0.3.1",
+	})
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+
+	hzResp, err := ts.Client().Get(ts.URL + "/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz: %v", err)
+	}
+	var hz map[string]any
+	_ = json.NewDecoder(hzResp.Body).Decode(&hz)
+	_ = hzResp.Body.Close()
+	if hzResp.StatusCode != http.StatusOK || hz["oauth_configured"] != false {
+		t.Fatalf("/healthz = %d %+v, want 200 oauth_configured=false", hzResp.StatusCode, hz)
+	}
+
+	meResp, err := ts.Client().Get(ts.URL + "/api/me")
+	if err != nil {
+		t.Fatalf("GET /api/me: %v", err)
+	}
+	var me map[string]any
+	_ = json.NewDecoder(meResp.Body).Decode(&me)
+	_ = meResp.Body.Close()
+	if meResp.StatusCode != http.StatusOK || me["authenticated"] != false || me["oauth_configured"] != false {
+		t.Fatalf("/api/me = %d %+v, want 200 authenticated=false oauth_configured=false", meResp.StatusCode, me)
+	}
+
+	loginResp, err := ts.Client().Get(ts.URL + "/auth/google/login")
+	if err != nil {
+		t.Fatalf("GET /auth/google/login: %v", err)
+	}
+	_ = loginResp.Body.Close()
+	if loginResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("/auth/google/login status = %d, want 503", loginResp.StatusCode)
+	}
+}

@@ -1,0 +1,46 @@
+{
+  "name": "piu-yt-uploader",
+  "env": {
+    "ADMIN_EMAILS": {
+      "description": "Comma-separated global admin Google emails (e.g. you@gmail.com)",
+      "order": 1
+    },
+    "TIMEZONE": {
+      "description": "IANA timezone for YouTube video titles & nightly updates",
+      "value": "America/New_York",
+      "required": false,
+      "order": 2
+    },
+    "CUSTOM_DOMAIN": {
+      "description": "Optional custom domain to map to Cloud Run (e.g. piu-yt.example.com)",
+      "value": "",
+      "required": false,
+      "order": 3
+    },
+    "AUTO_UPDATE": {
+      "description": "Automatically update Cloud Run nightly at 4 AM to the latest GitHub tag (true/false)",
+      "value": "true",
+      "required": false,
+      "order": 4
+    }
+  },
+  "options": {
+    "allow-unauthenticated": true,
+    "memory": "256Mi",
+    "cpu": "1",
+    "concurrency": 80,
+    "max-instances": 3
+  },
+  "hooks": {
+    "precreate": {
+      "commands": [
+        "bash deploy/cloudrun-precreate.sh"
+      ]
+    },
+    "postcreate": {
+      "commands": [
+        "bash deploy/cloudrun-postcreate.sh"
+      ]
+    }
+  }
+}

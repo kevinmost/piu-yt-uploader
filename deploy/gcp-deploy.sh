@@ -3,53 +3,51 @@ set -euo pipefail
 
 # Deploy piu-yt-uploader's multi-cab web server to Google Cloud Run + Firestore + GCS.
 #
+# Deploys Cloud Run first (in setup-pending mode if OAuth isn't configured yet)
+# so your exact Authorized redirect URI is known BEFORE you create your Google
+# OAuth 2.0 Web Client — meaning only ONE visit to Google Auth Platform.
+#
 # Run interactively (prompts automatically when run in a terminal with missing vars):
 #   bash deploy/gcp-deploy.sh
 #
-# Or run non-interactively by exporting the required environment variables:
+# Or run non-interactively by exporting:
 #   GCP_PROJECT_ID       - Your Google Cloud project ID (same project with YouTube Data API v3)
 #   ADMIN_EMAILS         - Comma-separated global admin Google emails (e.g. "you@gmail.com")
-#   GOOGLE_CLIENT_ID     - OAuth 2.0 Web Client ID
-#   GOOGLE_CLIENT_SECRET - OAuth 2.0 Web Client Secret
 #
 # Optional environment variables:
+#   GOOGLE_OAUTH_JSON    - Path to downloaded client_secret_*.json OR raw JSON string
+#   GOOGLE_CLIENT_ID     - OAuth 2.0 Web Client ID (if not using GOOGLE_OAUTH_JSON or Secret Manager)
+#   GOOGLE_CLIENT_SECRET - OAuth 2.0 Web Client Secret
 #   GCP_REGION           - Cloud Run / Firestore / GCS region (default: us-central1)
 #   SERVICE_NAME         - Cloud Run service name (default: piu-yt-uploader)
 #   GCS_BUCKET           - GCS bucket for thumbs & 5-min time-lapses (default: "${GCP_PROJECT_ID}-piu-previews")
 #   GHCR_AR_REPO         - Artifact Registry remote repo mirroring ghcr.io (default: ghcr)
 #   GITHUB_REPO          - GitHub owner/repo for release tags & GHCR images (default: kevinmost/piu-yt-uploader)
-#   RELEASE_TAG          - Specific GitHub tag (e.g. "v0.3.0") to deploy from GHCR (default: auto-detect latest)
+#   RELEASE_TAG          - Specific GitHub tag (e.g. "v0.3.1") to deploy from GHCR (default: auto-detect latest)
 #   DEPLOY_FROM_SOURCE   - Set to "true" to build from local source (--source .) instead of GHCR
 #   AUTO_UPDATE          - Enable nightly 4 AM Cloud Scheduler update to latest GitHub tag (default: true)
 #   TIMEZONE             - IANA timezone for YouTube video titles & cron (default: America/New_York)
 #   CUSTOM_DOMAIN        - Optional custom domain (e.g. "piu-yt.example.com") to map to Cloud Run
 #   INTERACTIVE          - Set to "true" to force interactive prompts even when stdin isn't a TTY
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=deploy/oauth-setup.sh
+source "${SCRIPT_DIR}/oauth-setup.sh"
+
 prompt_val() {
   local var_name="$1"
   local label="$2"
   local default_val="${3:-}"
   local required="${4:-false}"
-  local secret="${5:-false}"
   local input=""
 
   while true; do
-    if [[ "${secret}" == "true" ]]; then
-      if [[ -n "${default_val}" ]]; then
-        read -rsp "${label} [Enter to keep existing]: " input
-      else
-        read -rsp "${label}: " input
-      fi
-      echo ""
+    if [[ -n "${default_val}" ]]; then
+      read -rp "${label} [${default_val}]: " input
     else
-      if [[ -n "${default_val}" ]]; then
-        read -rp "${label} [${default_val}]: " input
-      else
-        read -rp "${label}: " input
-      fi
+      read -rp "${label}: " input
     fi
 
-    # Trim leading/trailing whitespace.
     input="${input#"${input%%[![:space:]]*}"}"
     input="${input%"${input##*[![:space:]]}"}"
 
@@ -79,8 +77,6 @@ detect_gcloud_default() {
 
 GCP_PROJECT_ID="${GCP_PROJECT_ID:-}"
 ADMIN_EMAILS="${ADMIN_EMAILS:-}"
-GOOGLE_CLIENT_ID="${GOOGLE_CLIENT_ID:-}"
-GOOGLE_CLIENT_SECRET="${GOOGLE_CLIENT_SECRET:-}"
 GCP_REGION="${GCP_REGION:-us-central1}"
 SERVICE_NAME="${SERVICE_NAME:-piu-yt-uploader}"
 GHCR_AR_REPO="${GHCR_AR_REPO:-ghcr}"
@@ -93,113 +89,29 @@ CUSTOM_DOMAIN="${CUSTOM_DOMAIN:-}"
 INTERACTIVE="$(echo "${INTERACTIVE:-false}" | tr '[:upper:]' '[:lower:]')"
 
 NEEDS_PROMPT=false
-if [[ -z "${GCP_PROJECT_ID}" || -z "${ADMIN_EMAILS}" || -z "${GOOGLE_CLIENT_ID}" || -z "${GOOGLE_CLIENT_SECRET}" ]]; then
+if [[ -z "${GCP_PROJECT_ID}" || -z "${ADMIN_EMAILS}" ]]; then
   NEEDS_PROMPT=true
 fi
-
-secret_exists() {
-  local name="$1"
-  command -v gcloud >/dev/null 2>&1 && \
-    gcloud secrets describe "${name}" --project="${GCP_PROJECT_ID}" >/dev/null 2>&1
-}
-
-prompt_secret_keep() {
-  local var_name="$1"
-  local label="$2"
-  local current_val="$3"
-  local has_existing="$4"
-  local secret="$5"
-  local input=""
-
-  while true; do
-    if [[ "${secret}" == "true" ]]; then
-      if [[ -n "${current_val}" ]]; then
-        read -rsp "${label} [Enter to keep existing]: " input
-      elif [[ "${has_existing}" == "true" ]]; then
-        read -rsp "${label} [Enter to keep existing in Secret Manager]: " input
-      else
-        read -rsp "${label}: " input
-      fi
-      echo ""
-    else
-      if [[ -n "${current_val}" ]]; then
-        read -rp "${label} [${current_val}]: " input
-      elif [[ "${has_existing}" == "true" ]]; then
-        read -rp "${label} [Enter to keep existing in Secret Manager]: " input
-      else
-        read -rp "${label}: " input
-      fi
-    fi
-
-    input="${input#"${input%%[![:space:]]*}"}"
-    input="${input%"${input##*[![:space:]]}"}"
-
-    if [[ -z "${input}" ]]; then
-      if [[ -n "${current_val}" ]]; then
-        printf -v "${var_name}" '%s' "${current_val}"
-        return 0
-      fi
-      if [[ "${has_existing}" == "true" ]]; then
-        printf -v "${var_name}" '%s' ""
-        return 0
-      fi
-      echo "  This value is required (not found in Secret Manager yet)."
-      continue
-    fi
-    printf -v "${var_name}" '%s' "${input}"
-    return 0
-  done
-}
-
-HAS_CID_SECRET=false
-HAS_CSEC_SECRET=false
-check_existing_oauth_secrets() {
-  if [[ -n "${GCP_PROJECT_ID}" ]]; then
-    if secret_exists "piu-google-client-id"; then HAS_CID_SECRET=true; fi
-    if secret_exists "piu-google-client-secret"; then HAS_CSEC_SECRET=true; fi
-  fi
-}
 
 if [[ "${INTERACTIVE}" == "true" || ( -t 0 && "${NEEDS_PROMPT}" == "true" ) ]]; then
   echo "=== PIU Replay Uploader — Google Cloud Deployment Setup ==="
   echo ""
 
-  if [[ -z "${GCP_PROJECT_ID}" ]]; then
-    DEFAULT_PROJECT="$(detect_gcloud_default project)"
-  else
-    DEFAULT_PROJECT="${GCP_PROJECT_ID}"
-  fi
-  if [[ -z "${ADMIN_EMAILS}" ]]; then
-    DEFAULT_ADMIN="$(detect_gcloud_default account)"
-  else
-    DEFAULT_ADMIN="${ADMIN_EMAILS}"
-  fi
+  DEFAULT_PROJECT="${GCP_PROJECT_ID:-$(detect_gcloud_default project)}"
+  DEFAULT_ADMIN="${ADMIN_EMAILS:-$(detect_gcloud_default account)}"
 
-  prompt_val GCP_PROJECT_ID "GCP Project ID" "${DEFAULT_PROJECT}" true false
-  check_existing_oauth_secrets
-  prompt_val ADMIN_EMAILS "Global Admin Google Email(s), comma-separated" "${DEFAULT_ADMIN}" true false
-  prompt_secret_keep GOOGLE_CLIENT_ID "Google OAuth 2.0 Web Client ID" "${GOOGLE_CLIENT_ID}" "${HAS_CID_SECRET}" false
-  prompt_secret_keep GOOGLE_CLIENT_SECRET "Google OAuth 2.0 Web Client Secret" "${GOOGLE_CLIENT_SECRET}" "${HAS_CSEC_SECRET}" true
-  prompt_val GCP_REGION "GCP Region" "${GCP_REGION}" true false
-  prompt_val TIMEZONE "Timezone (IANA, for titles & nightly updates)" "${TIMEZONE}" true false
-  prompt_val CUSTOM_DOMAIN "Custom Domain (optional, blank for default *.run.app)" "${CUSTOM_DOMAIN}" false false
-  prompt_val AUTO_UPDATE "Enable nightly 4 AM auto-updates (true/false)" "${AUTO_UPDATE}" true false
+  prompt_val GCP_PROJECT_ID "GCP Project ID" "${DEFAULT_PROJECT}" true
+  prompt_val ADMIN_EMAILS "Global Admin Google Email(s), comma-separated" "${DEFAULT_ADMIN}" true
+  prompt_val GCP_REGION "GCP Region" "${GCP_REGION}" true
+  prompt_val TIMEZONE "Timezone (IANA, for titles & nightly updates)" "${TIMEZONE}" true
+  prompt_val CUSTOM_DOMAIN "Custom Domain (optional, blank for default *.run.app)" "${CUSTOM_DOMAIN}" false
+  prompt_val AUTO_UPDATE "Enable nightly 4 AM auto-updates (true/false)" "${AUTO_UPDATE}" true
   AUTO_UPDATE="$(echo "${AUTO_UPDATE}" | tr '[:upper:]' '[:lower:]')"
   echo ""
-else
-  check_existing_oauth_secrets
 fi
 
 : "${GCP_PROJECT_ID:?Set GCP_PROJECT_ID}"
 : "${ADMIN_EMAILS:?Set ADMIN_EMAILS (comma-separated Google emails)}"
-if [[ -z "${GOOGLE_CLIENT_ID}" && "${HAS_CID_SECRET}" != "true" ]]; then
-  echo "ERROR: Set GOOGLE_CLIENT_ID (piu-google-client-id does not exist in Secret Manager yet)." >&2
-  exit 1
-fi
-if [[ -z "${GOOGLE_CLIENT_SECRET}" && "${HAS_CSEC_SECRET}" != "true" ]]; then
-  echo "ERROR: Set GOOGLE_CLIENT_SECRET (piu-google-client-secret does not exist in Secret Manager yet)." >&2
-  exit 1
-fi
 
 GCS_BUCKET="${GCS_BUCKET:-${GCP_PROJECT_ID}-piu-previews}"
 
@@ -273,18 +185,7 @@ upsert_secret() {
   printf '%s' "${value}" | gcloud secrets versions add "${name}" --data-file=- --project="${GCP_PROJECT_ID}" >/dev/null
 }
 
-echo "=== Storing OAuth, encryption & auto-update secrets in Secret Manager ==="
-if [[ -n "${GOOGLE_CLIENT_ID}" ]]; then
-  upsert_secret "piu-google-client-id" "${GOOGLE_CLIENT_ID}"
-else
-  echo "Keeping existing piu-google-client-id in Secret Manager."
-fi
-if [[ -n "${GOOGLE_CLIENT_SECRET}" ]]; then
-  upsert_secret "piu-google-client-secret" "${GOOGLE_CLIENT_SECRET}"
-else
-  echo "Keeping existing piu-google-client-secret in Secret Manager."
-fi
-
+echo "=== Ensuring internal encryption & auto-update secrets in Secret Manager ==="
 if ! gcloud secrets describe "piu-token-encryption-key" --project="${GCP_PROJECT_ID}" >/dev/null 2>&1; then
   ENC_KEY="$(openssl rand -hex 32)"
   upsert_secret "piu-token-encryption-key" "${ENC_KEY}"
@@ -295,11 +196,9 @@ if ! gcloud secrets describe "piu-auto-update-secret" --project="${GCP_PROJECT_I
   upsert_secret "piu-auto-update-secret" "${UPD_SECRET}"
 fi
 
-# Grant default Cloud Run compute service account access to secrets, Firestore, GCS,
-# Artifact Registry (GHCR mirror), and self-service updates via Cloud Run Admin API.
 PROJECT_NUM="$(gcloud projects describe "${GCP_PROJECT_ID}" --format='value(projectNumber)')"
 RUN_SA="${PROJECT_NUM}-compute@developer.gserviceaccount.com"
-for sec in piu-google-client-id piu-google-client-secret piu-token-encryption-key piu-auto-update-secret; do
+for sec in piu-token-encryption-key piu-auto-update-secret; do
   gcloud secrets add-iam-policy-binding "${sec}" \
     --member="serviceAccount:${RUN_SA}" \
     --role="roles/secretmanager.secretAccessor" \
@@ -366,6 +265,12 @@ else
   echo "=== Deploying ${SERVICE_NAME} from local source to Cloud Run (${GCP_REGION}) ==="
 fi
 
+INITIAL_SECRETS="ENCRYPTION_KEY_HEX=piu-token-encryption-key:latest,AUTO_UPDATE_SECRET=piu-auto-update-secret:latest"
+if oauth_secret_exists "${GCP_PROJECT_ID}" "piu-google-client-id" && oauth_secret_exists "${GCP_PROJECT_ID}" "piu-google-client-secret"; then
+  INITIAL_SECRETS="${INITIAL_SECRETS},GOOGLE_CLIENT_ID=piu-google-client-id:latest,GOOGLE_CLIENT_SECRET=piu-google-client-secret:latest"
+fi
+
+# Step 1: Deploy Cloud Run first so its exact *.run.app URL is known before OAuth setup.
 gcloud run deploy "${SERVICE_NAME}" \
   "${DEPLOY_SOURCE_ARGS[@]}" \
   --region="${GCP_REGION}" \
@@ -375,7 +280,7 @@ gcloud run deploy "${SERVICE_NAME}" \
   --max-instances=3 \
   --memory=256Mi \
   --set-env-vars="^@^STORE_BACKEND=firestore@GCP_PROJECT_ID=${GCP_PROJECT_ID}@GCP_REGION=${GCP_REGION}@GCS_BUCKET=${GCS_BUCKET}@GHCR_AR_REPO=${GHCR_AR_REPO}@GITHUB_REPO=${GITHUB_REPO}@ADMIN_EMAILS=${ADMIN_EMAILS}@TIMEZONE=${TIMEZONE}" \
-  --set-secrets="GOOGLE_CLIENT_ID=piu-google-client-id:latest,GOOGLE_CLIENT_SECRET=piu-google-client-secret:latest,ENCRYPTION_KEY_HEX=piu-token-encryption-key:latest,AUTO_UPDATE_SECRET=piu-auto-update-secret:latest"
+  --set-secrets="${INITIAL_SECRETS}"
 
 SERVICE_URL="$(gcloud run services describe "${SERVICE_NAME}" --region="${GCP_REGION}" --project="${GCP_PROJECT_ID}" --format='value(status.url)')"
 
@@ -385,11 +290,21 @@ else
   PUBLIC_URL="${SERVICE_URL}"
 fi
 
-echo "=== Setting PUBLIC_BASE_URL=${PUBLIC_URL} ==="
+# Step 2: Single-pass Google OAuth setup (exact callback URL already known!).
+oauth_ensure_credentials "${GCP_PROJECT_ID}" "${PUBLIC_URL}" "${RUN_SA}"
+
+FINAL_SECRETS="ENCRYPTION_KEY_HEX=piu-token-encryption-key:latest,AUTO_UPDATE_SECRET=piu-auto-update-secret:latest"
+if [[ "${OAUTH_SECRETS_READY}" == "true" ]]; then
+  FINAL_SECRETS="${FINAL_SECRETS},GOOGLE_CLIENT_ID=piu-google-client-id:latest,GOOGLE_CLIENT_SECRET=piu-google-client-secret:latest"
+fi
+
+# Step 3: Set PUBLIC_BASE_URL and wire OAuth secrets (when ready).
+echo "=== Finalizing ${SERVICE_NAME} with PUBLIC_BASE_URL=${PUBLIC_URL} ==="
 gcloud run services update "${SERVICE_NAME}" \
   --region="${GCP_REGION}" \
   --project="${GCP_PROJECT_ID}" \
-  --update-env-vars="PUBLIC_BASE_URL=${PUBLIC_URL}"
+  --update-env-vars="PUBLIC_BASE_URL=${PUBLIC_URL}" \
+  --set-secrets="${FINAL_SECRETS}"
 
 SCHED_JOB="${SERVICE_NAME}-auto-update"
 if [[ "${AUTO_UPDATE}" == "true" ]]; then
@@ -480,24 +395,24 @@ if [[ -n "${CUSTOM_DOMAIN}" ]]; then
   echo "      its managed TLS certificate (usually 5-15 min; keeping Gray Cloud afterward"
   echo "      is recommended; if you enable Orange Cloud later, use SSL/TLS Full (strict))."
   echo "    - See docs/custom-domain.md for the full Cloudflare DNS walkthrough."
-  echo ""
-  echo "  OAuth Callback (add this in Google Cloud Console -> Google Auth Platform -> Clients -> Authorized redirect URIs):"
-  echo "    ${PUBLIC_URL}/auth/google/callback"
-  echo ""
-  echo "  Windows Cab Agent server_url (use this in 'piu-yt-agent.exe setup' or agent.json):"
-  echo "    ${PUBLIC_URL}"
 else
   echo "  Live URL:     ${SERVICE_URL}"
-  echo "  OAuth Callback (add this in Google Cloud Console -> OAuth Web Client):"
-  echo "    ${SERVICE_URL}/auth/google/callback"
 fi
+echo "  Windows Cab Agent server_url: ${PUBLIC_URL}"
 if [[ "${AUTO_UPDATE}" == "true" ]]; then
   echo "  Auto-update:  Enabled (Cloud Scheduler '${SCHED_JOB}' runs daily at 4:00 AM ${TIMEZONE})"
 else
   echo "  Auto-update:  Disabled (trigger manually from Admin tab or resume '${SCHED_JOB}')"
 fi
 echo ""
-echo "Next steps:"
-echo "  1. Open ${PUBLIC_URL}, sign in with Google, open the Admin tab, and create your first cab to get its cab_token."
-echo "  2. Edit cab allowlists anytime in the Admin tab OR directly in Firestore Console (collection: cabs)."
-echo "  3. Run scripts/install-agent.ps1 on your Windows OBS PC (or update server_url in piu-yt-agent.exe setup)."
+if [[ "${OAUTH_SECRETS_READY}" == "true" ]]; then
+  echo "Next steps:"
+  echo "  1. Open ${PUBLIC_URL}, sign in with Google, open the Admin tab, and create your first cab to get its cab_token."
+  echo "  2. Edit cab allowlists anytime in the Admin tab OR directly in Firestore Console (collection: cabs)."
+  echo "  3. Run scripts/install-agent.ps1 on your Windows OBS PC."
+else
+  echo "Next steps:"
+  echo "  1. Finish Google OAuth setup (create Web Client with redirect URI ${PUBLIC_URL}/auth/google/callback)."
+  echo "  2. Re-run bash deploy/gcp-deploy.sh (or set GOOGLE_OAUTH_JSON=<path>) to enable sign-in."
+  echo "  3. Open ${PUBLIC_URL}, create your first cab in Admin, and run scripts/install-agent.ps1."
+fi

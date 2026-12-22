@@ -122,6 +122,12 @@ func (s *Server) desiredAgentVersion() string {
 	return ""
 }
 
+func (s *Server) oauthConfigured() bool {
+	return s.google != nil &&
+		strings.TrimSpace(s.google.ClientID) != "" &&
+		strings.TrimSpace(s.google.ClientSecret) != ""
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
 }
@@ -138,7 +144,11 @@ func (s *Server) registerRoutes() {
 	})
 	s.mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(sub))))
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": s.cfg.ServerVersion})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":               true,
+			"version":          s.cfg.ServerVersion,
+			"oauth_configured": s.oauthConfigured(),
+		})
 	})
 
 	// Google OAuth routes.
@@ -200,6 +210,12 @@ func (s *Server) isGlobalAdmin(email string) bool {
 // --- Google OAuth ---
 
 func (s *Server) handleGoogleLogin(w http.ResponseWriter, r *http.Request) {
+	if !s.oauthConfigured() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error": "Google OAuth credentials are not configured yet. Finish the deploy script OAuth setup or set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.",
+		})
+		return
+	}
 	state, err := crypto.RandomToken(24)
 	if err != nil {
 		s.cfg.Logger.Error("Failed to generate OAuth state token", "err", err)
@@ -225,6 +241,12 @@ func (s *Server) handleGoogleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
+	if !s.oauthConfigured() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error": "Google OAuth credentials are not configured yet. Finish the deploy script OAuth setup or set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.",
+		})
+		return
+	}
 	if errParam := r.URL.Query().Get("error"); errParam != "" {
 		s.cfg.Logger.Warn("OAuth callback returned error", "oauth_error", errParam)
 		http.Redirect(w, r, "/?auth_error="+errParam, http.StatusFound)
@@ -358,7 +380,10 @@ type cabView struct {
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	u, ok := s.currentUser(r)
 	if !ok {
-		writeJSON(w, http.StatusOK, map[string]any{"authenticated": false})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"authenticated":    false,
+			"oauth_configured": s.oauthConfigured(),
+		})
 		return
 	}
 
@@ -405,7 +430,8 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"authenticated": true,
+		"authenticated":    true,
+		"oauth_configured": s.oauthConfigured(),
 		"user": map[string]any{
 			"name":            u.Name,
 			"email":           u.Email,
@@ -542,6 +568,10 @@ func (s *Server) handleUploadReplay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !s.oauthConfigured() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Google OAuth is not configured on this server yet."})
+		return
+	}
 	if _, err := s.google.ValidAccessTokenCloud(r.Context(), s.store, u.GoogleSub); err != nil {
 		s.cfg.Logger.Warn("Failed to validate Google token for upload", "cab_id", cab.ID, "user", u.Email, "err", err)
 		if errors.Is(err, auth.ErrReauthRequired) {
@@ -670,6 +700,10 @@ func (s *Server) handleRetryJob(w http.ResponseWriter, r *http.Request) {
 	}
 	if job.Status != cloudstore.JobStatusFailed {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Only failed jobs can be retried."})
+		return
+	}
+	if !s.oauthConfigured() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Google OAuth is not configured on this server yet."})
 		return
 	}
 	if _, err := s.google.ValidAccessTokenCloud(r.Context(), s.store, u.GoogleSub); err != nil {
@@ -1315,6 +1349,10 @@ func (s *Server) handleAgentClaimJob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Mint a short-lived (1-hour) YouTube access token on GCP; refresh token & client secret NEVER leave GCP.
+	if !s.oauthConfigured() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Google OAuth is not configured on this server yet"})
+		return
+	}
 	accessToken, err := s.google.ValidAccessTokenCloud(r.Context(), s.store, job.UserSub)
 	if err != nil {
 		s.cfg.Logger.Warn("Failed to mint YouTube access token for agent claim", "cab_id", cab.ID, "job_id", job.ID, "user", job.UserEmail, "err", err)

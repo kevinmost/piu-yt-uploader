@@ -1,6 +1,8 @@
 (() => {
   const alertBanner = document.getElementById("alert-banner");
   const signedOutView = document.getElementById("signed-out-view");
+  const oauthPendingNotice = document.getElementById("oauth-pending-notice");
+  const googleSigninBtn = document.getElementById("google-signin-btn");
   const signedInView = document.getElementById("signed-in-view");
   const userAvatar = document.getElementById("user-avatar");
   const userName = document.getElementById("user-name");
@@ -509,6 +511,9 @@
       if (!data.authenticated) {
         signedInView.classList.add("hidden");
         signedOutView.classList.remove("hidden");
+        const configured = data.oauth_configured !== false;
+        oauthPendingNotice.classList.toggle("hidden", configured);
+        googleSigninBtn.classList.toggle("hidden", !configured);
         return;
       }
 
