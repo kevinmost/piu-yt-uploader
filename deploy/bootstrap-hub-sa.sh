@@ -208,7 +208,14 @@ if gcloud iam workload-identity-pools providers describe "${WIF_PROVIDER_ID}" \
   --project="${PROJECT_ID}" \
   --location="global" \
   --workload-identity-pool="${WIF_POOL}" >/dev/null 2>&1; then
-  echo "    OIDC Provider '${WIF_PROVIDER_ID}' already exists."
+  echo "    OIDC Provider '${WIF_PROVIDER_ID}' already exists; syncing attribute condition for ${GITHUB_REPO}..."
+  gcloud iam workload-identity-pools providers update-oidc "${WIF_PROVIDER_ID}" \
+    --project="${PROJECT_ID}" \
+    --location="global" \
+    --workload-identity-pool="${WIF_POOL}" \
+    --issuer-uri="https://token.actions.githubusercontent.com" \
+    --attribute-mapping="google.subject=assertion.sub,attribute.actor=assertion.actor,attribute.repository=assertion.repository,attribute.ref=assertion.ref" \
+    --attribute-condition="assertion.repository == '${GITHUB_REPO}'"
 else
   gcloud iam workload-identity-pools providers create-oidc "${WIF_PROVIDER_ID}" \
     --project="${PROJECT_ID}" \
