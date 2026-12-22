@@ -10,8 +10,8 @@ cd "${REPO_ROOT}"
 
 export CLOUDSDK_CONFIG="${CLOUDSDK_CONFIG:-${REPO_ROOT}/.gcloud}"
 export CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK="true"
-export CLOUDSDK_ACTIVE_CONFIG_NAME="default"
-unset CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE \
+unset CLOUDSDK_ACTIVE_CONFIG_NAME \
+  CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE \
   CLOUDSDK_CORE_ACCOUNT \
   CLOUDSDK_CORE_PROJECT \
   CLOUDSDK_CORE_QUOTA_PROJECT \
@@ -46,16 +46,8 @@ HUB_ADMIN_EMAILS="${HUB_ADMIN_EMAILS:-}"
 AR_REPO="cloud-run-source-deploy"
 IMAGE_URI="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/${SERVICE_NAME}:latest"
 
-USERS_BASE_URL="${HUB_USERS_BASE_URL:-}"
-ADMIN_BASE_URL="${HUB_ADMIN_BASE_URL:-}"
-USERS_BASE_URL="${USERS_BASE_URL%/}"
-ADMIN_BASE_URL="${ADMIN_BASE_URL%/}"
-
-if [ -z "${USERS_BASE_URL}" ] && [ -n "${ADMIN_BASE_URL}" ]; then
-  USERS_BASE_URL="${ADMIN_BASE_URL}"
-elif [ -z "${ADMIN_BASE_URL}" ] && [ -n "${USERS_BASE_URL}" ]; then
-  ADMIN_BASE_URL="${USERS_BASE_URL}"
-fi
+BASE_URL="${HUB_BASE_URL:-${HUB_USERS_BASE_URL:-}}"
+BASE_URL="${BASE_URL%/}"
 
 ACTIVE_ACCOUNT="$(gcloud auth list --filter=status:ACTIVE --format='value(account)' 2>/dev/null || true)"
 if [ "${USING_SA}" != "true" ] && [ -z "${ACTIVE_ACCOUNT}" ]; then
@@ -155,14 +147,13 @@ else
   echo "      Run 'mise run fnox:store-gcloud-api-credentials' and re-run 'mise run hub:deploy'." >&2
 fi
 
-if [ -z "${USERS_BASE_URL}" ] && [ -z "${ADMIN_BASE_URL}" ]; then
+if [ -z "${BASE_URL}" ]; then
   EXISTING_RUN_URL="$(gcloud run services describe "${SERVICE_NAME}" \
     --region="${REGION}" \
     --project="${PROJECT_ID}" \
     --format='value(status.url)' 2>/dev/null || true)"
   if [ -n "${EXISTING_RUN_URL}" ]; then
-    USERS_BASE_URL="${EXISTING_RUN_URL%/}"
-    ADMIN_BASE_URL="${EXISTING_RUN_URL%/}"
+    BASE_URL="${EXISTING_RUN_URL%/}"
   fi
 fi
 
@@ -172,11 +163,8 @@ ENV_PAIRS=(
   "GITHUB_REPO=${GITHUB_REPO}"
   "HUB_ADMIN_EMAILS=${HUB_ADMIN_EMAILS}"
 )
-if [ -n "${USERS_BASE_URL}" ]; then
-  ENV_PAIRS+=("USERS_BASE_URL=${USERS_BASE_URL}")
-fi
-if [ -n "${ADMIN_BASE_URL}" ]; then
-  ENV_PAIRS+=("ADMIN_BASE_URL=${ADMIN_BASE_URL}")
+if [ -n "${BASE_URL}" ]; then
+  ENV_PAIRS+=("BASE_URL=${BASE_URL}")
 fi
 
 # Join with '|' using gcloud's custom delimiter syntax (^|^) so commas in
@@ -224,14 +212,13 @@ RUN_URL="$(gcloud run services describe "${SERVICE_NAME}" \
   --region="${REGION}" \
   --project="${PROJECT_ID}" \
   --format='value(status.url)')"
-if [ -z "${USERS_BASE_URL}" ] && [ -z "${ADMIN_BASE_URL}" ] && [ -n "${RUN_URL}" ]; then
-  USERS_BASE_URL="${RUN_URL%/}"
-  ADMIN_BASE_URL="${RUN_URL%/}"
-  echo "==> No custom domains set; configuring single-host mode on ${ADMIN_BASE_URL}..."
+if [ -z "${BASE_URL}" ] && [ -n "${RUN_URL}" ]; then
+  BASE_URL="${RUN_URL%/}"
+  echo "==> No custom domain set; configuring BASE_URL on ${BASE_URL}..."
   gcloud run services update "${SERVICE_NAME}" \
     --region="${REGION}" \
     --project="${PROJECT_ID}" \
-    --update-env-vars="^|^USERS_BASE_URL=${USERS_BASE_URL}|ADMIN_BASE_URL=${ADMIN_BASE_URL}" \
+    --update-env-vars="^|^BASE_URL=${BASE_URL}" \
     --quiet
 fi
 echo ""
@@ -253,10 +240,8 @@ is_apex_domain() {
   [ "${dots}" -eq 1 ]
 }
 
-USERS_DOMAIN=""
-ADMIN_DOMAIN=""
-[ -n "${USERS_BASE_URL}" ] && USERS_DOMAIN="$(extract_host "${USERS_BASE_URL}")"
-[ -n "${ADMIN_BASE_URL}" ] && ADMIN_DOMAIN="$(extract_host "${ADMIN_BASE_URL}")"
+HUB_DOMAIN=""
+[ -n "${BASE_URL}" ] && HUB_DOMAIN="$(extract_host "${BASE_URL}")"
 
 detect_cloudflare_apex() {
   local candidate="$1"
@@ -529,15 +514,12 @@ check_or_map_domain() {
   fi
 }
 
-check_or_map_domain "USERS_DOMAIN" "${USERS_DOMAIN}"
-if [ "${ADMIN_DOMAIN}" != "${USERS_DOMAIN}" ]; then
-  check_or_map_domain "ADMIN_DOMAIN" "${ADMIN_DOMAIN}"
-fi
+check_or_map_domain "HUB_DOMAIN" "${HUB_DOMAIN}"
 
-if [ -n "${ADMIN_BASE_URL}" ]; then
+if [ -n "${BASE_URL}" ]; then
   echo ""
   echo "OAuth Authorized redirect URI for ${SERVICE_NAME}:"
-  echo "  ${ADMIN_BASE_URL}/auth/google/callback"
+  echo "  ${BASE_URL}/admin/deploy/auth/google/callback"
 fi
 
 if [ "${PUBLIC_ACCESS_BLOCKED}" = "true" ]; then

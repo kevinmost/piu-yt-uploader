@@ -20,17 +20,14 @@ func main() {
 	logger := logging.NewCloudLogger(os.Stdout, logging.ParseLevel(os.Getenv("LOG_LEVEL")))
 
 	port := envOr("PORT", "8080")
-	adminBaseURL := strings.TrimRight(strings.TrimSpace(os.Getenv("ADMIN_BASE_URL")), "/")
-	if adminBaseURL == "" {
-		adminBaseURL = strings.TrimRight(strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL")), "/")
-	}
-	if adminBaseURL == "" {
-		adminBaseURL = "http://localhost:" + port
-	}
-	usersBaseURL := strings.TrimRight(strings.TrimSpace(os.Getenv("USERS_BASE_URL")), "/")
-	if usersBaseURL == "" {
-		usersBaseURL = adminBaseURL
-	}
+	baseURL := firstNonEmpty(
+		os.Getenv("BASE_URL"),
+		os.Getenv("PUBLIC_BASE_URL"),
+		os.Getenv("USERS_BASE_URL"),
+		os.Getenv("ADMIN_BASE_URL"),
+		"http://localhost:"+port,
+	)
+	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -64,13 +61,12 @@ func main() {
 	cid := strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_ID"))
 	csec := strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_SECRET"))
 	if cid == "" || csec == "" {
-		logger.Warn("Hub Google OAuth credentials not set; /deploy sign-in will return 503 until configured")
+		logger.Warn("Hub Google OAuth credentials not set; /admin/deploy sign-in will return 503 until configured")
 	}
 
 	srv, err := hub.NewServer(hub.Config{
 		Version:            version,
-		UsersBaseURL:       usersBaseURL,
-		AdminBaseURL:       adminBaseURL,
+		BaseURL:            baseURL,
 		HubAdminEmails:     splitCSV(os.Getenv("HUB_ADMIN_EMAILS")),
 		Directory:          directory,
 		GoogleClientID:     cid,
@@ -97,8 +93,7 @@ func main() {
 	go func() {
 		logger.Info("Stream Cab hub listening",
 			"addr", httpServer.Addr,
-			"users_url", usersBaseURL,
-			"admin_url", adminBaseURL,
+			"base_url", baseURL,
 			"directory_backend", directoryBackend,
 			"version", version,
 		)
@@ -119,6 +114,15 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 func splitCSV(raw string) []string {

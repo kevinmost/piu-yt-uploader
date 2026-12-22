@@ -12,8 +12,8 @@ cd "${REPO_ROOT}"
 
 export CLOUDSDK_CONFIG="${CLOUDSDK_CONFIG:-${REPO_ROOT}/.gcloud}"
 export CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK="true"
-export CLOUDSDK_ACTIVE_CONFIG_NAME="default"
 unset GOOGLE_APPLICATION_CREDENTIALS \
+  CLOUDSDK_ACTIVE_CONFIG_NAME \
   CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE \
   CLOUDSDK_CORE_ACCOUNT \
   CLOUDSDK_CORE_PROJECT \
@@ -245,7 +245,7 @@ printf '%s' "${SA_EMAIL}" | fnox set HUB_DEPLOYER_SA
 echo ""
 echo "Done! Keyless Workload Identity Federation configured (no static SA keys created)."
 echo "Next steps:"
-echo "  1. Ensure HUB_GCP_PROJECT_ID, HUB_USERS_BASE_URL, and HUB_ADMIN_BASE_URL are set with 'fnox set'."
+echo "  1. Ensure HUB_GCP_PROJECT_ID is set with 'fnox set' (and optionally HUB_BASE_URL for a custom domain)."
 echo "  2. Configure Hub Google OAuth with 'mise run fnox:store-gcloud-api-credentials'."
 echo "  3. Deploy the Hub with 'mise run hub:deploy'."
 echo "  4. Commit & push fnox.toml so GitHub Actions deploys automatically via OIDC."

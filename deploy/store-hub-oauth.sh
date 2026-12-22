@@ -12,8 +12,8 @@ cd "${REPO_ROOT}"
 
 export CLOUDSDK_CONFIG="${CLOUDSDK_CONFIG:-${REPO_ROOT}/.gcloud}"
 export CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK="true"
-export CLOUDSDK_ACTIVE_CONFIG_NAME="default"
 unset GOOGLE_APPLICATION_CREDENTIALS \
+  CLOUDSDK_ACTIVE_CONFIG_NAME \
   CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE \
   CLOUDSDK_CORE_ACCOUNT \
   CLOUDSDK_CORE_PROJECT \
@@ -24,32 +24,32 @@ unset GOOGLE_APPLICATION_CREDENTIALS \
 PROJECT_ID="${HUB_GCP_PROJECT_ID:-}"
 REGION="${HUB_GCP_REGION:-us-central1}"
 SERVICE_NAME="${HUB_SERVICE_NAME:-stream-cab-hub}"
-ADMIN_BASE_URL="${HUB_ADMIN_BASE_URL:-${HUB_USERS_BASE_URL:-}}"
-ADMIN_BASE_URL="${ADMIN_BASE_URL%/}"
+BASE_URL="${HUB_BASE_URL:-${HUB_USERS_BASE_URL:-}}"
+BASE_URL="${BASE_URL%/}"
 
 if [ -z "${PROJECT_ID}" ]; then
   echo "ERROR: HUB_GCP_PROJECT_ID is not set." >&2
   echo "       Run: fnox set HUB_GCP_PROJECT_ID" >&2
   exit 1
 fi
-if [ -z "${ADMIN_BASE_URL}" ]; then
-  ADMIN_BASE_URL="$(gcloud run services describe "${SERVICE_NAME}" \
+if [ -z "${BASE_URL}" ]; then
+  BASE_URL="$(gcloud run services describe "${SERVICE_NAME}" \
     --region="${REGION}" \
     --project="${PROJECT_ID}" \
     --format='value(status.url)' 2>/dev/null || true)"
-  ADMIN_BASE_URL="${ADMIN_BASE_URL%/}"
+  BASE_URL="${BASE_URL%/}"
 fi
-if [ -z "${ADMIN_BASE_URL}" ]; then
-  echo "ERROR: HUB_ADMIN_BASE_URL is not set and Cloud Run service '${SERVICE_NAME}' is not deployed yet." >&2
+if [ -z "${BASE_URL}" ]; then
+  echo "ERROR: HUB_BASE_URL is not set and Cloud Run service '${SERVICE_NAME}' is not deployed yet." >&2
   echo "       Either set a custom domain with:" >&2
-  echo "         fnox set HUB_ADMIN_BASE_URL   (e.g. https://admin.example.com)" >&2
-  echo "       Or deploy first in single-host *.run.app mode with:" >&2
+  echo "         fnox set HUB_BASE_URL   (e.g. https://example.com)" >&2
+  echo "       Or deploy first on *.run.app with:" >&2
   echo "         mise run hub:deploy" >&2
   echo "       Then re-run 'mise run fnox:store-gcloud-api-credentials' and 'mise run hub:deploy'." >&2
   exit 1
 fi
 
-CALLBACK_URL="${ADMIN_BASE_URL}/auth/google/callback"
+CALLBACK_URL="${BASE_URL}/admin/deploy/auth/google/callback"
 
 cat <<EOF
 === Stream Cab Hub — Google OAuth Setup ===
@@ -66,8 +66,8 @@ Project: ${PROJECT_ID}
      - https://www.googleapis.com/auth/cloud-platform
 
    Why cloud-platform?
-     ONLY the /deploy wizard requests this scope, so arcade owners can let the
-     Hub provision their own Cloud Run service, Firestore DB, GCS bucket, and
+     ONLY the /admin/deploy wizard requests this scope, so arcade owners can let
+     the Hub provision their own Cloud Run service, Firestore DB, GCS bucket, and
      Secret Manager entries inside their own Google Cloud project. Player views
      and normal arcade admin pages never request this scope.
 
@@ -76,7 +76,7 @@ Project: ${PROJECT_ID}
 
    Application type: Web application
    Authorized JavaScript origins:
-     ${ADMIN_BASE_URL}
+     ${BASE_URL}
    Authorized redirect URIs:
      ${CALLBACK_URL}
 

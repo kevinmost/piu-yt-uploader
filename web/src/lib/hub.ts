@@ -15,8 +15,7 @@ export function parseArcadeMeta(): HubArcadeMeta {
     arcade_slug: "",
     arcade_name: "",
     mode: "",
-    users_base_url: "",
-    admin_base_url: "",
+    base_url: "",
   };
   const tag = document.querySelector('meta[name="stream-cab-hub"]');
   if (!tag) return empty;
@@ -27,8 +26,7 @@ export function parseArcadeMeta(): HubArcadeMeta {
       arcade_slug: String(parsed.arcade_slug || "").trim(),
       arcade_name: String(parsed.arcade_name || "").trim(),
       mode: parsed.mode === "player" || parsed.mode === "admin" ? parsed.mode : "",
-      users_base_url: trimTrailingSlash(String(parsed.users_base_url || "").trim()),
-      admin_base_url: trimTrailingSlash(String(parsed.admin_base_url || "").trim()),
+      base_url: trimTrailingSlash(String(parsed.base_url || "").trim()),
     };
   } catch {
     return empty;
@@ -37,11 +35,8 @@ export function parseArcadeMeta(): HubArcadeMeta {
 
 export function parseHubPageConfig(): HubPageConfig {
   const fallback: HubPageConfig = {
-    users_base_url: window.location.origin,
-    admin_base_url: window.location.origin,
-    users_host: window.location.host,
-    admin_host: window.location.host,
-    single_host: true,
+    base_url: window.location.origin,
+    host: window.location.host,
     github_repo: "kevinmost/stream-cab",
     default_region: "us-central1",
     version: "",
@@ -51,11 +46,8 @@ export function parseHubPageConfig(): HubPageConfig {
   try {
     const parsed = JSON.parse(tag.getAttribute("content") || "{}") as Partial<HubPageConfig>;
     return {
-      users_base_url: trimTrailingSlash(parsed.users_base_url || fallback.users_base_url),
-      admin_base_url: trimTrailingSlash(parsed.admin_base_url || fallback.admin_base_url),
-      users_host: parsed.users_host || fallback.users_host,
-      admin_host: parsed.admin_host || fallback.admin_host,
-      single_host: Boolean(parsed.single_host),
+      base_url: trimTrailingSlash(parsed.base_url || fallback.base_url),
+      host: parsed.host || fallback.host,
       github_repo: parsed.github_repo || fallback.github_repo,
       default_region: parsed.default_region || fallback.default_region,
       version: parsed.version || "",
@@ -137,17 +129,15 @@ export function loginURL(meta: HubArcadeMeta): string {
 }
 
 export function playerArcadeURL(meta: HubArcadeMeta): string {
-  if (meta.users_base_url && meta.arcade_slug) {
-    return `${meta.users_base_url}/${encodeURIComponent(meta.arcade_slug)}`;
+  if (meta.base_url && meta.arcade_slug) {
+    return `${meta.base_url}/${encodeURIComponent(meta.arcade_slug)}`;
   }
   return meta.api_base || window.location.origin;
 }
 
 export function adminArcadeURL(meta: HubArcadeMeta): string {
-  if (meta.admin_base_url && meta.arcade_slug) {
-    const sameHost = meta.users_base_url === meta.admin_base_url;
-    const prefix = sameHost ? "/admin/" : "/";
-    return `${meta.admin_base_url}${prefix}${encodeURIComponent(meta.arcade_slug)}`;
+  if (meta.base_url && meta.arcade_slug) {
+    return `${meta.base_url}/admin/${encodeURIComponent(meta.arcade_slug)}`;
   }
   return "";
 }

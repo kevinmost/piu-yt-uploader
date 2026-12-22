@@ -36,7 +36,7 @@ Windows OBS PC (stream-cab-daemon.exe)
 
 ## Features
 
-- **Clean arcade links with isolated backends:** Every arcade gets clean player (`https://stream.cab/<slug>`) and admin (`https://admin.stream.cab/<slug>`) URLs backed by its own Google Cloud Run service, Firestore database, and YouTube upload quota.
+- **Clean arcade links with isolated backends:** Every arcade gets clean player (`https://stream.cab/<slug>`) and admin (`https://stream.cab/admin/<slug>`) URLs backed by its own Google Cloud Run service, Firestore database, and YouTube upload quota.
 - **Unlisted-only directory:** Arcades are looked up strictly by slug—there is no public browse or directory-listing endpoint.
 - **Multi-cab with granular allowlists:** Manage `allowed_emails`, `trigger_emails`, and `admin_emails` per cabinet in the in-app **Admin** tab or directly in **Firestore Studio** (`cabs/<cab-id>`).
 - **Live cab health dashboard:** Inspect daemon online status, daemon version, OBS WebSocket connection, Replay Buffer state, and 48-hour replay count in real time—plus run a live **Test Trigger OBS Save** check right from each cab card.
@@ -76,8 +76,8 @@ Setting up your arcade has two parts:
 
 **Prerequisite:** A Google Cloud project with billing enabled. Typical arcade traffic stays comfortably within Google Cloud's free tiers.
 
-1. Open **[`https://admin.stream.cab/deploy`](https://admin.stream.cab/deploy)** and sign in with Google. *(Only the `/deploy` wizard requests Cloud Platform access so it can provision resources inside your own GCP project; normal player and admin pages never request it.)*
-2. Choose your **Arcade Name** and **URL Slug** (which becomes `https://stream.cab/<slug>` for players and `https://admin.stream.cab/<slug>` for staff).
+1. Open **[`https://stream.cab/admin/deploy`](https://stream.cab/admin/deploy)** and sign in with Google. *(Only the `/admin/deploy` wizard requests Cloud Platform access so it can provision resources inside your own GCP project; its session cookie is scoped to `Path=/admin/deploy` and normal player and admin pages never request it.)*
+2. Choose your **Arcade Name** and **URL Slug** (which becomes `https://stream.cab/<slug>` for players and `https://stream.cab/admin/<slug>` for staff).
 3. Select your Google Cloud project (the wizard flags if billing isn't enabled yet).
 4. Enter your global **Admin Emails** (comma-separated Google emails), choose a region, timezone, optional replay title prefix, and nightly auto-update preference.
 5. Click **Deploy to Google Cloud**. Your Cloud Run service provisions in your GCP project and immediately prints your exact **Authorized JavaScript origin** and **Authorized redirect URI** (`https://<your-backend>.run.app/auth/google/callback`) alongside direct Google Auth Platform links.
@@ -85,7 +85,7 @@ Setting up your arcade has two parts:
 7. Drag and drop the downloaded `client_secret_*.json` file (or paste Client ID & Secret) into the wizard. It is written straight to **your project's Secret Manager** and never stored by the Hub.
 8. Click **Revoke Installer Access & Sign Out** when finished to immediately revoke the wizard's temporary access token.
 
-Your backend stays on its free `*.run.app` HTTPS URL with zero custom domain setup required—players use `https://stream.cab/<slug>` and admins use `https://admin.stream.cab/<slug>`.
+Your backend stays on its free `*.run.app` HTTPS URL with zero custom domain setup required—players use `https://stream.cab/<slug>` and admins use `https://stream.cab/admin/<slug>`.
 
 #### Automatic Updates (Tag-Locked)
 
@@ -98,7 +98,7 @@ Both your arcade's Cloud Run backend and every connected Windows Cab Daemon stay
 
 ### 2. Per-Cab Setup (Repeat for Each Cabinet)
 
-1. Open **`https://admin.stream.cab/<slug>`**, sign in with Google as a global admin, and click **Create Cab & Generate Token**.
+1. Open **`https://stream.cab/admin/<slug>`**, sign in with Google as a global admin, and click **Create Cab & Generate Token**.
 2. Configure the cabinet's fields (stored in Firestore at `cabs/<cab-id>` and editable anytime in the **Admin** tab or **Google Cloud Console → Firestore Studio** with no restart required):
    - `name` (string): Display name shown in the cab picker
    - `allowed_emails` (array of strings): Players who can preview time-lapses and upload replays from this cab
@@ -113,7 +113,7 @@ irm https://raw.githubusercontent.com/kevinmost/stream-cab/main/scripts/install-
 
 The installer downloads and SHA-256-verifies `stream-cab-daemon.exe` from GitHub Releases (or pins to `$env:STREAM_CAB_VERSION` if set), installs `ffmpeg` via `winget` if missing, seals your `cab_token` and `obs_ws_password` with Windows DPAPI, and registers a silent `conhost.exe --headless` startup Scheduled Task (`StreamCab-Daemon`).
 
-5. Back at **`https://admin.stream.cab/<slug>`**, confirm that cabinet shows green **Daemon Online**, **OBS Connected**, and **Replay Buffer Active** badges, and click **Test Trigger OBS Save** to verify end-to-end replay saving.
+5. Back at **`https://stream.cab/admin/<slug>`**, confirm that cabinet shows green **Daemon Online**, **OBS Connected**, and **Replay Buffer Active** badges, and click **Test Trigger OBS Save** to verify end-to-end replay saving.
 6. Repeat steps 1–5 for any additional cabinets at your arcade.
 
 ### Logs & Troubleshooting
@@ -128,20 +128,20 @@ The installer downloads and SHA-256-verifies `stream-cab-daemon.exe` from GitHub
 
 ## For Hub Admins (Self-Hosting)
 
-**Most arcades do not need to self-host a Hub.** Using `https://admin.stream.cab/deploy` (above) connects you to the shared Hub while keeping all your data, OAuth credentials, and YouTube quota completely inside your own GCP project.
+**Most arcades do not need to self-host a Hub.** Using `https://stream.cab/admin/deploy` (above) connects you to the shared Hub while keeping all your data, OAuth credentials, and YouTube quota completely inside your own GCP project.
 
-Self-hosting the Hub (`cmd/hub`) is designed for forks or communities that want their own domains (for example `https://users.example.com` and `https://admin.example.com`, or `https://example.com` and `https://admin.example.com`). The workflow is completely hermetic—**`mise` is the only tool prerequisite**—using pinned `go`, `node`, `pnpm`, `fnox`, `age`, `jq`, `python`, and `gcloud` (isolated under `.gcloud/`) plus `age`-encrypted secrets in [`fnox.toml`](fnox.toml):
+Self-hosting the Hub (`cmd/hub`) is designed for forks or communities that want their own domain (for example `https://example.com` — or omit it to use the Cloud Run `*.run.app` URL directly). The workflow is completely hermetic—**`mise` is the only tool prerequisite**—using pinned `go`, `node`, `pnpm`, `fnox`, `age`, `jq`, `python`, and `gcloud` (isolated under `.gcloud/`) plus `age`-encrypted secrets in [`fnox.toml`](fnox.toml):
 
 ```bash
 mise install
 mise run secrets:keygen                  # save ~/.config/fnox/stream-cab-age.txt to your password manager & GitHub secret FNOX_AGE_KEY; add public key to fnox.toml
 fnox set HUB_GCP_PROJECT_ID
-fnox set HUB_USERS_BASE_URL              # e.g. https://users.example.com
-fnox set HUB_ADMIN_BASE_URL              # e.g. https://admin.example.com
+# Optional custom domain (omit to run on the Cloud Run *.run.app URL):
+# fnox set HUB_BASE_URL                  # e.g. https://example.com
 mise run gcloud:auth
 mise run hub:bootstrap-sa                # enables APIs, ensures Firestore, creates deployer SA & sets up keyless WIF in fnox.toml
 mise run fnox:store-gcloud-api-credentials # prints project-scoped OAuth steps & encrypts ID/secret into fnox.toml
-mise run hub:deploy                      # builds Dockerfile.hub, deploys Cloud Run, syncs OAuth secrets & prints DNS records
+mise run hub:deploy                      # builds Dockerfile.hub, deploys Cloud Run, syncs OAuth secrets & configures DNS
 ```
 
 Once `FNOX_AGE_KEY` is configured as a GitHub Actions secret and `HUB_GCP_PROJECT_ID` is stored in `fnox.toml`, pushes to `main` touching Hub or web UI files automatically run tests and redeploy via [`.github/workflows/deploy-hub.yml`](.github/workflows/deploy-hub.yml).
@@ -170,11 +170,11 @@ Both binaries run locally with zero GCP setup required and automatically trigger
   export ADMIN_EMAILS="you@gmail.com"
   mise run server:dev
   ```
-- **Hub** (runs in single-host mode on `http://localhost:8080` with an in-memory slug directory):
+- **Hub** (runs on `http://localhost:8080` with an in-memory slug directory):
   ```bash
   mise run hub:dev
   ```
-  In single-host mode, `/` serves the player landing page, `/{slug}` opens the player app, `/admin` serves the admin home, `/admin/{slug}` opens arcade management, and `/deploy` opens the installer wizard.
+  Routes: `/` serves the player landing page, `/{slug}` opens the player app, `/admin` serves the admin home, `/admin/{slug}` opens arcade management, and `/admin/deploy` opens the installer wizard.
 - **Web UI HMR dev server** (proxies API requests to `http://localhost:8080`):
   ```bash
   mise run web:dev

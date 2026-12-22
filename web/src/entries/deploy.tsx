@@ -140,7 +140,7 @@ function DeployApp() {
   const [dragActive, setDragActive] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const adminHome = cfg.single_host ? "/admin" : "/";
+  const adminHome = "/admin";
   const activeProjectID = (manualProject ? manualProjectInput : selectedProject)
     .trim()
     .toLowerCase();
@@ -172,7 +172,7 @@ function DeployApp() {
     const authError = params.get("auth_error");
     if (authError) {
       setError(`Google Sign-In failed (${authError}). Please try again.`);
-      window.history.replaceState({}, "", "/deploy");
+      window.history.replaceState({}, "", "/admin/deploy");
     }
 
     async function init() {
@@ -182,13 +182,7 @@ function DeployApp() {
         setMe(data);
         setCfg((prev) => ({
           ...prev,
-          users_base_url: data.users_base_url
-            ? trimTrailingSlash(data.users_base_url)
-            : prev.users_base_url,
-          admin_base_url: data.admin_base_url
-            ? trimTrailingSlash(data.admin_base_url)
-            : prev.admin_base_url,
-          single_host: typeof data.single_host === "boolean" ? data.single_host : prev.single_host,
+          base_url: data.base_url ? trimTrailingSlash(data.base_url) : prev.base_url,
           github_repo: data.github_repo || prev.github_repo,
           default_region: data.default_region || prev.default_region,
           version: data.version || prev.version,
@@ -299,8 +293,7 @@ function DeployApp() {
     const seen = new Set<string>();
     const list: string[] = [];
     for (const candidate of [
-      cfg.users_base_url,
-      cfg.admin_base_url,
+      cfg.base_url,
       deployResult.service_url || deployResult.public_url,
     ]) {
       if (!candidate) continue;
@@ -315,7 +308,7 @@ function DeployApp() {
       }
     }
     return list;
-  }, [cfg.users_base_url, cfg.admin_base_url, deployResult]);
+  }, [cfg.base_url, deployResult]);
 
   function handleArcadeNameChange(next: string) {
     setArcadeName(next);
@@ -456,13 +449,11 @@ function DeployApp() {
     } catch {
       // Redirect even if revoke request fails.
     }
-    window.location.href = "/deploy";
+    window.location.href = "/admin/deploy";
   }
 
-  const playerPreviewURL = normalizedSlug ? `${cfg.users_base_url}/${normalizedSlug}` : "";
-  const adminPreviewURL = normalizedSlug
-    ? `${cfg.admin_base_url}${cfg.single_host ? "/admin/" : "/"}${normalizedSlug}`
-    : "";
+  const playerPreviewURL = normalizedSlug ? `${cfg.base_url}/${normalizedSlug}` : "";
+  const adminPreviewURL = normalizedSlug ? `${cfg.base_url}/admin/${normalizedSlug}` : "";
 
   const completedPlayerURL = deployResult ? deployResult.player_url || deployResult.public_url : "";
   const completedAdminURL = deployResult ? deployResult.admin_url || deployResult.public_url : "";
@@ -544,7 +535,7 @@ function DeployApp() {
           <div className="mt-6 flex flex-wrap items-center gap-3">
             {me?.oauth_configured ? (
               <a
-                href="/auth/google/login"
+                href="/admin/deploy/auth/google/login"
                 className="inline-flex items-center justify-center rounded-xl bg-accent px-5 py-2.5 text-sm font-semibold text-white shadow-sm shadow-accent/25 transition hover:bg-accent-hover"
               >
                 Sign in with Google

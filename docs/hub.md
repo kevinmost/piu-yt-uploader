@@ -3,25 +3,25 @@
 This guide covers standing up your own **Stream Cab Hub** (`cmd/hub`) on Google Cloud Run using a completely hermetic toolchain—**`mise` is the only local prerequisite**—and `age`-encrypted secrets committed safely via `fnox`.
 
 The Hub serves two roles:
-1. **Unlisted-only slug directory** backed by Firestore (`arcades/{slug}`), routing clean player URLs (`<HUB_USERS_BASE_URL>/<slug>`) and admin URLs (`<HUB_ADMIN_BASE_URL>/<slug>`) to each arcade's independent Cloud Run backend.
-2. **Self-service `/deploy` wizard**, allowing arcade owners to provision their own isolated Cloud Run backend, Firestore DB, GCS bucket, and Secret Manager entries inside their own Google Cloud project.
+1. **Unlisted-only slug directory** backed by Firestore (`arcades/{slug}`), routing clean player URLs (`<HUB_BASE_URL>/<slug>`) and admin URLs (`<HUB_BASE_URL>/admin/<slug>`) to each arcade's independent Cloud Run backend.
+2. **Self-service `/admin/deploy` wizard**, allowing arcade owners to provision their own isolated Cloud Run backend, Firestore DB, GCS bucket, and Secret Manager entries inside their own Google Cloud project.
 
 ---
 
 ## Security Boundary
 
-| Surface | Host / Route | Google OAuth Scope | Notes |
+| Surface | Route | Google OAuth Scope | Notes |
 | --- | --- | --- | --- |
-| Player landing & app | `<HUB_USERS_BASE_URL>/`, `/<slug>` | None on Hub (arcade backend requests `youtube.upload` directly) | Never touches Hub OAuth or GCP APIs; CSP restricts `connect-src`/`img-src`/`media-src` to the arcade's exact `api_url` origin. |
-| Admin home & management | `<HUB_ADMIN_BASE_URL>/`, `/<slug>` | None on Hub (arcade backend authenticates admins) | Never requests `cloud-platform` scope. |
-| Deploy wizard | `<HUB_ADMIN_BASE_URL>/deploy` | `openid email profile https://www.googleapis.com/auth/cloud-platform` | The **only** route requesting `cloud-platform`; wizard exposes a one-click **Revoke Installer Access & Sign Out** button on completion. |
+| Player landing & app | `/`, `/<slug>` | None on Hub (arcade backend requests `youtube.upload` directly) | Never receives the `/admin/deploy` cookie; CSP restricts `connect-src`/`img-src`/`media-src` to the arcade's exact `api_url` origin. |
+| Admin home & management | `/admin`, `/admin/<slug>` | None on Hub (arcade backend authenticates admins) | Never receives the `/admin/deploy` cookie or requests `cloud-platform` scope. |
+| Deploy wizard | `/admin/deploy` | `openid email profile https://www.googleapis.com/auth/cloud-platform` | The **only** route requesting `cloud-platform`; session cookie is `HttpOnly` and scoped to `Path=/admin/deploy`, with all deploy auth/API endpoints nested under `/admin/deploy/...`, plus a one-click **Revoke Installer Access & Sign Out** button. |
 | Public directory lookup | `GET /api/directory/{slug}` | None | Unlisted-only single-slug lookup returning `{slug, name, api_url}`. Never exposes `owner_emails`, `project_id`, or any list-all endpoint. |
 | Arcade backend secrets | Arcade's own GCP Secret Manager | — | The Hub never persists arcade owners' OAuth client secrets or player refresh tokens. |
 
 Additional protections:
 - Cross-origin auth uses short-lived AES-256-GCM `#auth_code` exchange with strict `Origin` matching against `ALLOWED_FRONTEND_ORIGINS` (never wildcard `*` CORS).
 - Replay thumbnails and time-lapses are served via 2-hour HMAC-SHA256 signed URLs bound to `(kind, cabID, replayID)`.
-- Hub secrets (`HUB_WIF_PROVIDER`, `HUB_DEPLOYER_SA`, `HUB_GOOGLE_CLIENT_ID`, `HUB_GOOGLE_CLIENT_SECRET`, project ID, domains) are encrypted with `age` in [`fnox.toml`](../fnox.toml); `redact_exec = true` prevents accidental leakage in logs. No static service account private keys are created or stored.
+- Hub secrets (`HUB_WIF_PROVIDER`, `HUB_DEPLOYER_SA`, `HUB_GOOGLE_CLIENT_ID`, `HUB_GOOGLE_CLIENT_SECRET`, project ID, domain) are encrypted with `age` in [`fnox.toml`](../fnox.toml); `redact_exec = true` prevents accidental leakage in logs. No static service account private keys are created or stored.
 
 ---
 
@@ -29,7 +29,7 @@ Additional protections:
 
 1. **`mise`** installed locally ([https://mise.jdx.dev](https://mise.jdx.dev)). Nothing else is required—`mise install` installs pinned `go`, `node`, `pnpm`, `fnox`, `age`, `jq`, `python`, and `gcloud` (including the `beta` component) isolated in `.gcloud/`.
 2. A **Google Cloud project** with billing enabled to host the Hub (`cmd/hub` scales to zero with `min-instances=0`, `max-instances=2`, `memory=128Mi`).
-3. *(Optional)* A **domain name** you control DNS for (recommended for production: separate player and admin hosts such as `users.example.com` + `admin.example.com`, or apex + subdomain `example.com` + `admin.example.com`). If you omit both URL secrets, the Hub automatically deploys in single-host mode directly on its Cloud Run `*.run.app` URL.
+3. *(Optional)* A **domain name** you control DNS for (for example `example.com` or `hub.example.com`). If you omit `HUB_BASE_URL`, the Hub automatically configures itself on its Cloud Run `*.run.app` URL.
 
 ---
 
@@ -63,16 +63,15 @@ This creates `~/.config/fnox/stream-cab-age.txt` (`chmod 600`, failing fast if i
 
 ```bash
 fnox set HUB_GCP_PROJECT_ID        # your host GCP project ID
-# Optional custom domains (omit both to run single-host mode on *.run.app):
-# fnox set HUB_USERS_BASE_URL      # e.g. https://users.example.com (or https://example.com)
-# fnox set HUB_ADMIN_BASE_URL      # e.g. https://admin.example.com
+# Optional custom domain (omit to run on the Cloud Run *.run.app URL):
+# fnox set HUB_BASE_URL            # e.g. https://example.com
 # Optional overrides:
 # fnox set HUB_GCP_REGION          # defaults to us-central1
 # fnox set HUB_SERVICE_NAME        # defaults to stream-cab-hub
 # fnox set HUB_ADMIN_EMAILS        # comma-separated emails allowed to edit/delete any slug
 ```
 
-When both `HUB_USERS_BASE_URL` and `HUB_ADMIN_BASE_URL` are omitted, `mise run hub:deploy` binds both to the service's Cloud Run `*.run.app` URL (`/`, `/<slug>`, `/admin`, `/admin/<slug>`, `/deploy`), and `mise run fnox:store-gcloud-api-credentials` auto-detects that URL once deployed.
+When `HUB_BASE_URL` is omitted, `mise run hub:deploy` binds `BASE_URL` to the service's Cloud Run `*.run.app` URL, and `mise run fnox:store-gcloud-api-credentials` auto-detects that URL once deployed.
 
 Check configured keys anytime with `mise run secrets:list` and `mise run secrets:check`.
 
@@ -88,7 +87,7 @@ mise run hub:bootstrap-sa          # runs deploy/bootstrap-hub-sa.sh
 - Idempotently creates the `(default)` Firestore Native database in `HUB_GCP_REGION`.
 - Creates the `stream-cab-hub-deployer` service account and waits for propagation.
 - Grants deployer IAM roles (`run.admin`, `cloudbuild.builds.editor`, `artifactregistry.admin`, `secretmanager.admin`, `serviceusage.serviceUsageAdmin`, `storage.admin`, `iam.serviceAccountUser`, `viewer`) and Compute Engine default SA runtime/build roles (`cloudbuild.builds.builder`, `storage.objectViewer`, `artifactregistry.writer`, `logging.logWriter`, `datastore.user`).
-- Configures a **keyless Workload Identity Federation** pool (`github-actions`) and OIDC provider (`github`) scoped strictly to your GitHub repository, grants `roles/iam.workloadIdentityUser` on the deployer SA, and encrypts `HUB_WIF_PROVIDER` + `HUB_DEPLOYER_SA` into `fnox.toml`. No static service account JSON keys are created, so it works cleanly even when `constraints/iam.managed.disableServiceAccountKeyCreation` is enforced.
+- Configures a **keyless Workload Identity Federation** pool (`github-actions`) and OIDC provider (`github`) scoped strictly to your GitHub repository (and syncs the attribute condition on re-runs), grants `roles/iam.workloadIdentityUser` on the deployer SA, and encrypts `HUB_WIF_PROVIDER` + `HUB_DEPLOYER_SA` into `fnox.toml`. No static service account JSON keys are created, so it works cleanly even when `constraints/iam.managed.disableServiceAccountKeyCreation` is enforced.
 
 ### 5. Create & store the Hub Google OAuth Web Client
 
@@ -96,7 +95,7 @@ mise run hub:bootstrap-sa          # runs deploy/bootstrap-hub-sa.sh
 mise run fnox:store-gcloud-api-credentials
 ```
 
-`deploy/store-hub-oauth.sh` prints project-scoped Google Auth Platform links, the exact **Authorized JavaScript origin** (`<HUB_ADMIN_BASE_URL>`), and the exact **Authorized redirect URI** (`<HUB_ADMIN_BASE_URL>/auth/google/callback`), explaining why `openid`, `email`, `profile`, and `https://www.googleapis.com/auth/cloud-platform` are requested. Paste the Client ID and secret—or pass the downloaded `client_secret_*.json` path—to encrypt them directly into `fnox.toml`.
+`deploy/store-hub-oauth.sh` prints project-scoped Google Auth Platform links, the exact **Authorized JavaScript origin** (`<HUB_BASE_URL>`), and the exact **Authorized redirect URI** (`<HUB_BASE_URL>/admin/deploy/auth/google/callback`), explaining why `openid`, `email`, `profile`, and `https://www.googleapis.com/auth/cloud-platform` are requested. Paste the Client ID and secret—or pass the downloaded `client_secret_*.json` path—to encrypt them directly into `fnox.toml`.
 
 ### 6. Deploy the Hub
 
@@ -108,16 +107,15 @@ mise run hub:deploy
 - Enables required host APIs (`run`, `cloudbuild`, `artifactregistry`, `secretmanager`, `cloudresourcemanager`, `cloudbilling`, `firestore`).
 - Ensures the `cloud-run-source-deploy` Artifact Registry repo exists and builds [`Dockerfile.hub`](../Dockerfile.hub) via Cloud Build.
 - Deploys `stream-cab-hub` (`min-instances=0`, `max-instances=2`, `memory=128Mi`, `--allow-unauthenticated`).
+- Verifies `allUsers` has `roles/run.invoker` (printing the exact org-policy remediation link if blocked).
 - Upserts Secret Manager secrets `stream-cab-hub-google-client-id` and `stream-cab-hub-google-client-secret`, grants `roles/secretmanager.secretAccessor` to the runtime SA, and attaches them.
-- Checks/attempts Cloud Run domain mappings for both `USERS_DOMAIN` and `ADMIN_DOMAIN` (when custom non-`*.run.app` domains are configured) and prints tailored DNS records.
+- Checks/attempts a Cloud Run domain mapping for `HUB_DOMAIN` (when a custom non-`*.run.app` domain is configured), syncs Cloudflare DNS automatically if `HUB_CLOUDFLARE_API_TOKEN` is set, and stays quiet once TLS is `Ready`.
 
 ---
 
 ## Custom Domain & DNS Setup
 
-The Hub supports both layouts seamlessly:
-- **Two subdomains:** `users.example.com` + `admin.example.com`
-- **Apex + subdomain:** `example.com` + `admin.example.com`
+The Hub runs on a single origin—either an apex domain (`example.com`) or a subdomain (`hub.example.com`).
 
 ### Service Account Domain Mapping Note
 
@@ -127,31 +125,23 @@ When `deploy/deploy-hub.sh` runs under the `stream-cab-hub-deployer` service acc
 # 1. Verify root domain ownership (one-time per domain)
 mise x -- gcloud domains verify example.com
 
-# 2. Map your player host (either users.example.com OR apex example.com)
+# 2. Map your Hub domain (example.com or hub.example.com)
 mise x -- gcloud beta run domain-mappings create \
   --service="stream-cab-hub" \
-  --domain="users.example.com" \
-  --region="us-central1" \
-  --project="<HUB_GCP_PROJECT_ID>"
-
-# 3. Map your admin host
-mise x -- gcloud beta run domain-mappings create \
-  --service="stream-cab-hub" \
-  --domain="admin.example.com" \
+  --domain="example.com" \
   --region="us-central1" \
   --project="<HUB_GCP_PROJECT_ID>"
 ```
 
-Once created, subsequent CI deploys under the service account detect the existing mappings automatically.
+Once created, subsequent CI deploys under the service account detect the existing mapping automatically.
 
 ### DNS Records: Subdomain vs Apex
 
-#### Subdomain (`users.example.com`, `admin.example.com`)
+#### Subdomain (`hub.example.com`)
 
 | Type | Name | Value | Cloudflare Proxy Status |
 | --- | --- | --- | --- |
-| `CNAME` | `users` | `ghs.googlehosted.com` | **DNS Only (Gray Cloud)** |
-| `CNAME` | `admin` | `ghs.googlehosted.com` | **DNS Only (Gray Cloud)** |
+| `CNAME` | `hub` | `ghs.googlehosted.com` | **DNS Only (Gray Cloud)** |
 
 #### Apex Domain (`example.com`)
 
@@ -204,7 +194,7 @@ Read Cloud Run logs directly via `mise`:
 mise run hub:logs
 ```
 
-Run the Hub locally in single-host mode (in-memory slug directory; automatically runs `mise run web:build` after a one-time `mise run web:install`):
+Run the Hub locally (in-memory slug directory; automatically runs `mise run web:build` after a one-time `mise run web:install`):
 
 ```bash
 mise run web:install
@@ -213,12 +203,12 @@ mise run hub:dev
 
 For frontend HMR while iterating on `web/` (React 19, TypeScript, Vite, Tailwind CSS v4, managed with `pnpm`), run `mise run web:dev` alongside `mise run hub:dev`—Vite proxies API requests to `http://localhost:8080`.
 
-In single-host mode (`USERS_BASE_URL == ADMIN_BASE_URL`), all routes live on `http://localhost:8080`:
+All routes live on `http://localhost:8080`:
 - `/` — Player landing page
 - `/<slug>` — Player view for `<slug>`
 - `/admin` — Admin home
 - `/admin/<slug>` — Arcade management view for `<slug>`
-- `/deploy` — Installer wizard
+- `/admin/deploy` — Installer wizard (deploy session cookie scoped to `Path=/admin/deploy`)
 
 ---
 
@@ -229,15 +219,14 @@ In single-host mode (`USERS_BASE_URL == ADMIN_BASE_URL`), all routes live on `ht
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
 | `PORT` | No | `8080` | HTTP listen port. |
-| `USERS_BASE_URL` | No | `ADMIN_BASE_URL` | Public base URL for the player-facing host (e.g. `https://users.example.com`). |
-| `ADMIN_BASE_URL` | No | `PUBLIC_BASE_URL` / `http://localhost:8080` | Public base URL for the admin & `/deploy` host (e.g. `https://admin.example.com`). OAuth callback is `<ADMIN_BASE_URL>/auth/google/callback`. |
+| `BASE_URL` | No | `http://localhost:8080` | Public base URL for the Hub (e.g. `https://example.com` or `*.run.app`). Also falls back to `PUBLIC_BASE_URL`, `USERS_BASE_URL`, or `ADMIN_BASE_URL`. OAuth callback is `<BASE_URL>/admin/deploy/auth/google/callback`. |
 | `HOST_GCP_PROJECT_ID` | No | `""` | When set, uses Firestore for the slug directory; otherwise falls back to an in-memory store. |
 | `FIRESTORE_DATABASE_ID` | No | `"(default)"` | Optional Firestore database ID override. |
 | `HUB_ADMIN_EMAILS` | No | `""` | Comma-separated Google emails allowed to update or delete any directory slug. |
-| `GOOGLE_CLIENT_ID` | Yes (for `/deploy`) | `""` | OAuth 2.0 Web Client ID (synced from Secret Manager `stream-cab-hub-google-client-id`). |
-| `GOOGLE_CLIENT_SECRET` | Yes (for `/deploy`) | `""` | OAuth 2.0 Web Client Secret (synced from Secret Manager `stream-cab-hub-google-client-secret`). |
+| `GOOGLE_CLIENT_ID` | Yes (for `/admin/deploy`) | `""` | OAuth 2.0 Web Client ID (synced from Secret Manager `stream-cab-hub-google-client-id`). |
+| `GOOGLE_CLIENT_SECRET` | Yes (for `/admin/deploy`) | `""` | OAuth 2.0 Web Client Secret (synced from Secret Manager `stream-cab-hub-google-client-secret`). |
 | `GITHUB_REPO` | No | `kevinmost/stream-cab` | Default repository used for provisioned arcades and release links. |
-| `DEFAULT_REGION` | No | `us-central1` | Default GCP region pre-selected in the `/deploy` wizard. |
+| `DEFAULT_REGION` | No | `us-central1` | Default GCP region pre-selected in the `/admin/deploy` wizard. |
 | `LOG_LEVEL` | No | `info` | Structured Cloud Logging level (`debug`, `info`, `warn`, `error`). |
 
 ### `fnox.toml` secrets (deploy-time)
@@ -247,8 +236,7 @@ In single-host mode (`USERS_BASE_URL == ADMIN_BASE_URL`), all routes live on `ht
 | `HUB_GCP_PROJECT_ID` | Yes | — | Host GCP project ID for deploying `cmd/hub` and storing the Firestore directory. |
 | `HUB_GCP_REGION` | No | `us-central1` | Host GCP region for Cloud Run and Firestore. |
 | `HUB_SERVICE_NAME` | No | `stream-cab-hub` | Cloud Run service name. |
-| `HUB_USERS_BASE_URL` | No | deployed `*.run.app` URL | Optional player-facing Hub base URL (e.g. `https://users.example.com`). Omit both URLs for single-host `*.run.app` mode. |
-| `HUB_ADMIN_BASE_URL` | No | deployed `*.run.app` URL | Optional admin & `/deploy` Hub base URL (e.g. `https://admin.example.com`). Omit both URLs for single-host `*.run.app` mode. |
+| `HUB_BASE_URL` | No | deployed `*.run.app` URL | Optional public Hub base URL (e.g. `https://example.com`). Omit to run on the Cloud Run `*.run.app` URL. |
 | `HUB_GOOGLE_CLIENT_ID` | Yes | — | Encrypted OAuth Client ID synced into Secret Manager. |
 | `HUB_GOOGLE_CLIENT_SECRET` | Yes | — | Encrypted OAuth Client Secret synced into Secret Manager. |
 | `HUB_ADMIN_EMAILS` | No | — | Optional comma-separated global Hub admin override. |

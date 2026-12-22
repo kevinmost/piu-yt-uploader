@@ -23,16 +23,16 @@ import (
 
 const (
 	sessionCookieName = "stream_cab_hub_session"
+	deployCookiePath  = "/admin/deploy"
 	oauthScopes       = "openid email profile https://www.googleapis.com/auth/cloud-platform"
 	defaultHubCSP     = "default-src 'self'; img-src 'self' https://*.googleusercontent.com data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; base-uri 'self'; form-action 'self'"
 )
 
-// Config configures the unified Stream Cab hub server.
+// Config configures the unified single-host Stream Cab hub server.
 type Config struct {
 	Version            string
-	UsersBaseURL       string
-	AdminBaseURL       string
-	PublicBaseURL      string // Optional fallback alias for AdminBaseURL.
+	BaseURL            string
+	PublicBaseURL      string // Optional fallback alias for BaseURL.
 	HubAdminEmails     []string
 	Directory          DirectoryStore
 	GoogleClientID     string
@@ -48,7 +48,7 @@ type Config struct {
 	HealthCheckClient  *http.Client
 }
 
-// Server serves the unified host-routed Stream Cab hub and embedded arcade frontend.
+// Server serves the unified single-host Stream Cab hub and embedded arcade frontend.
 type Server struct {
 	cfg          Config
 	logger       *slog.Logger
@@ -59,40 +59,32 @@ type Server struct {
 	httpClient   *http.Client
 	healthClient *http.Client
 	hubAdmins    map[string]bool
-	usersHost    string
-	adminHost    string
-	singleHost   bool
+	host         string
 	secure       bool
 
-	usersMux  *http.ServeMux
-	adminMux  *http.ServeMux
-	singleMux *http.ServeMux
+	mux *http.ServeMux
 
 	cloudStatic fs.FS
 	cloudIndex  string
 }
 
 type hubPageConfig struct {
-	UsersBaseURL  string `json:"users_base_url"`
-	AdminBaseURL  string `json:"admin_base_url"`
-	UsersHost     string `json:"users_host"`
-	AdminHost     string `json:"admin_host"`
-	SingleHost    bool   `json:"single_host"`
+	BaseURL       string `json:"base_url"`
+	Host          string `json:"host"`
 	GitHubRepo    string `json:"github_repo"`
 	DefaultRegion string `json:"default_region"`
 	Version       string `json:"version"`
 }
 
 type hubArcadeMeta struct {
-	APIBase      string `json:"api_base"`
-	ArcadeSlug   string `json:"arcade_slug"`
-	ArcadeName   string `json:"arcade_name"`
-	Mode         string `json:"mode"`
-	UsersBaseURL string `json:"users_base_url"`
-	AdminBaseURL string `json:"admin_base_url"`
+	APIBase    string `json:"api_base"`
+	ArcadeSlug string `json:"arcade_slug"`
+	ArcadeName string `json:"arcade_name"`
+	Mode       string `json:"mode"`
+	BaseURL    string `json:"base_url"`
 }
 
-// NewServer builds a unified host-routed hub HTTP server.
+// NewServer builds a unified single-host hub HTTP server.
 func NewServer(cfg Config) (*Server, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
@@ -100,13 +92,9 @@ func NewServer(cfg Config) (*Server, error) {
 	if cfg.Version == "" {
 		cfg.Version = "dev"
 	}
-	cfg.AdminBaseURL = strings.TrimRight(strings.TrimSpace(cfg.AdminBaseURL), "/")
-	if cfg.AdminBaseURL == "" {
-		cfg.AdminBaseURL = strings.TrimRight(strings.TrimSpace(cfg.PublicBaseURL), "/")
-	}
-	cfg.UsersBaseURL = strings.TrimRight(strings.TrimSpace(cfg.UsersBaseURL), "/")
-	if cfg.UsersBaseURL == "" {
-		cfg.UsersBaseURL = cfg.AdminBaseURL
+	cfg.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	if cfg.BaseURL == "" {
+		cfg.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.PublicBaseURL), "/")
 	}
 	if cfg.GitHubRepo == "" {
 		cfg.GitHubRepo = defaultGitHubRepo
@@ -155,9 +143,6 @@ func NewServer(cfg Config) (*Server, error) {
 		}
 	}
 
-	usersHost := extractHostname(cfg.UsersBaseURL)
-	adminHost := extractHostname(cfg.AdminBaseURL)
-
 	s := &Server{
 		cfg:          cfg,
 		logger:       cfg.Logger,
@@ -167,21 +152,17 @@ func NewServer(cfg Config) (*Server, error) {
 		httpClient:   cfg.HTTPClient,
 		healthClient: cfg.HealthCheckClient,
 		hubAdmins:    admins,
-		usersHost:    usersHost,
-		adminHost:    adminHost,
-		singleHost:   usersHost == adminHost,
-		secure:       strings.HasPrefix(strings.ToLower(cfg.AdminBaseURL), "https://"),
+		host:         extractHostname(cfg.BaseURL),
+		secure:       strings.HasPrefix(strings.ToLower(cfg.BaseURL), "https://"),
 		cloudStatic:  cloudSub,
 		cloudIndex:   string(indexBytes),
-		usersMux:     http.NewServeMux(),
-		adminMux:     http.NewServeMux(),
-		singleMux:    http.NewServeMux(),
+		mux:          http.NewServeMux(),
 	}
 	if cfg.GoogleClientID != "" && cfg.GoogleClientSecret != "" {
 		s.oauthCfg = &oauth2.Config{
 			ClientID:     cfg.GoogleClientID,
 			ClientSecret: cfg.GoogleClientSecret,
-			RedirectURL:  cfg.AdminBaseURL + "/auth/google/callback",
+			RedirectURL:  cfg.BaseURL + "/admin/deploy/auth/google/callback",
 			Scopes:       strings.Fields(oauthScopes),
 			Endpoint:     cfg.OAuthEndpoint,
 		}
@@ -221,91 +202,74 @@ func (s *Server) isHubAdmin(email string) bool {
 }
 
 func (s *Server) playerURL(slug string) string {
-	return s.cfg.UsersBaseURL + "/" + slug
+	return s.cfg.BaseURL + "/" + slug
 }
 
 func (s *Server) adminURL(slug string) string {
-	if s.singleHost {
-		return s.cfg.AdminBaseURL + "/admin/" + slug
-	}
-	return s.cfg.AdminBaseURL + "/" + slug
+	return s.cfg.BaseURL + "/admin/" + slug
 }
 
 func (s *Server) allowedFrontendOrigins() []string {
-	return dedupeOrigins([]string{s.cfg.UsersBaseURL, s.cfg.AdminBaseURL})
+	return dedupeOrigins([]string{s.cfg.BaseURL})
 }
 
 func (s *Server) pageConfig() hubPageConfig {
 	return hubPageConfig{
-		UsersBaseURL:  s.cfg.UsersBaseURL,
-		AdminBaseURL:  s.cfg.AdminBaseURL,
-		UsersHost:     s.usersHost,
-		AdminHost:     s.adminHost,
-		SingleHost:    s.singleHost,
+		BaseURL:       s.cfg.BaseURL,
+		Host:          s.host,
 		GitHubRepo:    s.cfg.GitHubRepo,
 		DefaultRegion: s.cfg.DefaultRegion,
 		Version:       s.cfg.Version,
 	}
 }
 
-func (s *Server) registerSharedAssets(mux *http.ServeMux) {
-	mux.HandleFunc("GET /healthz", s.handleHealth)
-	mux.HandleFunc("GET /robots.txt", s.handleRobots)
-	mux.HandleFunc("GET /privacy", s.handlePrivacy)
+func (s *Server) registerRoutes() {
+	// Shared static assets & public endpoints (deploy cookie is never sent here).
+	s.mux.HandleFunc("GET /healthz", s.handleHealth)
+	s.mux.HandleFunc("GET /robots.txt", s.handleRobots)
+	s.mux.HandleFunc("GET /privacy", s.handlePrivacy)
 	staticHandler := http.StripPrefix("/static/", http.FileServer(http.FS(s.cloudStatic)))
-	mux.Handle("GET /static/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s.mux.Handle("GET /static/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/static/assets/") {
 			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		}
 		staticHandler.ServeHTTP(w, r)
 	}))
-}
 
-func (s *Server) registerAdminAPIs(mux *http.ServeMux) {
-	mux.HandleFunc("GET /api/directory/check", s.handleDirectoryCheck)
-	mux.HandleFunc("GET /api/directory/{slug}", s.handleDirectoryGet)
-	mux.HandleFunc("POST /api/directory", s.handleDirectoryRegister)
-	mux.HandleFunc("DELETE /api/directory/{slug}", s.handleDirectoryDelete)
+	// Public unlisted-only single-slug directory lookup.
+	s.mux.HandleFunc("GET /api/directory/{slug}", s.handleDirectoryGet)
 
-	mux.HandleFunc("GET /api/me", s.handleMe)
-	mux.HandleFunc("GET /auth/google/login", s.handleLogin)
-	mux.HandleFunc("GET /auth/google/callback", s.handleCallback)
-	mux.HandleFunc("POST /api/logout", s.handleLogout)
-	mux.HandleFunc("GET /api/projects", s.handleProjects)
-	mux.HandleFunc("GET /api/billing", s.handleBilling)
-	mux.HandleFunc("POST /api/deploy", s.handleDeploy)
-	mux.HandleFunc("POST /api/oauth", s.handleConfigureOAuth)
-}
-
-func (s *Server) registerRoutes() {
-	// Users host (distinct from admin host): strictly player-facing and unlisted-only.
-	s.registerSharedAssets(s.usersMux)
-	s.usersMux.HandleFunc("GET /api/directory/{slug}", s.handleDirectoryGet)
-	s.usersMux.HandleFunc("GET /{$}", s.handleUsersHome)
-	s.usersMux.HandleFunc("GET /{slug}", func(w http.ResponseWriter, r *http.Request) {
-		s.handleArcadeApp(w, r, r.PathValue("slug"), "player")
+	// Convenience redirect from legacy /deploy path.
+	s.mux.HandleFunc("GET /deploy", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/admin/deploy", http.StatusFound)
 	})
 
-	// Admin host (distinct from users host): admin home, /deploy wizard, and /{slug} manage view.
-	s.registerSharedAssets(s.adminMux)
-	s.registerAdminAPIs(s.adminMux)
-	s.adminMux.HandleFunc("GET /deploy", s.handleDeployPage)
-	s.adminMux.HandleFunc("GET /{$}", s.handleAdminHome)
-	s.adminMux.HandleFunc("GET /{slug}", func(w http.ResponseWriter, r *http.Request) {
+	// Deploy wizard & session-authenticated APIs (all scoped under /admin/deploy
+	// so the Path=/admin/deploy HttpOnly session cookie is never sent elsewhere).
+	s.mux.HandleFunc("GET /admin/deploy", s.handleDeployPage)
+	s.mux.HandleFunc("GET /admin/deploy/{$}", s.handleDeployPage)
+	s.mux.HandleFunc("GET /admin/deploy/auth/google/login", s.handleLogin)
+	s.mux.HandleFunc("GET /admin/deploy/auth/google/callback", s.handleCallback)
+	s.mux.HandleFunc("GET /admin/deploy/api/me", s.handleMe)
+	s.mux.HandleFunc("POST /admin/deploy/api/logout", s.handleLogout)
+	s.mux.HandleFunc("GET /admin/deploy/api/projects", s.handleProjects)
+	s.mux.HandleFunc("GET /admin/deploy/api/billing", s.handleBilling)
+	s.mux.HandleFunc("POST /admin/deploy/api/deploy", s.handleDeploy)
+	s.mux.HandleFunc("POST /admin/deploy/api/oauth", s.handleConfigureOAuth)
+	s.mux.HandleFunc("GET /admin/deploy/api/directory/check", s.handleDirectoryCheck)
+	s.mux.HandleFunc("POST /admin/deploy/api/directory", s.handleDirectoryRegister)
+	s.mux.HandleFunc("DELETE /admin/deploy/api/directory/{slug}", s.handleDirectoryDelete)
+
+	// Admin home & federated arcade management console.
+	s.mux.HandleFunc("GET /admin", s.handleAdminHome)
+	s.mux.HandleFunc("GET /admin/{$}", s.handleAdminHome)
+	s.mux.HandleFunc("GET /admin/{slug}", func(w http.ResponseWriter, r *http.Request) {
 		s.handleArcadeApp(w, r, r.PathValue("slug"), "admin")
 	})
 
-	// Single-host mode (e.g. localhost:8080): mount everything cleanly on one host.
-	s.registerSharedAssets(s.singleMux)
-	s.registerAdminAPIs(s.singleMux)
-	s.singleMux.HandleFunc("GET /deploy", s.handleDeployPage)
-	s.singleMux.HandleFunc("GET /admin", s.handleAdminHome)
-	s.singleMux.HandleFunc("GET /admin/{$}", s.handleAdminHome)
-	s.singleMux.HandleFunc("GET /admin/{slug}", func(w http.ResponseWriter, r *http.Request) {
-		s.handleArcadeApp(w, r, r.PathValue("slug"), "admin")
-	})
-	s.singleMux.HandleFunc("GET /{$}", s.handleUsersHome)
-	s.singleMux.HandleFunc("GET /{slug}", func(w http.ResponseWriter, r *http.Request) {
+	// Player landing & federated arcade viewer.
+	s.mux.HandleFunc("GET /{$}", s.handleUsersHome)
+	s.mux.HandleFunc("GET /{slug}", func(w http.ResponseWriter, r *http.Request) {
 		s.handleArcadeApp(w, r, r.PathValue("slug"), "player")
 	})
 }
@@ -316,16 +280,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Content-Security-Policy", defaultHubCSP)
 
-	if s.singleHost {
-		s.singleMux.ServeHTTP(w, r)
-		return
-	}
-	reqHost := stripPort(r.Host)
-	if reqHost == s.adminHost {
-		s.adminMux.ServeHTTP(w, r)
-		return
-	}
-	s.usersMux.ServeHTTP(w, r)
+	s.mux.ServeHTTP(w, r)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -412,8 +367,7 @@ func (s *Server) handleArcadeApp(w http.ResponseWriter, r *http.Request, rawSlug
 		ArcadeSlug:   entry.Slug,
 		ArcadeName:   entry.Name,
 		Mode:         mode,
-		UsersBaseURL: s.cfg.UsersBaseURL,
-		AdminBaseURL: s.cfg.AdminBaseURL,
+		BaseURL:    s.cfg.BaseURL,
 	}
 	metaJSON, err := json.Marshal(meta)
 	if err != nil {
@@ -461,9 +415,6 @@ func replaceHTMLTitle(doc, newTitle string) string {
 func (s *Server) serveNotFound(w http.ResponseWriter, heading, message string) {
 	homeHref := "/"
 	homeLabel := "Back to Home"
-	if !s.singleHost {
-		homeLabel = "Go to Arcade Finder"
-	}
 	body := fmt.Sprintf(`<!doctype html>
 <html lang="en">
 <head>
@@ -553,7 +504,7 @@ func (s *Server) handleDirectoryCheck(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDirectoryRegister(w http.ResponseWriter, r *http.Request) {
 	sess, ok := s.currentSession(r)
 	if !ok {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Sign in on /deploy first to register or update a slug."})
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Sign in on /admin/deploy first to register or update a slug."})
 		return
 	}
 	var req struct {
@@ -692,9 +643,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		"default_region":   s.cfg.DefaultRegion,
 		"github_repo":      s.cfg.GitHubRepo,
 		"version":          s.cfg.Version,
-		"users_base_url":   s.cfg.UsersBaseURL,
-		"admin_base_url":   s.cfg.AdminBaseURL,
-		"single_host":      s.singleHost,
+		"base_url":         s.cfg.BaseURL,
 	}
 	sess, ok := s.currentSession(r)
 	if !ok {
@@ -739,14 +688,14 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if errMsg := r.URL.Query().Get("error"); errMsg != "" {
-		http.Redirect(w, r, "/deploy?auth_error="+url.QueryEscape(errMsg), http.StatusFound)
+		http.Redirect(w, r, "/admin/deploy?auth_error="+url.QueryEscape(errMsg), http.StatusFound)
 		return
 	}
 	code := r.URL.Query().Get("code")
 	state := r.URL.Query().Get("state")
 	verifier, ok := s.sessions.ConsumeState(state)
 	if !ok || code == "" {
-		http.Redirect(w, r, "/deploy?auth_error=invalid_state", http.StatusFound)
+		http.Redirect(w, r, "/admin/deploy?auth_error=invalid_state", http.StatusFound)
 		return
 	}
 
@@ -754,7 +703,7 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 	tok, err := s.oauthCfg.Exchange(ctx, code, oauth2.SetAuthURLParam("code_verifier", verifier))
 	if err != nil {
 		s.logger.Error("OAuth token exchange failed", "err", err)
-		http.Redirect(w, r, "/deploy?auth_error=exchange_failed", http.StatusFound)
+		http.Redirect(w, r, "/admin/deploy?auth_error=exchange_failed", http.StatusFound)
 		return
 	}
 
@@ -762,28 +711,28 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.logger.Error("Failed to fetch Google user profile", "err", err)
 		_ = RevokeGoogleToken(r.Context(), s.httpClient, s.cfg.RevokeURL, tok.AccessToken)
-		http.Redirect(w, r, "/deploy?auth_error=profile_failed", http.StatusFound)
+		http.Redirect(w, r, "/admin/deploy?auth_error=profile_failed", http.StatusFound)
 		return
 	}
 
 	sess, err := s.sessions.CreateSession(info.Email, info.Name, info.Picture, tok.AccessToken, tok.Expiry)
 	if err != nil {
 		s.logger.Error("Failed to create session", "err", err)
-		http.Redirect(w, r, "/deploy?auth_error=session_failed", http.StatusFound)
+		http.Redirect(w, r, "/admin/deploy?auth_error=session_failed", http.StatusFound)
 		return
 	}
 
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    sess.ID,
-		Path:     "/",
+		Path:     deployCookiePath,
 		HttpOnly: true,
 		Secure:   s.secure,
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   int(sessionTTL.Seconds()),
 	})
 	s.logger.Info("Hub deploy session started", "email", info.Email)
-	http.Redirect(w, r, "/deploy", http.StatusFound)
+	http.Redirect(w, r, "/admin/deploy", http.StatusFound)
 }
 
 type googleUserInfo struct {
@@ -831,7 +780,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    "",
-		Path:     "/",
+		Path:     deployCookiePath,
 		HttpOnly: true,
 		Secure:   s.secure,
 		SameSite: http.SameSiteLaxMode,

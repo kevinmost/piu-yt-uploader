@@ -5,16 +5,12 @@ export interface HubArcadeMeta {
   arcade_slug: string;
   arcade_name: string;
   mode: ArcadeMode;
-  users_base_url: string;
-  admin_base_url: string;
+  base_url: string;
 }
 
 export interface HubPageConfig {
-  users_base_url: string;
-  admin_base_url: string;
-  users_host: string;
-  admin_host: string;
-  single_host: boolean;
+  base_url: string;
+  host: string;
   github_repo: string;
   default_region: string;
   version: string;
@@ -184,9 +180,7 @@ export interface HubMeResponse {
   default_region?: string;
   github_repo?: string;
   version?: string;
-  users_base_url?: string;
-  admin_base_url?: string;
-  single_host?: boolean;
+  base_url?: string;
   email?: string;
   name?: string;
   picture?: string;

@@ -2,18 +2,19 @@
 
 ## Goal
 
-Give any arcade or rhythm-game community clean, memorable player and admin URLs (`<USERS_BASE_URL>/<slug>` and `<ADMIN_BASE_URL>/<slug>`) for previewing recent OBS replays (end-of-clip thumbnail + 10-second 30× time-lapse of the last 5 minutes) and uploading chosen runs directly to players' **personal YouTube accounts** as **unlisted** videos—while keeping **every arcade's backend, data, OAuth secrets, and YouTube quota completely isolated in its own Google Cloud project**, and keeping **zero Google OAuth secrets on arcade PCs**.
+Give any arcade or rhythm-game community clean, memorable player and admin URLs (`<BASE_URL>/<slug>` and `<BASE_URL>/admin/<slug>`) for previewing recent OBS replays (end-of-clip thumbnail + 10-second 30× time-lapse of the last 5 minutes) and uploading chosen runs directly to players' **personal YouTube accounts** as **unlisted** videos—while keeping **every arcade's backend, data, OAuth secrets, and YouTube quota completely isolated in its own Google Cloud project**, and keeping **zero Google OAuth secrets on arcade PCs**.
 
 ## Architecture: Federated Hub + Per-Arcade Cloud Run + Outbound Windows Cab Daemon
 
 ```text
-Player's Phone ──HTTPS──▶ Stream Cab Hub (cmd/hub, e.g. users.example.com / admin.example.com)
+Player's Phone ──HTTPS──▶ Stream Cab Hub (cmd/hub, e.g. example.com or *.run.app)
                             │  • Unlisted-only slug directory in host Firestore (arcades/{slug})
                             │  • NO public browse/list endpoint (single-slug lookup only)
                             │  • Serves embedded web UI (internal/webui) with <meta name="stream-cab-hub">
                             │  • Sets per-arcade CSP (connect-src, img-src, media-src) to api_url origin
-                            │  • /deploy wizard (ONLY route requesting cloud-platform scope) provisions
-                            │    each arcade's own Cloud Run service, Firestore DB, GCS bucket & secrets
+                            │  • /admin/deploy wizard (ONLY route requesting cloud-platform scope;
+                            │    HttpOnly cookie scoped to Path=/admin/deploy) provisions each
+                            │    arcade's own Cloud Run service, Firestore DB, GCS bucket & secrets
                             ▼ (cross-origin HTTPS + Bearer token + HMAC-signed media URLs)
 Arcade Cloud Run Backend (cmd/server, free *.run.app URL in arcade's own GCP project)
                             │  • Isolated per-arcade YouTube Data API quota & Secret Manager credentials
@@ -48,17 +49,17 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
 
 1. **Federated Hub + Per-Arcade Cloud Run:**
    - Each arcade owns its own GCP project, `*.run.app` Cloud Run service, Firestore database, GCS bucket, OAuth Web Client, and YouTube Data API quota. A busy arcade can never exhaust another arcade's quota or access another arcade's data.
-   - Arcade owners never have to configure custom domains for their backend; the Hub routes `<USERS_BASE_URL>/<slug>` (player mode) and `<ADMIN_BASE_URL>/<slug>` (admin mode) to the arcade's `*.run.app` origin.
+   - Arcade owners never have to configure custom domains for their backend; the Hub routes `<BASE_URL>/<slug>` (player mode) and `<BASE_URL>/admin/<slug>` (admin mode) to the arcade's `*.run.app` origin.
 2. **Unlisted-Only Slug Directory:**
    - The Hub stores `{slug, name, api_url, owner_emails, project_id, region, service_name}` in Firestore (`arcades/{slug}`), enforcing strict slug syntax (`^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$`) and rejecting reserved route names.
    - There is **no public list-all or browse endpoint**. Public lookup `GET /api/directory/{slug}` returns only `{slug, name, api_url}`—never `owner_emails` or GCP metadata.
    - Ownership checks run inside Firestore transactions when updating or claiming slugs unless the caller is in `HUB_ADMIN_EMAILS`.
-3. **Host Separation & Scoped OAuth:**
-   - Splitting the player host (`USERS_BASE_URL`) from the admin/deploy host (`ADMIN_BASE_URL`) isolates cookies and origin context.
-   - **Only `<ADMIN_BASE_URL>/deploy`** ever requests the `https://www.googleapis.com/auth/cloud-platform` OAuth scope, and it provides a one-click revoke button upon completion.
-   - Player views (`<USERS_BASE_URL>/<slug>`) and arcade management views (`<ADMIN_BASE_URL>/<slug>`) serve the shared embedded web UI (`internal/webui`, built from `web/`) with `<meta name="stream-cab-hub" content="...">` and a per-response CSP permitting `connect-src`, `img-src`, and `media-src` solely for that arcade's `api_url` origin.
+3. **Single-Host Hub & Scoped Deploy OAuth:**
+   - The Hub runs on a single origin (`BASE_URL`, defaulting to the deployed `*.run.app` URL or `http://localhost:8080`) with identical paths in every environment: `/` and `/{slug}` for players, `/admin` and `/admin/{slug}` for arcade admins, and `/admin/deploy` for the zero-CLI installer wizard.
+   - **Only `<BASE_URL>/admin/deploy`** ever requests the `https://www.googleapis.com/auth/cloud-platform` OAuth scope. All deploy auth and API endpoints live under `/admin/deploy/...`, and the `HttpOnly` session cookie is scoped strictly to `Path=/admin/deploy` (with a one-click revoke button upon completion) so it is never sent on player or normal admin requests.
+   - Player views (`<BASE_URL>/<slug>`) and arcade management views (`<BASE_URL>/admin/<slug>`) serve the shared embedded web UI (`internal/webui`, built from `web/`) with `<meta name="stream-cab-hub" content="...">` and a per-response CSP permitting `connect-src`, `img-src`, and `media-src` solely for that arcade's `api_url` origin.
 4. **Cross-Origin Auth Without Third-Party Cookies:**
-   - Browsers restrict third-party cookies between `<USERS_BASE_URL>` and `https://<arcade>.run.app`.
+   - Browsers restrict third-party cookies between `<BASE_URL>` and `https://<arcade>.run.app`.
    - When the Hub serves the federated UI, the frontend initiates OAuth against `<api_base>/auth/google/login?return_to=<origin+path>`.
    - `cmd/server` validates `return_to` strictly against `ALLOWED_FRONTEND_ORIGINS` (CORS also echoes only exact allowlisted origins—never `*`).
    - On callback, `cmd/server` redirects to `<return_to>#auth_code=<encrypted_token>`, where the code is AES-256-GCM encrypted using a key derived from `SigningSecret` and binds `{session, exp (+60s), origin}`.
@@ -89,7 +90,7 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
 stream-cab/
 ├── cmd/
 │   ├── server/             # Per-arcade Cloud Run server (Firestore+GCS or SQLite+disk)
-│   ├── hub/                # Federated host-routed Hub (slug directory + /deploy wizard)
+│   ├── hub/                # Single-host federated Hub (slug directory + /admin/deploy wizard)
 │   └── daemon/             # Outbound Windows Cab Daemon (stream-cab-daemon.exe)
 ├── web/                    # React 19 + TypeScript + Vite + Tailwind CSS v4 web UI (pnpm)
 ├── internal/
@@ -97,7 +98,7 @@ stream-cab/
 │   ├── cloudstore/         # Firestore + GCS and SQLite + Disk multi-cab stores
 │   ├── cloudserver/        # Multi-cab HTTP/OAuth/CORS/Bearer/HMAC/Admin/Daemon API
 │   ├── cloudrunupdate/     # Cloud Run self-updater (GHCR tag-locked revisions)
-│   ├── hub/                # Slug directory (Firestore/memory), host routing, CSP injection & GCP provisioner
+│   ├── hub/                # Slug directory (Firestore/memory), CSP injection & GCP provisioner
 │   ├── daemon/             # Outbound daemon sync, command runner, and direct YT upload worker
 │   ├── auth/               # Google OAuth2 (PKCE, state, token refresh)
 │   ├── crypto/             # AES-256-GCM encryption & token hashing

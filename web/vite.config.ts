@@ -22,6 +22,8 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
+      "/admin/deploy/api": "http://localhost:8080",
+      "/admin/deploy/auth": "http://localhost:8080",
       "/api": "http://localhost:8080",
       "/auth": "http://localhost:8080",
       "/healthz": "http://localhost:8080",

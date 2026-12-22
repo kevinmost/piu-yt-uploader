@@ -231,11 +231,7 @@ function ArcadeApp() {
     : isFederatedPlayer
       ? "Stream Cab · Preview & upload replays"
       : "Preview replays & upload straight to YouTube";
-  const backHref = isFederatedAdmin
-    ? meta.users_base_url === meta.admin_base_url
-      ? "/admin"
-      : "/"
-    : "/";
+  const backHref = isFederatedAdmin ? "/admin" : "/";
   const headerAction = isFederatedPlayer ? (
     <a
       href="/"

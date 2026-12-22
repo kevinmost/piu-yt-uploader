@@ -8,6 +8,7 @@ import (
 	"html"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -430,14 +431,13 @@ func fakeEndpoints(baseURL string) Endpoints {
 	}
 }
 
-func newTestServer(t *testing.T, ts *httptest.Server, usersURL, adminURL string, dir DirectoryStore, hubAdmins []string) *Server {
+func newTestServer(t *testing.T, ts *httptest.Server, baseURL string, dir DirectoryStore, hubAdmins []string) *Server {
 	t.Helper()
 	prov := NewProvisioner(ts.Client(), fakeEndpoints(ts.URL))
 	prov.pollInterval = 5 * time.Millisecond
 	srv, err := NewServer(Config{
 		Version:            "v0.4.0",
-		UsersBaseURL:       usersURL,
-		AdminBaseURL:       adminURL,
+		BaseURL:            baseURL,
 		HubAdminEmails:     hubAdmins,
 		Directory:          dir,
 		GoogleClientID:     "hub-cid",
@@ -457,9 +457,9 @@ func newTestServer(t *testing.T, ts *httptest.Server, usersURL, adminURL string,
 	return srv
 }
 
-func doLogin(t *testing.T, srv *Server, host string) *http.Cookie {
+func doLogin(t *testing.T, srv *Server, baseURL string) *http.Cookie {
 	t.Helper()
-	req := httptest.NewRequest(http.MethodGet, "https://"+host+"/auth/google/login", nil)
+	req := httptest.NewRequest(http.MethodGet, baseURL+"/admin/deploy/auth/google/login", nil)
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusFound {
@@ -469,22 +469,35 @@ func doLogin(t *testing.T, srv *Server, host string) *http.Cookie {
 	if !strings.Contains(loc, "code_challenge_method=S256") {
 		t.Fatalf("expected PKCE S256 in login URL: %s", loc)
 	}
+	if !strings.Contains(loc, url.QueryEscape(baseURL+"/admin/deploy/auth/google/callback")) {
+		t.Fatalf("expected /admin/deploy/auth/google/callback redirect_uri in login URL: %s", loc)
+	}
 	statePart := strings.Split(strings.Split(loc, "state=")[1], "&")[0]
 
-	cbReq := httptest.NewRequest(http.MethodGet, "https://"+host+"/auth/google/callback?code=abc&state="+statePart, nil)
+	cbReq := httptest.NewRequest(http.MethodGet, baseURL+"/admin/deploy/auth/google/callback?code=abc&state="+statePart, nil)
 	cbRec := httptest.NewRecorder()
 	srv.ServeHTTP(cbRec, cbReq)
 	if cbRec.Code != http.StatusFound {
 		t.Fatalf("expected callback redirect, got %d", cbRec.Code)
 	}
-	if cbRec.Header().Get("Location") != "/deploy" {
-		t.Fatalf("expected callback redirect to /deploy, got %q", cbRec.Header().Get("Location"))
+	if cbRec.Header().Get("Location") != "/admin/deploy" {
+		t.Fatalf("expected callback redirect to /admin/deploy, got %q", cbRec.Header().Get("Location"))
 	}
 	cookies := cbRec.Result().Cookies()
 	if len(cookies) == 0 || cookies[0].Name != sessionCookieName {
 		t.Fatalf("expected cookie %q, got %+v", sessionCookieName, cookies)
 	}
-	return cookies[0]
+	c := cookies[0]
+	if c.Path != deployCookiePath {
+		t.Fatalf("expected session cookie Path=%q, got %q", deployCookiePath, c.Path)
+	}
+	if !c.HttpOnly {
+		t.Fatalf("expected session cookie HttpOnly=true")
+	}
+	if c.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("expected session cookie SameSite=Lax, got %v", c.SameSite)
+	}
+	return c
 }
 
 func TestFullHubDeployFlow(t *testing.T) {
@@ -503,40 +516,39 @@ func TestFullHubDeployFlow(t *testing.T) {
 		t.Fatalf("seed dir: %v", err)
 	}
 
-	srv := newTestServer(t, ts, "https://play.example.test", "https://manage.example.test", dir, nil)
+	const baseURL = "https://hub.example.test"
+	srv := newTestServer(t, ts, baseURL, dir, nil)
 
-	// 1. Health check on both hosts.
-	for _, host := range []string{"play.example.test", "manage.example.test"} {
-		rec := httptest.NewRecorder()
-		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://"+host+"/healthz", nil))
-		if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"oauth_configured":true`) {
-			t.Fatalf("unexpected healthz on %s: %d %s", host, rec.Code, rec.Body.String())
-		}
+	// 1. Health check.
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, baseURL+"/healthz", nil))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"oauth_configured":true`) {
+		t.Fatalf("unexpected healthz: %d %s", rec.Code, rec.Body.String())
 	}
 
-	// 2. Authenticate on admin host.
-	cookie := doLogin(t, srv, "manage.example.test")
+	// 2. Authenticate under /admin/deploy (cookie scoped to Path=/admin/deploy).
+	cookie := doLogin(t, srv, baseURL)
 
 	// 3. Projects & billing check.
-	req := httptest.NewRequest(http.MethodGet, "https://manage.example.test/api/projects", nil)
+	req := httptest.NewRequest(http.MethodGet, baseURL+"/admin/deploy/api/projects", nil)
 	req.AddCookie(cookie)
-	rec := httptest.NewRecorder()
+	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "my-arcade-1") {
-		t.Fatalf("unexpected /api/projects: %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("unexpected /admin/deploy/api/projects: %d %s", rec.Code, rec.Body.String())
 	}
 
-	req = httptest.NewRequest(http.MethodGet, "https://manage.example.test/api/billing?project_id=my-arcade-1", nil)
+	req = httptest.NewRequest(http.MethodGet, baseURL+"/admin/deploy/api/billing?project_id=my-arcade-1", nil)
 	req.AddCookie(cookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"billing_enabled":true`) {
-		t.Fatalf("unexpected /api/billing: %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("unexpected /admin/deploy/api/billing: %d %s", rec.Code, rec.Body.String())
 	}
 
 	// 4. Attempting to deploy over another owner's slug fails with 409 BEFORE provisioning.
 	conflictBody := `{"slug":"taken-slug","arcade_name":"Mine","project_id":"my-arcade-1","admin_emails":"club@example.com"}`
-	req = httptest.NewRequest(http.MethodPost, "https://manage.example.test/api/deploy", strings.NewReader(conflictBody))
+	req = httptest.NewRequest(http.MethodPost, baseURL+"/admin/deploy/api/deploy", strings.NewReader(conflictBody))
 	req.AddCookie(cookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -549,16 +561,16 @@ func TestFullHubDeployFlow(t *testing.T) {
 
 	// 5. SSE Deploy registers slug and configures ALLOWED_FRONTEND_ORIGINS + TITLE_PREFIX.
 	body := `{"slug":"club-main","arcade_name":"Club Main","project_id":"my-arcade-1","admin_emails":"club@example.com","title_prefix":"Club Replay","auto_update":true}`
-	req = httptest.NewRequest(http.MethodPost, "https://manage.example.test/api/deploy", strings.NewReader(body))
+	req = httptest.NewRequest(http.MethodPost, baseURL+"/admin/deploy/api/deploy", strings.NewReader(body))
 	req.AddCookie(cookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	sseBody := rec.Body.String()
 	if rec.Code != 200 || !strings.Contains(sseBody, "event: complete") {
-		t.Fatalf("unexpected /api/deploy: %d\n%s", rec.Code, sseBody)
+		t.Fatalf("unexpected /admin/deploy/api/deploy: %d\n%s", rec.Code, sseBody)
 	}
-	if !strings.Contains(sseBody, `"player_url":"https://play.example.test/club-main"`) ||
-		!strings.Contains(sseBody, `"admin_url":"https://manage.example.test/club-main"`) ||
+	if !strings.Contains(sseBody, `"player_url":"https://hub.example.test/club-main"`) ||
+		!strings.Contains(sseBody, `"admin_url":"https://hub.example.test/admin/club-main"`) ||
 		!strings.Contains(sseBody, `"slug":"club-main"`) ||
 		!strings.Contains(sseBody, `"arcade_name":"Club Main"`) {
 		t.Fatalf("missing hub URLs in complete event:\n%s", sseBody)
@@ -575,7 +587,7 @@ func TestFullHubDeployFlow(t *testing.T) {
 
 	var foundOrigins, foundPrefix bool
 	for _, ev := range gcp.runService.Template.Containers[0].Env {
-		if ev.Name == "ALLOWED_FRONTEND_ORIGINS" && ev.Value == "https://play.example.test,https://manage.example.test" {
+		if ev.Name == "ALLOWED_FRONTEND_ORIGINS" && ev.Value == baseURL {
 			foundOrigins = true
 		}
 		if ev.Name == "TITLE_PREFIX" && ev.Value == "Club Replay" {
@@ -604,12 +616,12 @@ func TestFullHubDeployFlow(t *testing.T) {
 		"oauth_json":   `{"web":{"client_id":"target-cid","client_secret":"target-csec"}}`,
 	}
 	rawOAuth, _ := json.Marshal(oauthBody)
-	req = httptest.NewRequest(http.MethodPost, "https://manage.example.test/api/oauth", bytes.NewReader(rawOAuth))
+	req = httptest.NewRequest(http.MethodPost, baseURL+"/admin/deploy/api/oauth", bytes.NewReader(rawOAuth))
 	req.AddCookie(cookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"oauth_ready":true`) {
-		t.Fatalf("unexpected /api/oauth: %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("unexpected /admin/deploy/api/oauth: %d %s", rec.Code, rec.Body.String())
 	}
 	if gcp.secrets[secretGoogleCID] != "target-cid" || gcp.secrets[secretGoogleCSec] != "target-csec" {
 		t.Fatalf("expected target OAuth secrets in Secret Manager, got %+v", gcp.secrets)
@@ -622,7 +634,7 @@ func TestFullHubDeployFlow(t *testing.T) {
 		case "ADMIN_EMAILS":
 			foundAdmin = ev.Value == "club@example.com"
 		case "ALLOWED_FRONTEND_ORIGINS":
-			preservedOrigins = ev.Value == "https://play.example.test,https://manage.example.test"
+			preservedOrigins = ev.Value == baseURL
 		case "TITLE_PREFIX":
 			preservedPrefix = ev.Value == "Club Replay"
 		}
@@ -631,18 +643,22 @@ func TestFullHubDeployFlow(t *testing.T) {
 		t.Fatalf("expected merged env vars (cid=%v admin=%v origins=%v prefix=%v)", foundCID, foundAdmin, preservedOrigins, preservedPrefix)
 	}
 
-	// 7. Logout revokes token & clears session.
-	req = httptest.NewRequest(http.MethodPost, "https://manage.example.test/api/logout", nil)
+	// 7. Logout revokes token & clears cookie with Path=/admin/deploy.
+	req = httptest.NewRequest(http.MethodPost, baseURL+"/admin/deploy/api/logout", nil)
 	req.AddCookie(cookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != 200 {
-		t.Fatalf("unexpected /api/logout: %d", rec.Code)
+		t.Fatalf("unexpected /admin/deploy/api/logout: %d", rec.Code)
+	}
+	cleared := rec.Result().Cookies()
+	if len(cleared) == 0 || cleared[0].Name != sessionCookieName || cleared[0].Path != deployCookiePath || cleared[0].MaxAge >= 0 {
+		t.Fatalf("expected cleared cookie with Path=%q MaxAge<0, got %+v", deployCookiePath, cleared)
 	}
 	if gcp.revokedTok != "fake-access-token" {
 		t.Fatalf("expected token revoke on logout, got %q", gcp.revokedTok)
 	}
-	req = httptest.NewRequest(http.MethodGet, "https://manage.example.test/api/projects", nil)
+	req = httptest.NewRequest(http.MethodGet, baseURL+"/admin/deploy/api/projects", nil)
 	req.AddCookie(cookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -651,7 +667,7 @@ func TestFullHubDeployFlow(t *testing.T) {
 	}
 }
 
-func TestHostRoutingAndPrivacy(t *testing.T) {
+func TestSingleHostRoutingAndPrivacy(t *testing.T) {
 	gcp := newFakeGCP()
 	ts := gcp.server(t)
 	defer ts.Close()
@@ -669,30 +685,43 @@ func TestHostRoutingAndPrivacy(t *testing.T) {
 		t.Fatalf("seed dir: %v", err)
 	}
 
-	srv := newTestServer(t, ts, "https://play.example.test", "https://manage.example.test", dir, nil)
+	const baseURL = "https://hub.example.test"
+	srv := newTestServer(t, ts, baseURL, dir, nil)
 
-	// Users host landing page.
+	// Player landing page on /.
 	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://play.example.test/", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, baseURL+"/", nil))
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Find Your Arcade") {
 		t.Fatalf("unexpected users landing: %d", rec.Code)
 	}
-	if !strings.Contains(rec.Body.String(), "https://manage.example.test") {
-		t.Fatalf("expected admin_base_url injected into users landing config")
+	pageCfgRaw := extractMetaContent(t, rec.Body.String(), "stream-cab-hub-config")
+	var pageCfg hubPageConfig
+	if err := json.Unmarshal([]byte(pageCfgRaw), &pageCfg); err != nil {
+		t.Fatalf("decode hub page config: %v", err)
+	}
+	if pageCfg.BaseURL != baseURL || pageCfg.Host != "hub.example.test" {
+		t.Fatalf("unexpected hub page config: %+v", pageCfg)
 	}
 
-	// Users host must NOT expose /deploy, /api/deploy, /api/directory list-all, or /auth/google/login.
-	for _, path := range []string{"/deploy", "/auth/google/login", "/api/directory", "/api/directory/check?slug=neon-room"} {
+	// Legacy /deploy redirects cleanly to /admin/deploy.
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, baseURL+"/deploy", nil))
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/admin/deploy" {
+		t.Fatalf("expected /deploy -> 302 /admin/deploy, got %d %q", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// Unlisted-only: no list-all endpoint and no top-level /api/projects or /auth/google/login.
+	for _, path := range []string{"/api/directory", "/api/directory/check?slug=neon-room", "/api/projects", "/auth/google/login"} {
 		rec = httptest.NewRecorder()
-		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://play.example.test"+path, nil))
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, baseURL+path, nil))
 		if rec.Code != http.StatusNotFound {
-			t.Errorf("users host %s returned %d, want 404", path, rec.Code)
+			t.Errorf("%s returned %d, want 404", path, rec.Code)
 		}
 	}
 
-	// Users host single-slug lookup returns ONLY PublicArcadeEntry.
+	// Public single-slug lookup returns ONLY PublicArcadeEntry.
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://play.example.test/api/directory/neon-room", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, baseURL+"/api/directory/neon-room", nil))
 	if rec.Code != 200 {
 		t.Fatalf("directory get failed: %d %s", rec.Code, rec.Body.String())
 	}
@@ -703,11 +732,11 @@ func TestHostRoutingAndPrivacy(t *testing.T) {
 		}
 	}
 
-	// Users host /{slug} injects properly escaped meta tag and dynamic CSP.
+	// Player /{slug} injects properly escaped meta tag and dynamic CSP.
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://play.example.test/neon-room", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, baseURL+"/neon-room", nil))
 	if rec.Code != 200 {
-		t.Fatalf("users /{slug} returned %d", rec.Code)
+		t.Fatalf("/{slug} returned %d", rec.Code)
 	}
 	slugHTML := rec.Body.String()
 	csp := rec.Header().Get("Content-Security-Policy")
@@ -721,36 +750,36 @@ func TestHostRoutingAndPrivacy(t *testing.T) {
 	if err := json.Unmarshal([]byte(meta), &parsed); err != nil {
 		t.Fatalf("failed to decode injected meta JSON %q: %v", meta, err)
 	}
-	if parsed.Mode != "player" || parsed.APIBase != "https://neon-backend.a.run.app" || parsed.ArcadeName != `Neon "Room" <1> & Co` {
+	if parsed.Mode != "player" || parsed.APIBase != "https://neon-backend.a.run.app" || parsed.BaseURL != baseURL || parsed.ArcadeName != `Neon "Room" <1> & Co` {
 		t.Fatalf("unexpected injected meta: %+v", parsed)
 	}
 
-	// Users host missing slug returns clean 404.
+	// Missing slug returns clean 404.
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://play.example.test/missing-arcade", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, baseURL+"/missing-arcade", nil))
 	if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "Arcade not found") {
 		t.Fatalf("expected 404 HTML for missing slug, got %d", rec.Code)
 	}
 
-	// Admin host landing page has NO OAuth trigger redirect to cloud-platform scope.
+	// /admin landing page has NO OAuth trigger redirect to cloud-platform scope.
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://manage.example.test/", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, baseURL+"/admin", nil))
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Admin Hub") || strings.Contains(rec.Body.String(), "/auth/google/login") {
-		t.Fatalf("unexpected admin home: %d", rec.Code)
+		t.Fatalf("unexpected /admin home: %d", rec.Code)
 	}
 
-	// Admin host /deploy serves installer wizard.
+	// /admin/deploy serves installer wizard.
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://manage.example.test/deploy", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, baseURL+"/admin/deploy", nil))
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Deploy New Arcade") {
-		t.Fatalf("unexpected /deploy page: %d", rec.Code)
+		t.Fatalf("unexpected /admin/deploy page: %d", rec.Code)
 	}
 
-	// Admin host /{slug} injects mode="admin" and dynamic CSP.
+	// /admin/{slug} injects mode="admin" and dynamic CSP.
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://manage.example.test/neon-room", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, baseURL+"/admin/neon-room", nil))
 	if rec.Code != 200 {
-		t.Fatalf("admin /{slug} returned %d", rec.Code)
+		t.Fatalf("/admin/{slug} returned %d", rec.Code)
 	}
 	meta = extractMetaContent(t, rec.Body.String(), "stream-cab-hub")
 	if err := json.Unmarshal([]byte(meta), &parsed); err != nil {
@@ -760,9 +789,9 @@ func TestHostRoutingAndPrivacy(t *testing.T) {
 		t.Fatalf("expected mode=admin, got %q", parsed.Mode)
 	}
 
-	// Admin host /api/directory/check never leaks owner emails or backend URL.
+	// /admin/deploy/api/directory/check never leaks owner emails or backend URL.
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://manage.example.test/api/directory/check?slug=neon-room", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, baseURL+"/admin/deploy/api/directory/check?slug=neon-room", nil))
 	if rec.Code != 200 {
 		t.Fatalf("directory check returned %d", rec.Code)
 	}
@@ -774,101 +803,39 @@ func TestHostRoutingAndPrivacy(t *testing.T) {
 		t.Fatalf("directory check leaked metadata: %s", checkBody)
 	}
 
-	// Admin host /api/directory/check returns available=true for free slug and error for reserved.
+	// /admin/deploy/api/directory/check returns available=true for free slug and error for reserved.
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://manage.example.test/api/directory/check?slug=brand-new", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, baseURL+"/admin/deploy/api/directory/check?slug=brand-new", nil))
 	if !strings.Contains(rec.Body.String(), `"available":true`) {
 		t.Fatalf("expected available=true, got %s", rec.Body.String())
 	}
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://manage.example.test/api/directory/check?slug=deploy", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, baseURL+"/admin/deploy/api/directory/check?slug=deploy", nil))
 	if !strings.Contains(rec.Body.String(), `"available":false`) || !strings.Contains(rec.Body.String(), "reserved") {
 		t.Fatalf("expected reserved error, got %s", rec.Body.String())
 	}
 
-	// Static assets from webui.FS() (including hashed Vite assets) are served on both hosts.
+	// Static assets from webui.FS() (including hashed Vite assets) are served cleanly.
 	assetPaths := regexp.MustCompile(`/static/assets/[^"' >]+`).FindAllString(slugHTML, -1)
 	if len(assetPaths) == 0 {
 		t.Fatalf("expected at least one /static/assets/ path in /{slug} HTML")
 	}
-	for _, host := range []string{"play.example.test", "manage.example.test"} {
-		for _, p := range []string{"/static/notfound.css", "/privacy"} {
-			rec = httptest.NewRecorder()
-			srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://"+host+p, nil))
-			if rec.Code != 200 {
-				t.Errorf("host %s %s returned %d, want 200", host, p, rec.Code)
-			}
-		}
-		for _, p := range assetPaths {
-			rec = httptest.NewRecorder()
-			srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://"+host+p, nil))
-			if rec.Code != 200 {
-				t.Errorf("host %s %s returned %d, want 200", host, p, rec.Code)
-			}
-			if cc := rec.Header().Get("Cache-Control"); cc != "public, max-age=31536000, immutable" {
-				t.Errorf("host %s %s Cache-Control = %q, want immutable", host, p, cc)
-			}
+	for _, p := range []string{"/static/notfound.css", "/privacy"} {
+		rec = httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, baseURL+p, nil))
+		if rec.Code != 200 {
+			t.Errorf("%s returned %d, want 200", p, rec.Code)
 		}
 	}
-}
-
-func TestSingleHostMode(t *testing.T) {
-	gcp := newFakeGCP()
-	ts := gcp.server(t)
-	defer ts.Close()
-
-	dir := NewMemoryDirectoryStore()
-	if _, err := dir.Upsert(context.Background(), ArcadeEntry{
-		Slug:        "local-cab",
-		Name:        "Local Cab",
-		APIURL:      "https://local-backend.a.run.app",
-		OwnerEmails: []string{"owner@example.com"},
-	}, "owner@example.com", false); err != nil {
-		t.Fatalf("seed dir: %v", err)
-	}
-
-	srv := newTestServer(t, ts, "http://localhost:8080", "http://localhost:8080", dir, nil)
-
-	// / -> users landing
-	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://localhost:8080/", nil))
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Find Your Arcade") {
-		t.Fatalf("expected users landing on /, got %d", rec.Code)
-	}
-
-	// /admin -> admin home
-	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://localhost:8080/admin", nil))
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Admin Hub") {
-		t.Fatalf("expected admin home on /admin, got %d", rec.Code)
-	}
-
-	// /deploy -> deploy wizard
-	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://localhost:8080/deploy", nil))
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Deploy New Arcade") {
-		t.Fatalf("expected deploy page on /deploy, got %d", rec.Code)
-	}
-
-	// /{slug} -> player mode
-	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://localhost:8080/local-cab", nil))
-	var parsed hubArcadeMeta
-	if err := json.Unmarshal([]byte(extractMetaContent(t, rec.Body.String(), "stream-cab-hub")), &parsed); err != nil {
-		t.Fatalf("decode player meta: %v", err)
-	}
-	if parsed.Mode != "player" {
-		t.Fatalf("expected mode=player on /{slug}, got %q", parsed.Mode)
-	}
-
-	// /admin/{slug} -> admin mode
-	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://localhost:8080/admin/local-cab", nil))
-	if err := json.Unmarshal([]byte(extractMetaContent(t, rec.Body.String(), "stream-cab-hub")), &parsed); err != nil {
-		t.Fatalf("decode admin meta: %v", err)
-	}
-	if parsed.Mode != "admin" {
-		t.Fatalf("expected mode=admin on /admin/{slug}, got %q", parsed.Mode)
+	for _, p := range assetPaths {
+		rec = httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, baseURL+p, nil))
+		if rec.Code != 200 {
+			t.Errorf("%s returned %d, want 200", p, rec.Code)
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "public, max-age=31536000, immutable" {
+			t.Errorf("%s Cache-Control = %q, want immutable", p, cc)
+		}
 	}
 }
 
@@ -893,20 +860,21 @@ func TestDirectoryRegisterHealthzAndDelete(t *testing.T) {
 	defer badJSONBackend.Close()
 
 	dir := NewMemoryDirectoryStore()
-	srv := newTestServer(t, ts, "https://play.example.test", "https://manage.example.test", dir, []string{"hubadmin@example.com"})
+	const baseURL = "https://hub.example.test"
+	srv := newTestServer(t, ts, baseURL, dir, []string{"hubadmin@example.com"})
 	srv.healthClient = healthyBackend.Client()
 
-	// Unauthenticated POST /api/directory returns 401.
+	// Unauthenticated POST /admin/deploy/api/directory returns 401.
 	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "https://manage.example.test/api/directory", strings.NewReader(`{"slug":"my-cab","name":"My Cab","api_url":"`+healthyBackend.URL+`"}`)))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, baseURL+"/admin/deploy/api/directory", strings.NewReader(`{"slug":"my-cab","name":"My Cab","api_url":"`+healthyBackend.URL+`"}`)))
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401, got %d", rec.Code)
 	}
 
-	cookie := doLogin(t, srv, "manage.example.test")
+	cookie := doLogin(t, srv, baseURL)
 
 	// Rejects HTTP (non-HTTPS) api_url.
-	req := httptest.NewRequest(http.MethodPost, "https://manage.example.test/api/directory", strings.NewReader(`{"slug":"my-cab","name":"My Cab","api_url":"http://insecure.example.com"}`))
+	req := httptest.NewRequest(http.MethodPost, baseURL+"/admin/deploy/api/directory", strings.NewReader(`{"slug":"my-cab","name":"My Cab","api_url":"http://insecure.example.com"}`))
 	req.AddCookie(cookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -916,7 +884,7 @@ func TestDirectoryRegisterHealthzAndDelete(t *testing.T) {
 
 	// Rejects backend whose /healthz returns non-JSON.
 	srv.healthClient = badJSONBackend.Client()
-	req = httptest.NewRequest(http.MethodPost, "https://manage.example.test/api/directory", strings.NewReader(`{"slug":"my-cab","name":"My Cab","api_url":"`+badJSONBackend.URL+`"}`))
+	req = httptest.NewRequest(http.MethodPost, baseURL+"/admin/deploy/api/directory", strings.NewReader(`{"slug":"my-cab","name":"My Cab","api_url":"`+badJSONBackend.URL+`"}`))
 	req.AddCookie(cookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -926,11 +894,11 @@ func TestDirectoryRegisterHealthzAndDelete(t *testing.T) {
 
 	// Accepts valid HTTPS backend returning 200 JSON on /healthz.
 	srv.healthClient = healthyBackend.Client()
-	req = httptest.NewRequest(http.MethodPost, "https://manage.example.test/api/directory", strings.NewReader(`{"slug":"my-cab","name":"My Cab","api_url":"`+healthyBackend.URL+`"}`))
+	req = httptest.NewRequest(http.MethodPost, baseURL+"/admin/deploy/api/directory", strings.NewReader(`{"slug":"my-cab","name":"My Cab","api_url":"`+healthyBackend.URL+`"}`))
 	req.AddCookie(cookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"player_url":"https://play.example.test/my-cab"`) {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"player_url":"https://hub.example.test/my-cab"`) || !strings.Contains(rec.Body.String(), `"admin_url":"https://hub.example.test/admin/my-cab"`) {
 		t.Fatalf("expected 200 register, got %d: %s", rec.Code, rec.Body.String())
 	}
 
@@ -943,7 +911,7 @@ func TestDirectoryRegisterHealthzAndDelete(t *testing.T) {
 	}, "other@example.com", false); err != nil {
 		t.Fatalf("seed other-cab: %v", err)
 	}
-	req = httptest.NewRequest(http.MethodDelete, "https://manage.example.test/api/directory/other-cab", nil)
+	req = httptest.NewRequest(http.MethodDelete, baseURL+"/admin/deploy/api/directory/other-cab", nil)
 	req.AddCookie(cookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -952,7 +920,7 @@ func TestDirectoryRegisterHealthzAndDelete(t *testing.T) {
 	}
 
 	// Owner can delete their own slug.
-	req = httptest.NewRequest(http.MethodDelete, "https://manage.example.test/api/directory/my-cab", nil)
+	req = httptest.NewRequest(http.MethodDelete, baseURL+"/admin/deploy/api/directory/my-cab", nil)
 	req.AddCookie(cookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)

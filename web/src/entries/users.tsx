@@ -21,7 +21,7 @@ function UsersApp() {
   const [submitting, setSubmitting] = useState(false);
   const [recents, setRecents] = useState<RecentArcade[]>(() => readRecentArcades(RECENT_PLAYER_KEY));
 
-  const adminHubURL = cfg.single_host ? "/admin" : cfg.admin_base_url;
+  const adminHubURL = "/admin";
 
   async function handleSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -83,7 +83,7 @@ function UsersApp() {
         <form onSubmit={handleSubmit} className="mt-5 space-y-4">
           <div className="flex flex-col overflow-hidden rounded-xl border border-border-strong bg-elevated transition focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/25 sm:flex-row sm:items-center">
             <span className="shrink-0 border-b border-border bg-bg/50 px-3.5 py-2.5 font-mono text-xs text-subtle sm:border-r sm:border-b-0 sm:py-3 sm:text-sm">
-              {cfg.users_host} /
+              {cfg.host} /
             </span>
             <input
               type="text"
@@ -128,7 +128,7 @@ function UsersApp() {
                     {item.name || item.slug}
                   </div>
                   <div className="truncate font-mono text-xs text-subtle">
-                    {cfg.users_host}/{item.slug}
+                    {cfg.host}/{item.slug}
                   </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-2">

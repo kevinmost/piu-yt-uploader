@@ -18,8 +18,8 @@ type DrawerAuthState = "idle" | "checking" | "signed_out" | "authenticated";
 
 function AdminHomeApp() {
   const cfg = useMemo(() => parseHubPageConfig(), []);
-  const adminPrefix = cfg.single_host ? `${cfg.admin_host}/admin` : cfg.admin_host;
-  const playerFinderURL = cfg.single_host ? "/" : cfg.users_base_url;
+  const adminPrefix = `${cfg.host}/admin`;
+  const playerFinderURL = "/";
 
   const [slugInput, setSlugInput] = useState("");
   const [openingSlug, setOpeningSlug] = useState(false);
@@ -27,7 +27,7 @@ function AdminHomeApp() {
   const [status, setStatus] = useState("");
   const [recents, setRecents] = useState<RecentArcade[]>(() => readRecentArcades(RECENT_ADMIN_KEY));
 
-  // Manual backend URL registration drawer (checks existing /deploy session only; never initiates OAuth).
+  // Manual backend URL registration drawer (checks existing /admin/deploy session only; never initiates OAuth).
   const authCheckedRef = useRef(false);
   const [drawerAuth, setDrawerAuth] = useState<DrawerAuthState>("idle");
   const [authEmail, setAuthEmail] = useState("");
@@ -37,8 +37,7 @@ function AdminHomeApp() {
   const [registering, setRegistering] = useState(false);
 
   function managePath(slug: string): string {
-    const encoded = encodeURIComponent(slug);
-    return cfg.single_host ? `/admin/${encoded}` : `/${encoded}`;
+    return `/admin/${encodeURIComponent(slug)}`;
   }
 
   async function handleSlugSubmit(e: FormEvent<HTMLFormElement>) {
@@ -161,7 +160,7 @@ function AdminHomeApp() {
           </p>
         </div>
         <a
-          href="/deploy"
+          href="/admin/deploy"
           className="mt-4 inline-flex shrink-0 items-center justify-center rounded-xl bg-accent px-5 py-2.5 text-sm font-semibold text-white shadow-sm shadow-accent/25 transition hover:bg-accent-hover sm:mt-0"
         >
           Deploy New Arcade →
@@ -325,7 +324,7 @@ function AdminHomeApp() {
             <p className="text-sm leading-relaxed text-muted">
               Already running your own Stream Cab Cloud Run backend? Sign in via the{" "}
               <a
-                href="/deploy"
+                href="/admin/deploy"
                 className="font-medium text-indigo-300 transition hover:text-indigo-200 hover:underline"
               >
                 Deploy Wizard

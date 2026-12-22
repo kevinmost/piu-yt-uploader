@@ -18,21 +18,13 @@ extract_host() {
   printf '%s' "${raw}"
 }
 
-USERS_HOST=""
-ADMIN_HOST=""
-if [ -n "${HUB_USERS_BASE_URL:-}" ]; then
-  USERS_HOST="$(extract_host "${HUB_USERS_BASE_URL}")"
-fi
-if [ -n "${HUB_ADMIN_BASE_URL:-}" ]; then
-  ADMIN_HOST="$(extract_host "${HUB_ADMIN_BASE_URL}")"
+BASE_HOST=""
+if [ -n "${HUB_BASE_URL:-${HUB_USERS_BASE_URL:-}}" ]; then
+  BASE_HOST="$(extract_host "${HUB_BASE_URL:-${HUB_USERS_BASE_URL:-}}")"
 fi
 
-DISPLAY_DOMAIN="${USERS_HOST:-${ADMIN_HOST:-example.com}}"
-if [ -n "${USERS_HOST}" ] && [ -n "${ADMIN_HOST}" ] && [ "${USERS_HOST}" != "${ADMIN_HOST}" ]; then
-  DOMAINS_LABEL="${USERS_HOST}, ${ADMIN_HOST}"
-else
-  DOMAINS_LABEL="${DISPLAY_DOMAIN}"
-fi
+DISPLAY_DOMAIN="${BASE_HOST:-example.com}"
+DOMAINS_LABEL="${DISPLAY_DOMAIN}"
 
 cat <<EOF
 === Stream Cab Hub — Cloudflare DNS Token Setup ===

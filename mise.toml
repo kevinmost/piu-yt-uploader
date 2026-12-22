@@ -12,7 +12,7 @@ gcloud = { version = "latest", components = ["beta"], depends = ["python"] }
 # Hermetic project-local gcloud configuration, isolated from ~/.config/gcloud
 # and any host-shell CLOUDSDK_* overrides.
 CLOUDSDK_CONFIG = "{{config_root}}/.gcloud"
-CLOUDSDK_ACTIVE_CONFIG_NAME = "default"
+CLOUDSDK_ACTIVE_CONFIG_NAME = false
 CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK = "true"
 CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE = false
 CLOUDSDK_CORE_ACCOUNT = false
@@ -143,8 +143,7 @@ run = """
 fnox exec -- sh -c '
   unset HOST_GCP_PROJECT_ID GOOGLE_APPLICATION_CREDENTIALS
   LOCAL_URL="http://localhost:${PORT:-8080}"
-  export USERS_BASE_URL="${LOCAL_URL}"
-  export ADMIN_BASE_URL="${LOCAL_URL}"
+  export BASE_URL="${LOCAL_URL}"
   export GOOGLE_CLIENT_ID="${HUB_GOOGLE_CLIENT_ID:-${GOOGLE_CLIENT_ID:-}}"
   export GOOGLE_CLIENT_SECRET="${HUB_GOOGLE_CLIENT_SECRET:-${GOOGLE_CLIENT_SECRET:-}}"
   exec go run ./cmd/hub

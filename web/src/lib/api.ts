@@ -173,24 +173,24 @@ async function hubJSON<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 export const hubAPI = {
   getMe(): Promise<HubMeResponse> {
-    return hubJSON<HubMeResponse>("/api/me");
+    return hubJSON<HubMeResponse>("/admin/deploy/api/me");
   },
 
   async logout(): Promise<void> {
-    await fetch("/api/logout", { method: "POST" });
+    await fetch("/admin/deploy/api/logout", { method: "POST" });
   },
 
   async getProjects(): Promise<ProjectSummary[]> {
-    const data = await hubJSON<{ projects?: ProjectSummary[] }>("/api/projects");
+    const data = await hubJSON<{ projects?: ProjectSummary[] }>("/admin/deploy/api/projects");
     return data.projects || [];
   },
 
   getBilling(projectID: string): Promise<BillingStatus> {
-    return hubJSON<BillingStatus>(`/api/billing?project_id=${encodeURIComponent(projectID)}`);
+    return hubJSON<BillingStatus>(`/admin/deploy/api/billing?project_id=${encodeURIComponent(projectID)}`);
   },
 
   checkSlug(slug: string): Promise<DirectoryCheckResponse> {
-    return hubJSON<DirectoryCheckResponse>(`/api/directory/check?slug=${encodeURIComponent(slug)}`);
+    return hubJSON<DirectoryCheckResponse>(`/admin/deploy/api/directory/check?slug=${encodeURIComponent(slug)}`);
   },
 
   getDirectoryEntry(slug: string): Promise<PublicArcadeEntry> {
@@ -198,7 +198,7 @@ export const hubAPI = {
   },
 
   registerDirectory(payload: { name: string; slug: string; api_url: string }): Promise<DirectoryRegisterResponse> {
-    return hubJSON<DirectoryRegisterResponse>("/api/directory", {
+    return hubJSON<DirectoryRegisterResponse>("/admin/deploy/api/directory", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -206,7 +206,7 @@ export const hubAPI = {
   },
 
   configureOAuth(payload: ConfigureOAuthRequest): Promise<{ ok: boolean; oauth_ready: boolean }> {
-    return hubJSON<{ ok: boolean; oauth_ready: boolean }>("/api/oauth", {
+    return hubJSON<{ ok: boolean; oauth_ready: boolean }>("/admin/deploy/api/oauth", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -221,7 +221,7 @@ export const hubAPI = {
       onComplete: (result: DeployResult) => void;
     },
   ): Promise<void> {
-    const resp = await fetch("/api/deploy", {
+    const resp = await fetch("/admin/deploy/api/deploy", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
