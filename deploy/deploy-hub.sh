@@ -11,9 +11,10 @@ cd "${REPO_ROOT}"
 export CLOUDSDK_CONFIG="${CLOUDSDK_CONFIG:-${REPO_ROOT}/.gcloud}"
 export CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK="true"
 
+unset CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE
 USING_SA=false
 ACTIVE_SA_EMAIL=""
-if [ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" ] && [ -f "${GOOGLE_APPLICATION_CREDENTIALS}" ]; then
+if [ "${CI:-}" = "true" ] && [ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" ] && [ -f "${GOOGLE_APPLICATION_CREDENTIALS}" ]; then
   USING_SA=true
   CRED_TYPE=""
   if command -v jq >/dev/null 2>&1; then
@@ -48,6 +49,8 @@ elif [ -z "${ADMIN_BASE_URL}" ] && [ -n "${USERS_BASE_URL}" ]; then
   ADMIN_BASE_URL="${USERS_BASE_URL}"
 fi
 
+ACTIVE_ACCOUNT="$(gcloud auth list --filter=status:ACTIVE --format='value(account)' 2>/dev/null || true)"
+echo "==> Active gcloud account: ${ACTIVE_ACCOUNT:-none}"
 echo "==> Enabling required host APIs on ${PROJECT_ID}..."
 gcloud services enable \
   run.googleapis.com \

@@ -109,9 +109,7 @@ run = "gcloud auth login"
 description = "Show active gcloud auth and config inside the hermetic environment"
 run = """
 fnox exec -- sh -c '
-  if [ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" ] && [ -f "${GOOGLE_APPLICATION_CREDENTIALS}" ]; then
-    export CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE="${GOOGLE_APPLICATION_CREDENTIALS}"
-  fi
+  unset CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE
   gcloud auth list
   gcloud config list
 '
@@ -143,9 +141,7 @@ run = "fnox exec -- bash deploy/deploy-hub.sh"
 description = "Read recent Cloud Run logs for the Stream Cab Hub"
 run = """
 fnox exec -- sh -c '
-  if [ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" ] && [ -f "${GOOGLE_APPLICATION_CREDENTIALS}" ]; then
-    export CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE="${GOOGLE_APPLICATION_CREDENTIALS}"
-  fi
+  unset CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE
   gcloud run services logs read "${HUB_SERVICE_NAME:-stream-cab-hub}" \
     --region="${HUB_GCP_REGION:-us-central1}" \
     --project="${HUB_GCP_PROJECT_ID:?Set HUB_GCP_PROJECT_ID in fnox.toml}" \

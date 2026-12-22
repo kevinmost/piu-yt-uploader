@@ -12,6 +12,7 @@ cd "${REPO_ROOT}"
 
 export CLOUDSDK_CONFIG="${CLOUDSDK_CONFIG:-${REPO_ROOT}/.gcloud}"
 export CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK="true"
+unset CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE
 
 # Ensure an age recipient is configured before minting a service account key.
 has_recipient=false
