@@ -139,7 +139,7 @@ fnox set HUB_GCP_PROJECT_ID
 fnox set HUB_USERS_BASE_URL              # e.g. https://users.example.com
 fnox set HUB_ADMIN_BASE_URL              # e.g. https://admin.example.com
 mise run gcloud:auth
-mise run hub:bootstrap-sa                # enables APIs, ensures Firestore, creates deployer SA & encrypts key into fnox.toml
+mise run hub:bootstrap-sa                # enables APIs, ensures Firestore, creates deployer SA & sets up keyless WIF in fnox.toml
 mise run fnox:store-gcloud-api-credentials # prints project-scoped OAuth steps & encrypts ID/secret into fnox.toml
 mise run hub:deploy                      # builds Dockerfile.hub, deploys Cloud Run, syncs OAuth secrets & prints DNS records
 ```

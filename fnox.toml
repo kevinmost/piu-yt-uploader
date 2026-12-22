@@ -37,9 +37,7 @@ HUB_GOOGLE_CLIENT_ID = { description = "OAuth 2.0 Web Client ID for the Hub /dep
 HUB_GOOGLE_CLIENT_SECRET = { description = "OAuth 2.0 Web Client Secret for the Hub /deploy wizard", if_missing = "warn" }
 HUB_ADMIN_EMAILS = { description = "Optional comma-separated Google emails allowed to manage any directory slug", if_missing = "ignore" }
 
-# Hermetic gcloud deployer credentials (service account JSON or ADC JSON).
-# Store via `mise run hub:bootstrap-sa` or:
-#   fnox set GOOGLE_APPLICATION_CREDENTIALS --from-file /path/to/key.json
-# `as_file = true` materializes a private temp file only for `fnox exec` and
-# deletes it immediately on exit.
-GOOGLE_APPLICATION_CREDENTIALS = { as_file = true, description = "GCP deployer credentials JSON (service account or ADC)", if_missing = "ignore" }
+# Keyless GitHub Actions OIDC -> GCP Workload Identity Federation config.
+# Populated automatically by `mise run hub:bootstrap-sa` (no static SA JSON keys).
+HUB_WIF_PROVIDER = { description = "GCP Workload Identity Provider resource name for GitHub Actions OIDC", if_missing = "ignore" }
+HUB_DEPLOYER_SA = { description = "GCP deployer service account email impersonated via Workload Identity Federation", if_missing = "ignore" }

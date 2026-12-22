@@ -25,6 +25,9 @@ concurrency:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Check whether FNOX_AGE_KEY is configured
         id: check_key
@@ -54,8 +57,18 @@ jobs:
           FNOX_AGE_KEY: ${{ secrets.FNOX_AGE_KEY }}
         run: |
           PROJECT_ID="$(mise x -- fnox get HUB_GCP_PROJECT_ID 2>/dev/null || true)"
+          WIF_PROVIDER="$(mise x -- fnox get HUB_WIF_PROVIDER 2>/dev/null || true)"
+          DEPLOYER_SA="$(mise x -- fnox get HUB_DEPLOYER_SA 2>/dev/null || true)"
           if [ -n "${PROJECT_ID}" ]; then
             echo "enabled=true" >> "$GITHUB_OUTPUT"
+            if [ -n "${WIF_PROVIDER}" ]; then
+              echo "::add-mask::${WIF_PROVIDER}"
+            fi
+            if [ -n "${DEPLOYER_SA}" ]; then
+              echo "::add-mask::${DEPLOYER_SA}"
+            fi
+            echo "wif_provider=${WIF_PROVIDER}" >> "$GITHUB_OUTPUT"
+            echo "deployer_sa=${DEPLOYER_SA}" >> "$GITHUB_OUTPUT"
           else
             echo "enabled=false" >> "$GITHUB_OUTPUT"
             echo "Skipping Hub deploy: HUB_GCP_PROJECT_ID is not set in fnox.toml yet."
@@ -69,6 +82,13 @@ jobs:
       - if: steps.check_key.outputs.enabled == 'true' && steps.check_project.outputs.enabled == 'true'
         name: Run tests
         run: mise run test
+
+      - if: steps.check_key.outputs.enabled == 'true' && steps.check_project.outputs.enabled == 'true' && steps.check_project.outputs.wif_provider != '' && steps.check_project.outputs.deployer_sa != ''
+        name: Authenticate to Google Cloud (Workload Identity Federation)
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ steps.check_project.outputs.wif_provider }}
+          service_account: ${{ steps.check_project.outputs.deployer_sa }}
 
       - if: steps.check_key.outputs.enabled == 'true' && steps.check_project.outputs.enabled == 'true'
         name: Deploy Stream Cab Hub

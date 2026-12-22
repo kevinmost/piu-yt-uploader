@@ -14,10 +14,18 @@ export CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK="true"
 USING_SA=false
 ACTIVE_SA_EMAIL=""
 if [ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" ] && [ -f "${GOOGLE_APPLICATION_CREDENTIALS}" ]; then
-  export CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE="${GOOGLE_APPLICATION_CREDENTIALS}"
   USING_SA=true
+  CRED_TYPE=""
   if command -v jq >/dev/null 2>&1; then
-    ACTIVE_SA_EMAIL="$(jq -r '.client_email // empty' "${GOOGLE_APPLICATION_CREDENTIALS}" 2>/dev/null || true)"
+    CRED_TYPE="$(jq -r '.type // empty' "${GOOGLE_APPLICATION_CREDENTIALS}" 2>/dev/null || true)"
+    ACTIVE_SA_EMAIL="${HUB_DEPLOYER_SA:-$(jq -r '.client_email // empty' "${GOOGLE_APPLICATION_CREDENTIALS}" 2>/dev/null || true)}"
+  else
+    ACTIVE_SA_EMAIL="${HUB_DEPLOYER_SA:-}"
+  fi
+  if [ "${CRED_TYPE}" = "external_account" ]; then
+    gcloud auth login --cred-file="${GOOGLE_APPLICATION_CREDENTIALS}" --quiet >/dev/null
+  else
+    export CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE="${GOOGLE_APPLICATION_CREDENTIALS}"
   fi
 fi
 

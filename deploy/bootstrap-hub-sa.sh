@@ -3,8 +3,8 @@ set -euo pipefail
 
 # Bootstraps the Stream Cab Hub deployer service account, enables required GCP
 # APIs, idempotently creates the (default) Firestore Native database, grants
-# deployer + Cloud Build runtime IAM roles, and stores the SA JSON key
-# encrypted inside fnox.toml.
+# deployer + Cloud Build runtime IAM roles, and configures keyless GitHub
+# Actions Workload Identity Federation (no static service account JSON keys).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -67,6 +67,8 @@ echo "==> Active gcloud account: ${ACTIVE_ACCOUNT}"
 echo "==> Enabling required APIs..."
 gcloud services enable \
   iam.googleapis.com \
+  iamcredentials.googleapis.com \
+  sts.googleapis.com \
   cloudresourcemanager.googleapis.com \
   serviceusage.googleapis.com \
   compute.googleapis.com \
@@ -158,24 +160,77 @@ for role in "${COMPUTE_ROLES[@]}"; do
   grant_role_with_retry "serviceAccount:${COMPUTE_SA}" "${role}"
 done
 
-TMP_KEY="$(mktemp)"
-cleanup() {
-  rm -f "${TMP_KEY}"
-}
-trap cleanup EXIT
-chmod 600 "${TMP_KEY}"
+GITHUB_REPO="${HUB_GITHUB_REPO:-${GITHUB_REPO:-}}"
+if [ -z "${GITHUB_REPO}" ]; then
+  REMOTE_URL="$(git remote get-url origin 2>/dev/null || true)"
+  if [ -n "${REMOTE_URL}" ]; then
+    GITHUB_REPO="$(printf '%s' "${REMOTE_URL}" | sed -E 's#^(https?://github\.com/|git@github\.com:|ssh://git@github\.com/)##; s#\.git$##')"
+  fi
+fi
+if [ -z "${GITHUB_REPO}" ]; then
+  if [ -t 0 ]; then
+    read -r -p "GitHub repository (owner/repo) for Workload Identity Federation: " GITHUB_REPO
+  else
+    echo "ERROR: Could not determine GITHUB_REPO (set HUB_GITHUB_REPO or configure git remote origin)." >&2
+    exit 1
+  fi
+fi
+if [ -z "${GITHUB_REPO}" ] || ! printf '%s' "${GITHUB_REPO}" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
+  echo "ERROR: Invalid GitHub repository '${GITHUB_REPO}' (expected owner/repo)." >&2
+  exit 1
+fi
 
-echo "==> Creating temporary service account key and encrypting into fnox..."
-gcloud iam service-accounts keys create "${TMP_KEY}" \
-  --iam-account="${SA_EMAIL}" \
+WIF_POOL="github-actions"
+WIF_PROVIDER_ID="github"
+
+echo "==> Ensuring Workload Identity Pool '${WIF_POOL}' exists..."
+if gcloud iam workload-identity-pools describe "${WIF_POOL}" \
   --project="${PROJECT_ID}" \
-  --quiet
+  --location="global" >/dev/null 2>&1; then
+  echo "    Workload Identity Pool '${WIF_POOL}' already exists."
+else
+  gcloud iam workload-identity-pools create "${WIF_POOL}" \
+    --project="${PROJECT_ID}" \
+    --location="global" \
+    --display-name="GitHub Actions"
+fi
 
-fnox set GOOGLE_APPLICATION_CREDENTIALS --from-file "${TMP_KEY}"
+echo "==> Ensuring OIDC Provider '${WIF_PROVIDER_ID}' exists for ${GITHUB_REPO}..."
+if gcloud iam workload-identity-pools providers describe "${WIF_PROVIDER_ID}" \
+  --project="${PROJECT_ID}" \
+  --location="global" \
+  --workload-identity-pool="${WIF_POOL}" >/dev/null 2>&1; then
+  echo "    OIDC Provider '${WIF_PROVIDER_ID}' already exists."
+else
+  gcloud iam workload-identity-pools providers create-oidc "${WIF_PROVIDER_ID}" \
+    --project="${PROJECT_ID}" \
+    --location="global" \
+    --workload-identity-pool="${WIF_POOL}" \
+    --display-name="GitHub Actions OIDC" \
+    --issuer-uri="https://token.actions.githubusercontent.com" \
+    --attribute-mapping="google.subject=assertion.sub,attribute.actor=assertion.actor,attribute.repository=assertion.repository,attribute.ref=assertion.ref" \
+    --attribute-condition="assertion.repository == '${GITHUB_REPO}'"
+fi
+
+PRINCIPAL_SET="principalSet://iam.googleapis.com/projects/${PROJECT_NUM}/locations/global/workloadIdentityPools/${WIF_POOL}/attribute.repository/${GITHUB_REPO}"
+echo "==> Allowing ${GITHUB_REPO} to impersonate ${SA_EMAIL} via Workload Identity Federation..."
+gcloud iam service-accounts add-iam-policy-binding "${SA_EMAIL}" \
+  --project="${PROJECT_ID}" \
+  --role="roles/iam.workloadIdentityUser" \
+  --member="${PRINCIPAL_SET}" \
+  --condition=None \
+  --quiet >/dev/null
+
+WIF_PROVIDER="projects/${PROJECT_NUM}/locations/global/workloadIdentityPools/${WIF_POOL}/providers/${WIF_PROVIDER_ID}"
+
+echo "==> Encrypting WIF provider and deployer SA email into fnox..."
+printf '%s' "${WIF_PROVIDER}" | fnox set HUB_WIF_PROVIDER
+printf '%s' "${SA_EMAIL}" | fnox set HUB_DEPLOYER_SA
 
 echo ""
-echo "Done! Deployer SA key encrypted into fnox (temporary file deleted)."
+echo "Done! Keyless Workload Identity Federation configured (no static SA keys created)."
 echo "Next steps:"
-echo "  1. Set HUB_GCP_PROJECT_ID, HUB_USERS_BASE_URL, and HUB_ADMIN_BASE_URL with 'fnox set'."
+echo "  1. Ensure HUB_GCP_PROJECT_ID, HUB_USERS_BASE_URL, and HUB_ADMIN_BASE_URL are set with 'fnox set'."
 echo "  2. Configure Hub Google OAuth with 'mise run fnox:store-gcloud-api-credentials'."
 echo "  3. Deploy the Hub with 'mise run hub:deploy'."
+echo "  4. Commit & push fnox.toml so GitHub Actions deploys automatically via OIDC."

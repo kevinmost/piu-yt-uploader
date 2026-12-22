@@ -21,7 +21,7 @@ The Hub serves two roles:
 Additional protections:
 - Cross-origin auth uses short-lived AES-256-GCM `#auth_code` exchange with strict `Origin` matching against `ALLOWED_FRONTEND_ORIGINS` (never wildcard `*` CORS).
 - Replay thumbnails and time-lapses are served via 2-hour HMAC-SHA256 signed URLs bound to `(kind, cabID, replayID)`.
-- Hub secrets (`GOOGLE_APPLICATION_CREDENTIALS`, `HUB_GOOGLE_CLIENT_ID`, `HUB_GOOGLE_CLIENT_SECRET`, project ID, domains) are encrypted with `age` in [`fnox.toml`](../fnox.toml); `redact_exec = true` prevents accidental leakage in logs.
+- Hub secrets (`HUB_WIF_PROVIDER`, `HUB_DEPLOYER_SA`, `HUB_GOOGLE_CLIENT_ID`, `HUB_GOOGLE_CLIENT_SECRET`, project ID, domains) are encrypted with `age` in [`fnox.toml`](../fnox.toml); `redact_exec = true` prevents accidental leakage in logs. No static service account private keys are created or stored.
 
 ---
 
@@ -85,7 +85,7 @@ mise run hub:bootstrap-sa          # runs deploy/bootstrap-hub-sa.sh
 - Idempotently creates the `(default)` Firestore Native database in `HUB_GCP_REGION`.
 - Creates the `stream-cab-hub-deployer` service account and waits for propagation.
 - Grants deployer IAM roles (`run.admin`, `cloudbuild.builds.editor`, `artifactregistry.admin`, `secretmanager.admin`, `serviceusage.serviceUsageAdmin`, `storage.admin`, `iam.serviceAccountUser`, `viewer`) and Compute Engine default SA runtime/build roles (`cloudbuild.builds.builder`, `storage.objectViewer`, `artifactregistry.writer`, `logging.logWriter`, `datastore.user`).
-- Mints a temporary `0600` JSON key, encrypts it into `fnox.toml` as `GOOGLE_APPLICATION_CREDENTIALS`, and deletes the temporary file on exit.
+- Configures a **keyless Workload Identity Federation** pool (`github-actions`) and OIDC provider (`github`) scoped strictly to your GitHub repository, grants `roles/iam.workloadIdentityUser` on the deployer SA, and encrypts `HUB_WIF_PROVIDER` + `HUB_DEPLOYER_SA` into `fnox.toml`. No static service account JSON keys are created, so it works cleanly even when `constraints/iam.managed.disableServiceAccountKeyCreation` is enforced.
 
 ### 5. Create & store the Hub Google OAuth Web Client
 
@@ -238,4 +238,5 @@ In single-host mode (`USERS_BASE_URL == ADMIN_BASE_URL`), all routes live on `ht
 | `HUB_GOOGLE_CLIENT_ID` | Yes | — | Encrypted OAuth Client ID synced into Secret Manager. |
 | `HUB_GOOGLE_CLIENT_SECRET` | Yes | — | Encrypted OAuth Client Secret synced into Secret Manager. |
 | `HUB_ADMIN_EMAILS` | No | — | Optional comma-separated global Hub admin override. |
-| `GOOGLE_APPLICATION_CREDENTIALS` | No | — | Encrypted deployer SA JSON (`as_file = true`, materialized only during `fnox exec`). |
+| `HUB_WIF_PROVIDER` | No | — | Encrypted GCP Workload Identity Provider resource name for keyless GitHub Actions OIDC deploys. |
+| `HUB_DEPLOYER_SA` | No | — | Encrypted deployer service account email impersonated via Workload Identity Federation. |

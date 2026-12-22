@@ -118,7 +118,7 @@ fnox exec -- sh -c '
 """
 
 [tasks."hub:bootstrap-sa"]
-description = "Create a Hub deployer service account, ensure Firestore, and store its JSON key encrypted in fnox.toml"
+description = "Create a Hub deployer service account, ensure Firestore, and configure keyless GitHub Actions WIF in fnox.toml"
 run = "fnox exec -- bash deploy/bootstrap-hub-sa.sh"
 
 [tasks."hub:dev"]
