@@ -1,0 +1,10 @@
+.git
+.gcloud
+web/node_modules
+internal/webui/dist
+dist
+data-*
+*.log
+.env
+fnox.local.toml
+mise.local.toml

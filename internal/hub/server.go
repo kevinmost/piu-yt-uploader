@@ -2,7 +2,6 @@ package hub
 
 import (
 	"context"
-	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,16 +18,13 @@ import (
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 
-	"github.com/kevinmost/stream-cab/internal/cloudserver"
+	"github.com/kevinmost/stream-cab/internal/webui"
 )
-
-//go:embed static/*
-var staticFS embed.FS
 
 const (
 	sessionCookieName = "stream_cab_hub_session"
 	oauthScopes       = "openid email profile https://www.googleapis.com/auth/cloud-platform"
-	defaultHubCSP     = "default-src 'self'; img-src 'self' https://*.googleusercontent.com data:; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'self'; form-action 'self'"
+	defaultHubCSP     = "default-src 'self'; img-src 'self' https://*.googleusercontent.com data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; base-uri 'self'; form-action 'self'"
 )
 
 // Config configures the unified Stream Cab hub server.
@@ -72,7 +68,6 @@ type Server struct {
 	adminMux  *http.ServeMux
 	singleMux *http.ServeMux
 
-	hubStatic   fs.FS
 	cloudStatic fs.FS
 	cloudIndex  string
 }
@@ -147,14 +142,10 @@ func NewServer(cfg Config) (*Server, error) {
 		cfg.RevokeURL = "https://oauth2.googleapis.com/revoke"
 	}
 
-	hubSub, err := fs.Sub(staticFS, "static")
-	if err != nil {
-		return nil, err
-	}
-	cloudSub := cloudserver.StaticFS()
+	cloudSub := webui.FS()
 	indexBytes, err := fs.ReadFile(cloudSub, "index.html")
 	if err != nil {
-		return nil, fmt.Errorf("read cloudserver index.html: %w", err)
+		return nil, fmt.Errorf("read embedded index.html: %w", err)
 	}
 
 	admins := make(map[string]bool, len(cfg.HubAdminEmails))
@@ -180,7 +171,6 @@ func NewServer(cfg Config) (*Server, error) {
 		adminHost:    adminHost,
 		singleHost:   usersHost == adminHost,
 		secure:       strings.HasPrefix(strings.ToLower(cfg.AdminBaseURL), "https://"),
-		hubStatic:    hubSub,
 		cloudStatic:  cloudSub,
 		cloudIndex:   string(indexBytes),
 		usersMux:     http.NewServeMux(),
@@ -262,8 +252,13 @@ func (s *Server) registerSharedAssets(mux *http.ServeMux) {
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.HandleFunc("GET /robots.txt", s.handleRobots)
 	mux.HandleFunc("GET /privacy", s.handlePrivacy)
-	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(s.cloudStatic))))
-	mux.Handle("GET /hub-static/", http.StripPrefix("/hub-static/", http.FileServer(http.FS(s.hubStatic))))
+	staticHandler := http.StripPrefix("/static/", http.FileServer(http.FS(s.cloudStatic)))
+	mux.Handle("GET /static/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/static/assets/") {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		}
+		staticHandler.ServeHTTP(w, r)
+	}))
 }
 
 func (s *Server) registerAdminAPIs(mux *http.ServeMux) {
@@ -359,7 +354,7 @@ func (s *Server) handlePrivacy(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) serveHubPage(w http.ResponseWriter, filename string) {
-	raw, err := fs.ReadFile(s.hubStatic, filename)
+	raw, err := fs.ReadFile(s.cloudStatic, filename)
 	if err != nil {
 		s.logger.Error("Failed to read embedded hub page", "file", filename, "err", err)
 		http.Error(w, "Internal error", http.StatusInternalServerError)
@@ -475,7 +470,7 @@ func (s *Server) serveNotFound(w http.ResponseWriter, heading, message string) {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>%s — Stream Cab</title>
-  <link rel="stylesheet" href="/hub-static/styles.css">
+  <link rel="stylesheet" href="/static/notfound.css">
 </head>
 <body>
   <main class="shell">

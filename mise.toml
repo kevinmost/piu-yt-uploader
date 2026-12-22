@@ -1,5 +1,7 @@
 [tools]
 go = "1.26.0"
+node = "22"
+pnpm = "12"
 fnox = "latest"
 age = "latest"
 jq = "latest"
@@ -11,6 +13,24 @@ gcloud = { version = "latest", components = ["beta"], depends = ["python"] }
 CLOUDSDK_CONFIG = "{{config_root}}/.gcloud"
 CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK = "true"
 
+[tasks."web:install"]
+description = "Install web UI dependencies from lockfile"
+run = "pnpm --dir web install --frozen-lockfile"
+
+[tasks."web:typecheck"]
+description = "Run TypeScript type-check for the web UI"
+run = "pnpm --dir web run typecheck"
+
+[tasks."web:build"]
+description = "Build web UI assets into internal/webui/dist"
+sources = ["web/src/**/*", "web/*.html", "web/public/**/*", "web/package.json", "web/pnpm-lock.yaml", "web/tsconfig.json", "web/vite.config.ts"]
+outputs = ["internal/webui/dist/index.html"]
+run = "pnpm --dir web run build"
+
+[tasks."web:dev"]
+description = "Run Vite dev server with HMR for the web UI"
+run = "pnpm --dir web run dev"
+
 [tasks.vet]
 description = "Run go vet for Linux and Windows"
 run = """
@@ -20,23 +40,21 @@ GOOS=windows GOARCH=amd64 go vet ./...
 
 [tasks.test]
 description = "Run Go test suite with race detector"
+depends = ["web:build"]
 run = "go test -race ./..."
 
 [tasks.lint]
-description = "Run vet, JS syntax checks, shell syntax checks, and TOML checks"
-depends = ["vet"]
-tools = { node = "22" }
+description = "Run vet, web typecheck, shell syntax checks, and TOML checks"
+depends = ["vet", "web:typecheck"]
 run = """
 set -euo pipefail
-for f in internal/cloudserver/static/*.js internal/hub/static/*.js; do
-  node --check "$f"
-done
 bash -n deploy/*.sh
 python3 -c 'import tomllib; tomllib.load(open("mise.toml","rb")); tomllib.load(open("fnox.toml","rb"))'
 """
 
 [tasks.build]
 description = "Build static binaries for server, hub, and Windows daemon"
+depends = ["web:build"]
 run = """
 mkdir -p dist
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/server ./cmd/server
@@ -105,6 +123,7 @@ run = "fnox exec -- bash deploy/bootstrap-hub-sa.sh"
 
 [tasks."hub:dev"]
 description = "Run the Stream Cab Hub locally (in-memory directory) using fnox secrets"
+depends = ["web:build"]
 run = """
 fnox exec -- sh -c '
   LOCAL_URL="http://localhost:${PORT:-8080}"
@@ -136,4 +155,5 @@ fnox exec -- sh -c '
 
 [tasks."server:dev"]
 description = "Run the per-arcade Cloud Run server locally (SQLite fallback)"
+depends = ["web:build"]
 run = "go run ./cmd/server"

@@ -10,7 +10,7 @@ Give any arcade or rhythm-game community clean, memorable player and admin URLs 
 Player's Phone ──HTTPS──▶ Stream Cab Hub (cmd/hub, e.g. users.example.com / admin.example.com)
                             │  • Unlisted-only slug directory in host Firestore (arcades/{slug})
                             │  • NO public browse/list endpoint (single-slug lookup only)
-                            │  • Serves embedded cloudserver UI with <meta name="stream-cab-hub">
+                            │  • Serves embedded web UI (internal/webui) with <meta name="stream-cab-hub">
                             │  • Sets per-arcade CSP (connect-src, img-src, media-src) to api_url origin
                             │  • /deploy wizard (ONLY route requesting cloud-platform scope) provisions
                             │    each arcade's own Cloud Run service, Firestore DB, GCS bucket & secrets
@@ -56,10 +56,10 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
 3. **Host Separation & Scoped OAuth:**
    - Splitting the player host (`USERS_BASE_URL`) from the admin/deploy host (`ADMIN_BASE_URL`) isolates cookies and origin context.
    - **Only `<ADMIN_BASE_URL>/deploy`** ever requests the `https://www.googleapis.com/auth/cloud-platform` OAuth scope, and it provides a one-click revoke button upon completion.
-   - Player views (`<USERS_BASE_URL>/<slug>`) and arcade management views (`<ADMIN_BASE_URL>/<slug>`) load the arcade's `cloudserver` static assets with `<meta name="stream-cab-hub" content="...">` and a per-response CSP permitting `connect-src`, `img-src`, and `media-src` solely for that arcade's `api_url` origin.
+   - Player views (`<USERS_BASE_URL>/<slug>`) and arcade management views (`<ADMIN_BASE_URL>/<slug>`) serve the shared embedded web UI (`internal/webui`, built from `web/`) with `<meta name="stream-cab-hub" content="...">` and a per-response CSP permitting `connect-src`, `img-src`, and `media-src` solely for that arcade's `api_url` origin.
 4. **Cross-Origin Auth Without Third-Party Cookies:**
    - Browsers restrict third-party cookies between `<USERS_BASE_URL>` and `https://<arcade>.run.app`.
-   - When the Hub serves the federated UI, `app.js` initiates OAuth against `<api_base>/auth/google/login?return_to=<origin+path>`.
+   - When the Hub serves the federated UI, the frontend initiates OAuth against `<api_base>/auth/google/login?return_to=<origin+path>`.
    - `cmd/server` validates `return_to` strictly against `ALLOWED_FRONTEND_ORIGINS` (CORS also echoes only exact allowlisted origins—never `*`).
    - On callback, `cmd/server` redirects to `<return_to>#auth_code=<encrypted_token>`, where the code is AES-256-GCM encrypted using a key derived from `SigningSecret` and binds `{session, exp (+60s), origin}`.
    - The frontend immediately strips the fragment via `history.replaceState`, calls `POST <api_base>/api/auth/exchange` (which enforces `Origin == payload.origin`), stores the session token under `localStorage["stream_cab_token::<api_base>"]`, and authenticates subsequent API requests with `Authorization: Bearer <token>`.
@@ -75,8 +75,11 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
 7. **Zero Custom Firestore Composite Indexes & Free-Tier Friendly:**
    - Pending jobs/commands use a single indexed `cab_status_key` (`"<cabId>:<status>"`) field so queries work out of the box on a fresh Firestore DB.
    - Adaptive polling (`15s` idle / `2s` while viewed or uploading) keeps Cloud Run and Firestore well within free tiers.
-8. **Hermetic Hub Ops (`mise` + `fnox` + `age`):**
-   - Self-hosting the Hub requires only `mise`. All tools (`go`, `fnox`, `age`, `jq`, `python`, `gcloud` with `beta` component isolated in `.gcloud/`) and encrypted secrets live in `mise.toml` and `fnox.toml`.
+8. **Shared Embedded Web UI (`web/` + `internal/webui`):**
+   - All browser views (`index.html`, `users.html`, `admin-home.html`, `deploy.html`, `privacy.html`) live in `web/` using React 19, TypeScript, Vite, and Tailwind CSS v4 (managed with `pnpm`).
+   - `mise run web:build` compiles `web/` into `internal/webui/dist/`, which Go embeds once via `internal/webui` and both `cmd/server` and `cmd/hub` serve under `/static/` (with immutable caching on hashed `/static/assets/*` files). `mise run web:dev` starts the Vite HMR server proxying API routes to `http://localhost:8080`.
+9. **Hermetic Hub Ops (`mise` + `fnox` + `age`):**
+   - Self-hosting the Hub requires only `mise`. All tools (`go`, `node`, `pnpm`, `fnox`, `age`, `jq`, `python`, `gcloud` with `beta` component isolated in `.gcloud/`) and encrypted secrets live in `mise.toml` and `fnox.toml`.
    - `cmd/hub` uses Firestore when `HOST_GCP_PROJECT_ID` is set and falls back to an in-memory directory for local development and tests.
    - `cmd/server` supports both Firestore + GCS (production) and SQLite + Disk (local development and tests).
 
@@ -88,9 +91,11 @@ stream-cab/
 │   ├── server/             # Per-arcade Cloud Run server (Firestore+GCS or SQLite+disk)
 │   ├── hub/                # Federated host-routed Hub (slug directory + /deploy wizard)
 │   └── daemon/             # Outbound Windows Cab Daemon (stream-cab-daemon.exe)
+├── web/                    # React 19 + TypeScript + Vite + Tailwind CSS v4 web UI (pnpm)
 ├── internal/
+│   ├── webui/              # go:embed wrapper for Vite output in internal/webui/dist/
 │   ├── cloudstore/         # Firestore + GCS and SQLite + Disk multi-cab stores
-│   ├── cloudserver/        # Multi-cab HTTP/OAuth/CORS/Bearer/HMAC/Admin/Daemon API + embedded UI
+│   ├── cloudserver/        # Multi-cab HTTP/OAuth/CORS/Bearer/HMAC/Admin/Daemon API
 │   ├── cloudrunupdate/     # Cloud Run self-updater (GHCR tag-locked revisions)
 │   ├── hub/                # Slug directory (Firestore/memory), host routing, CSP injection & GCP provisioner
 │   ├── daemon/             # Outbound daemon sync, command runner, and direct YT upload worker
@@ -102,8 +107,8 @@ stream-cab/
 │   ├── secrets/            # Windows DPAPI vault (zero plaintext secrets on disk)
 │   ├── updater/            # SHA-256 verified GitHub Releases tag-pinned updater
 │   └── youtube/            # YouTube Data API v3 resumable chunked uploader
-├── Dockerfile              # Minimal distroless Cloud Run container for cmd/server
-├── Dockerfile.hub          # Minimal distroless Cloud Run container for cmd/hub
+├── Dockerfile              # Multi-stage Vite + distroless Cloud Run container for cmd/server
+├── Dockerfile.hub          # Multi-stage Vite + distroless Cloud Run container for cmd/hub
 ├── mise.toml               # Hermetic toolchain & task runner
 ├── fnox.toml               # age-encrypted Hub configuration & secret declarations
 ├── deploy/

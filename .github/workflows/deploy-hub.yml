@@ -6,7 +6,8 @@ on:
     paths:
       - "cmd/hub/**"
       - "internal/hub/**"
-      - "internal/cloudserver/static/**"
+      - "web/**"
+      - "internal/webui/**"
       - "internal/logging/**"
       - "Dockerfile.hub"
       - "deploy/*.sh"
@@ -60,6 +61,10 @@ jobs:
             echo "Skipping Hub deploy: HUB_GCP_PROJECT_ID is not set in fnox.toml yet."
             echo "See docs/hub.md to finish bootstrapping your Hub before enabling automatic deploys."
           fi
+
+      - if: steps.check_key.outputs.enabled == 'true' && steps.check_project.outputs.enabled == 'true'
+        name: Install web dependencies
+        run: mise run web:install
 
       - if: steps.check_key.outputs.enabled == 'true' && steps.check_project.outputs.enabled == 'true'
         name: Run tests

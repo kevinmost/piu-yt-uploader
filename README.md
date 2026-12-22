@@ -130,7 +130,7 @@ The installer downloads and SHA-256-verifies `stream-cab-daemon.exe` from GitHub
 
 **Most arcades do not need to self-host a Hub.** Using `https://admin.stream.cab/deploy` (above) connects you to the shared Hub while keeping all your data, OAuth credentials, and YouTube quota completely inside your own GCP project.
 
-Self-hosting the Hub (`cmd/hub`) is designed for forks or communities that want their own domains (for example `https://users.example.com` and `https://admin.example.com`, or `https://example.com` and `https://admin.example.com`). The workflow is completely hermetic—**`mise` is the only tool prerequisite**—using pinned `go`, `fnox`, `age`, `jq`, `python`, and `gcloud` (isolated under `.gcloud/`) plus `age`-encrypted secrets in [`fnox.toml`](fnox.toml):
+Self-hosting the Hub (`cmd/hub`) is designed for forks or communities that want their own domains (for example `https://users.example.com` and `https://admin.example.com`, or `https://example.com` and `https://admin.example.com`). The workflow is completely hermetic—**`mise` is the only tool prerequisite**—using pinned `go`, `node`, `pnpm`, `fnox`, `age`, `jq`, `python`, and `gcloud` (isolated under `.gcloud/`) plus `age`-encrypted secrets in [`fnox.toml`](fnox.toml):
 
 ```bash
 mise install
@@ -144,7 +144,7 @@ mise run fnox:store-gcloud-api-credentials # prints project-scoped OAuth steps &
 mise run hub:deploy                      # builds Dockerfile.hub, deploys Cloud Run, syncs OAuth secrets & prints DNS records
 ```
 
-Once `FNOX_AGE_KEY` is configured as a GitHub Actions secret and `HUB_GCP_PROJECT_ID` is stored in `fnox.toml`, pushes to `main` touching Hub files automatically run tests and redeploy via [`.github/workflows/deploy-hub.yml`](.github/workflows/deploy-hub.yml).
+Once `FNOX_AGE_KEY` is configured as a GitHub Actions secret and `HUB_GCP_PROJECT_ID` is stored in `fnox.toml`, pushes to `main` touching Hub or web UI files automatically run tests and redeploy via [`.github/workflows/deploy-hub.yml`](.github/workflows/deploy-hub.yml).
 
 See [`docs/hub.md`](docs/hub.md) for the complete self-hosting guide, security boundary, apex vs subdomain DNS instructions, Cloudflare Gray Cloud setup, service-account domain mapping notes, and full environment variable reference.
 
@@ -152,7 +152,16 @@ See [`docs/hub.md`](docs/hub.md) for the complete self-hosting guide, security b
 
 ## Local Development
 
-Both binaries run locally with zero GCP setup required:
+The web UI lives in `web/` (React 19, TypeScript, Vite, Tailwind CSS v4, managed with `pnpm`) and compiles into `internal/webui/dist/` (embedded by both `cmd/server` and `cmd/hub` via `internal/webui`).
+
+Install dependencies once after cloning:
+
+```bash
+mise install
+mise run web:install
+```
+
+Both binaries run locally with zero GCP setup required and automatically trigger `mise run web:build` before starting:
 
 - **Per-arcade server** (falls back to SQLite + local disk blob storage when `GCP_PROJECT_ID` is unset):
   ```bash
@@ -166,6 +175,10 @@ Both binaries run locally with zero GCP setup required:
   mise run hub:dev
   ```
   In single-host mode, `/` serves the player landing page, `/{slug}` opens the player app, `/admin` serves the admin home, `/admin/{slug}` opens arcade management, and `/deploy` opens the installer wizard.
+- **Web UI HMR dev server** (proxies API requests to `http://localhost:8080`):
+  ```bash
+  mise run web:dev
+  ```
 
 Verify static checks, builds, and tests:
 

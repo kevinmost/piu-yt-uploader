@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
-	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,18 +23,12 @@ import (
 	"github.com/kevinmost/stream-cab/internal/cloudstore"
 	"github.com/kevinmost/stream-cab/internal/crypto"
 	"github.com/kevinmost/stream-cab/internal/updater"
+	"github.com/kevinmost/stream-cab/internal/webui"
 )
 
-//go:embed static/*
-var staticFS embed.FS
-
-// StaticFS returns the embedded web UI filesystem (rooted at static/).
+// StaticFS returns the embedded web UI filesystem (rooted at dist/).
 func StaticFS() fs.FS {
-	sub, err := fs.Sub(staticFS, "static")
-	if err != nil {
-		panic(err)
-	}
-	return sub
+	return webui.FS()
 }
 
 const (
@@ -173,7 +166,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) registerRoutes() {
-	sub, _ := fs.Sub(staticFS, "static")
+	sub := webui.FS()
 
 	// Public pages & assets.
 	s.mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
@@ -182,7 +175,13 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /privacy", func(w http.ResponseWriter, r *http.Request) {
 		s.serveEmbedded(w, sub, "privacy.html", "text/html; charset=utf-8")
 	})
-	s.mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(sub))))
+	staticHandler := http.StripPrefix("/static/", http.FileServer(http.FS(sub)))
+	s.mux.Handle("GET /static/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/static/assets/") {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		}
+		staticHandler.ServeHTTP(w, r)
+	}))
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":               true,

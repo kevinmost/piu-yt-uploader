@@ -27,7 +27,7 @@ Additional protections:
 
 ## Prerequisites
 
-1. **`mise`** installed locally ([https://mise.jdx.dev](https://mise.jdx.dev)). Nothing else is required—`mise install` installs pinned `go`, `fnox`, `age`, `jq`, `python`, and `gcloud` (including the `beta` component) isolated in `.gcloud/`.
+1. **`mise`** installed locally ([https://mise.jdx.dev](https://mise.jdx.dev)). Nothing else is required—`mise install` installs pinned `go`, `node`, `pnpm`, `fnox`, `age`, `jq`, `python`, and `gcloud` (including the `beta` component) isolated in `.gcloud/`.
 2. A **Google Cloud project** with billing enabled to host the Hub (`cmd/hub` scales to zero with `min-instances=0`, `max-instances=2`, `memory=128Mi`).
 3. A **domain name** you control DNS for (recommended: separate player and admin hosts such as `users.example.com` + `admin.example.com`, or apex + subdomain `example.com` + `admin.example.com`).
 
@@ -174,11 +174,11 @@ Add all returned `A` and `AAAA` records at your DNS provider.
 
 ## Automated CI/CD Deploys
 
-[`.github/workflows/deploy-hub.yml`](../.github/workflows/deploy-hub.yml) runs on pushes to `main` touching Hub files (`cmd/hub/**`, `internal/hub/**`, `internal/cloudserver/static/**`, `internal/logging/**`, `Dockerfile.hub`, `deploy/*.sh`, `mise.toml`, `fnox.toml`, `go.mod`, `go.sum`, `.github/workflows/deploy-hub.yml`) and on `workflow_dispatch`.
+[`.github/workflows/deploy-hub.yml`](../.github/workflows/deploy-hub.yml) runs on pushes to `main` touching Hub or web UI files (`cmd/hub/**`, `internal/hub/**`, `web/**`, `internal/webui/**`, `internal/logging/**`, `Dockerfile.hub`, `deploy/*.sh`, `mise.toml`, `fnox.toml`, `go.mod`, `go.sum`, `.github/workflows/deploy-hub.yml`) and on `workflow_dispatch`.
 
 If either the `FNOX_AGE_KEY` repository secret or `HUB_GCP_PROJECT_ID` in `fnox.toml` is not configured yet, the workflow skips cleanly with exit code `0`—so forks never fail CI before bootstrapping.
 
-Once both are set, every push runs `mise run test` followed by `mise run hub:deploy`.
+Once both are set, every push runs `mise run web:install`, `mise run test` (which builds `web/` into `internal/webui/dist/` via `mise run web:build`), and `mise run hub:deploy`.
 
 ---
 
@@ -190,11 +190,14 @@ Read Cloud Run logs directly via `mise`:
 mise run hub:logs
 ```
 
-Run the Hub locally in single-host mode (in-memory slug directory):
+Run the Hub locally in single-host mode (in-memory slug directory; automatically runs `mise run web:build` after a one-time `mise run web:install`):
 
 ```bash
+mise run web:install
 mise run hub:dev
 ```
+
+For frontend HMR while iterating on `web/` (React 19, TypeScript, Vite, Tailwind CSS v4, managed with `pnpm`), run `mise run web:dev` alongside `mise run hub:dev`—Vite proxies API requests to `http://localhost:8080`.
 
 In single-host mode (`USERS_BASE_URL == ADMIN_BASE_URL`), all routes live on `http://localhost:8080`:
 - `/` — Player landing page

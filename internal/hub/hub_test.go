@@ -8,6 +8,7 @@ import (
 	"html"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -673,7 +674,7 @@ func TestHostRoutingAndPrivacy(t *testing.T) {
 	// Users host landing page.
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://play.example.test/", nil))
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "stream_cab_recent_player") && !strings.Contains(rec.Body.String(), "Open an arcade") {
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Find Your Arcade") {
 		t.Fatalf("unexpected users landing: %d", rec.Code)
 	}
 	if !strings.Contains(rec.Body.String(), "https://manage.example.test") {
@@ -708,13 +709,14 @@ func TestHostRoutingAndPrivacy(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("users /{slug} returned %d", rec.Code)
 	}
+	slugHTML := rec.Body.String()
 	csp := rec.Header().Get("Content-Security-Policy")
 	if !strings.Contains(csp, "connect-src 'self' https://neon-backend.a.run.app") ||
 		!strings.Contains(csp, "img-src 'self' https://neon-backend.a.run.app") ||
 		!strings.Contains(csp, "media-src 'self' https://neon-backend.a.run.app") {
 		t.Fatalf("unexpected dynamic CSP: %q", csp)
 	}
-	meta := extractMetaContent(t, rec.Body.String(), "stream-cab-hub")
+	meta := extractMetaContent(t, slugHTML, "stream-cab-hub")
 	var parsed hubArcadeMeta
 	if err := json.Unmarshal([]byte(meta), &parsed); err != nil {
 		t.Fatalf("failed to decode injected meta JSON %q: %v", meta, err)
@@ -733,14 +735,14 @@ func TestHostRoutingAndPrivacy(t *testing.T) {
 	// Admin host landing page has NO OAuth trigger redirect to cloud-platform scope.
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://manage.example.test/", nil))
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Deploy New Arcade") || strings.Contains(rec.Body.String(), "/auth/google/login") {
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Admin Hub") || strings.Contains(rec.Body.String(), "/auth/google/login") {
 		t.Fatalf("unexpected admin home: %d", rec.Code)
 	}
 
 	// Admin host /deploy serves installer wizard.
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://manage.example.test/deploy", nil))
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Deploy to your own Google Cloud project") {
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Deploy New Arcade") {
 		t.Fatalf("unexpected /deploy page: %d", rec.Code)
 	}
 
@@ -784,13 +786,27 @@ func TestHostRoutingAndPrivacy(t *testing.T) {
 		t.Fatalf("expected reserved error, got %s", rec.Body.String())
 	}
 
-	// Static assets from cloudserver & hub are served on both hosts.
+	// Static assets from webui.FS() (including hashed Vite assets) are served on both hosts.
+	assetPaths := regexp.MustCompile(`/static/assets/[^"' >]+`).FindAllString(slugHTML, -1)
+	if len(assetPaths) == 0 {
+		t.Fatalf("expected at least one /static/assets/ path in /{slug} HTML")
+	}
 	for _, host := range []string{"play.example.test", "manage.example.test"} {
-		for _, p := range []string{"/static/styles.css", "/hub-static/styles.css", "/privacy"} {
+		for _, p := range []string{"/static/notfound.css", "/privacy"} {
 			rec = httptest.NewRecorder()
 			srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://"+host+p, nil))
 			if rec.Code != 200 {
 				t.Errorf("host %s %s returned %d, want 200", host, p, rec.Code)
+			}
+		}
+		for _, p := range assetPaths {
+			rec = httptest.NewRecorder()
+			srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://"+host+p, nil))
+			if rec.Code != 200 {
+				t.Errorf("host %s %s returned %d, want 200", host, p, rec.Code)
+			}
+			if cc := rec.Header().Get("Cache-Control"); cc != "public, max-age=31536000, immutable" {
+				t.Errorf("host %s %s Cache-Control = %q, want immutable", host, p, cc)
 			}
 		}
 	}
@@ -816,21 +832,21 @@ func TestSingleHostMode(t *testing.T) {
 	// / -> users landing
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://localhost:8080/", nil))
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Open an arcade") {
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Find Your Arcade") {
 		t.Fatalf("expected users landing on /, got %d", rec.Code)
 	}
 
 	// /admin -> admin home
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://localhost:8080/admin", nil))
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Deploy New Arcade") {
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Admin Hub") {
 		t.Fatalf("expected admin home on /admin, got %d", rec.Code)
 	}
 
 	// /deploy -> deploy wizard
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://localhost:8080/deploy", nil))
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Deploy to your own Google Cloud project") {
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Deploy New Arcade") {
 		t.Fatalf("expected deploy page on /deploy, got %d", rec.Code)
 	}
 
