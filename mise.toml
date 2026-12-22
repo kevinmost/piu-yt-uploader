@@ -114,6 +114,10 @@ run = "fnox check --all"
 description = "Guided setup to create the Hub's Google OAuth client and encrypt its ID/secret into fnox.toml"
 run = "fnox exec -- bash deploy/store-hub-oauth.sh"
 
+[tasks."fnox:store-cloudflare-token"]
+description = "Guided setup to store a scoped Cloudflare DNS API token in fnox.toml for automatic DNS setup"
+run = "fnox exec -- bash deploy/store-cloudflare-token.sh"
+
 [tasks."gcloud:auth"]
 description = "Sign into Google Cloud interactively inside the hermetic .gcloud/ dir"
 run = "sh -c 'unset GOOGLE_APPLICATION_CREDENTIALS CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE; exec gcloud auth login'"

@@ -41,3 +41,7 @@ HUB_ADMIN_EMAILS = { description = "Optional comma-separated Google emails allow
 # Populated automatically by `mise run hub:bootstrap-sa` (no static SA JSON keys).
 HUB_WIF_PROVIDER = { description = "GCP Workload Identity Provider resource name for GitHub Actions OIDC", if_missing = "ignore" }
 HUB_DEPLOYER_SA = { description = "GCP deployer service account email impersonated via Workload Identity Federation", if_missing = "ignore" }
+
+# Optional Cloudflare DNS automation (auto-detected via NS lookup during hub:deploy).
+# Scoped token with Zone -> DNS -> Edit permission; run `mise run fnox:store-cloudflare-token`.
+HUB_CLOUDFLARE_API_TOKEN = { description = "Optional Cloudflare API token (Zone:DNS:Edit) to auto-configure custom domain DNS records", if_missing = "ignore" }

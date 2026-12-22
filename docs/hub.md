@@ -170,6 +170,17 @@ Add all returned `A` and `AAAA` records at your DNS provider.
 - Keeping **DNS Only (Gray Cloud)** after provisioning is recommended (traffic goes straight to Google's edge with zero extra proxy hop).
 - If you later switch a record to **Proxied (Orange Cloud)**, set Cloudflare **SSL/TLS encryption mode** to **Full (strict)** to avoid redirect loops.
 
+#### Automatic Cloudflare DNS Setup (Optional)
+
+`deploy/deploy-hub.sh` automatically checks whether your custom domain's authoritative nameservers belong to Cloudflare (`*.ns.cloudflare.com`). If you store a scoped Cloudflare API token (**Zone → DNS → Edit** on that zone):
+
+```bash
+mise run fnox:store-cloudflare-token
+mise run hub:deploy
+```
+
+The deploy script idempotently creates or updates all required `A`, `AAAA`, and `CNAME` records in Cloudflare with **DNS Only** (`proxied: false`), warns on conflicting record types without deleting unrelated records, and skips DNS output completely on future deploys once Cloud Run reports the TLS certificate as `Ready`.
+
 ---
 
 ## Automated CI/CD Deploys
@@ -240,3 +251,4 @@ In single-host mode (`USERS_BASE_URL == ADMIN_BASE_URL`), all routes live on `ht
 | `HUB_ADMIN_EMAILS` | No | — | Optional comma-separated global Hub admin override. |
 | `HUB_WIF_PROVIDER` | No | — | Encrypted GCP Workload Identity Provider resource name for keyless GitHub Actions OIDC deploys. |
 | `HUB_DEPLOYER_SA` | No | — | Encrypted deployer service account email impersonated via Workload Identity Federation. |
+| `HUB_CLOUDFLARE_API_TOKEN` | No | — | Optional scoped Cloudflare API token (`Zone:DNS:Edit`) to automatically sync custom domain DNS records during `hub:deploy`. |

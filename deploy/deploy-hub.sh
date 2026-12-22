@@ -214,6 +214,208 @@ ADMIN_DOMAIN=""
 [ -n "${USERS_BASE_URL}" ] && USERS_DOMAIN="$(extract_host "${USERS_BASE_URL}")"
 [ -n "${ADMIN_BASE_URL}" ] && ADMIN_DOMAIN="$(extract_host "${ADMIN_BASE_URL}")"
 
+detect_cloudflare_apex() {
+  local candidate="$1"
+  while [[ "${candidate}" == *.* ]]; do
+    local resp
+    resp="$(curl -fsS --max-time 5 \
+      -H "Accept: application/dns-json" \
+      "https://cloudflare-dns.com/dns-query?name=${candidate}&type=NS" 2>/dev/null || true)"
+    if [ -z "${resp}" ]; then
+      return 1
+    fi
+    local ns_list
+    ns_list="$(printf '%s' "${resp}" | jq -r '.Answer[]? | select(.type == 2) | .data' 2>/dev/null || true)"
+    if [ -n "${ns_list}" ]; then
+      if printf '%s\n' "${ns_list}" | grep -Eiq '\.ns\.cloudflare\.com\.?$'; then
+        printf '%s' "${candidate}"
+        return 0
+      fi
+      return 1
+    fi
+    candidate="${candidate#*.}"
+  done
+  return 1
+}
+
+print_manual_dns_records() {
+  local domain="$1"
+  local records_tsv="$2"
+  local is_cf="$3"
+  local cf_zone="$4"
+
+  local display_name
+  if [ -n "${cf_zone}" ] && [ "${domain}" = "${cf_zone}" ]; then
+    display_name="@"
+  elif is_apex_domain "${domain}"; then
+    display_name="@"
+  elif [ -n "${cf_zone}" ] && [[ "${domain}" == *.${cf_zone} ]]; then
+    display_name="${domain%.${cf_zone}}"
+  else
+    display_name="${domain%%.*}"
+  fi
+
+  echo "    DNS records to configure for ${domain}:"
+  printf "      %-6s %-20s %s\n" "TYPE" "NAME" "VALUE"
+  while IFS=$'\t' read -r rtype rdata; do
+    [ -z "${rtype}" ] && continue
+    rdata="${rdata%.}"
+    printf "      %-6s %-20s %s\n" "${rtype}" "${display_name}" "${rdata}"
+  done <<< "${records_tsv}"
+
+  if [ "${is_cf}" = "true" ]; then
+    echo ""
+    echo "    Cloudflare: set Proxy Status to DNS Only (Gray Cloud) during TLS cert provisioning."
+    echo "    Detected Cloudflare DNS for ${cf_zone}."
+    echo "    To configure these records automatically next time, run:"
+    echo "      mise run fnox:store-cloudflare-token"
+    echo "      mise run hub:deploy"
+  fi
+}
+
+cf_api_error() {
+  printf '%s' "$1" | jq -r '[.errors[]?.message] | join("; ")' 2>/dev/null || true
+}
+
+sync_cloudflare_dns() {
+  local cf_zone="$1"
+  local domain="$2"
+  local records_tsv="$3"
+
+  local zone_resp
+  zone_resp="$(curl -sS --max-time 15 \
+    -H "Authorization: Bearer ${HUB_CLOUDFLARE_API_TOKEN}" \
+    -H "Content-Type: application/json" \
+    "https://api.cloudflare.com/client/v4/zones?name=${cf_zone}&status=active" 2>/dev/null || true)"
+
+  if [ -z "${zone_resp}" ] || [ "$(printf '%s' "${zone_resp}" | jq -r '.success // false')" != "true" ]; then
+    local err
+    err="$(cf_api_error "${zone_resp}")"
+    echo "    WARN: Cloudflare zone lookup failed for ${cf_zone}${err:+: ${err}}" >&2
+    return 1
+  fi
+
+  local zone_id
+  zone_id="$(printf '%s' "${zone_resp}" | jq -r '.result[0].id // empty')"
+  if [ -z "${zone_id}" ]; then
+    echo "    WARN: Cloudflare zone '${cf_zone}' not found or not accessible with HUB_CLOUDFLARE_API_TOKEN." >&2
+    return 1
+  fi
+
+  local existing_resp
+  existing_resp="$(curl -sS --max-time 15 \
+    -H "Authorization: Bearer ${HUB_CLOUDFLARE_API_TOKEN}" \
+    -H "Content-Type: application/json" \
+    "https://api.cloudflare.com/client/v4/zones/${zone_id}/dns_records?name=${domain}&per_page=100" 2>/dev/null || true)"
+
+  if [ -z "${existing_resp}" ] || [ "$(printf '%s' "${existing_resp}" | jq -r '.success // false')" != "true" ]; then
+    local err
+    err="$(cf_api_error "${existing_resp}")"
+    echo "    WARN: Cloudflare DNS record listing failed for ${domain}${err:+: ${err}}" >&2
+    return 1
+  fi
+
+  local req_has_addr=false
+  local req_has_cname=false
+  while IFS=$'\t' read -r rtype rdata; do
+    [ -z "${rtype}" ] && continue
+    case "${rtype}" in
+      A|AAAA) req_has_addr=true ;;
+      CNAME) req_has_cname=true ;;
+    esac
+  done <<< "${records_tsv}"
+
+  local existing_has_addr existing_has_cname
+  existing_has_addr="$(printf '%s' "${existing_resp}" | jq -r 'any(.result[]?; .type == "A" or .type == "AAAA")')"
+  existing_has_cname="$(printf '%s' "${existing_resp}" | jq -r 'any(.result[]?; .type == "CNAME")')"
+
+  if [ "${req_has_addr}" = "true" ] && [ "${existing_has_cname}" = "true" ]; then
+    echo "    WARN: Cloudflare already has a CNAME record on ${domain}, which conflicts with required A/AAAA records." >&2
+    echo "          Remove the conflicting CNAME in Cloudflare and re-run 'mise run hub:deploy'." >&2
+    return 1
+  fi
+  if [ "${req_has_cname}" = "true" ] && [ "${existing_has_addr}" = "true" ]; then
+    echo "    WARN: Cloudflare already has A/AAAA record(s) on ${domain}, which conflict with the required CNAME record." >&2
+    echo "          Remove the conflicting A/AAAA record(s) in Cloudflare and re-run 'mise run hub:deploy'." >&2
+    return 1
+  fi
+
+  local req_json="[]"
+  while IFS=$'\t' read -r rtype rdata; do
+    [ -z "${rtype}" ] && continue
+    rdata="${rdata%.}"
+    req_json="$(printf '%s' "${req_json}" | jq --arg t "${rtype}" --arg v "${rdata}" '. + [{type: $t, content: $v}]')"
+
+    local norm_rdata
+    norm_rdata="$(printf '%s' "${rdata}" | tr '[:upper:]' '[:lower:]')"
+    local match_id match_proxied
+    read -r match_id match_proxied < <(printf '%s' "${existing_resp}" | jq -r --arg t "${rtype}" --arg v "${norm_rdata}" '
+      [.result[]? | select(.type == $t and ((.content // "" | sub("\\.$"; "") | ascii_downcase) == $v))][0]
+      | if . then "\(.id) \(.proxied)" else "" end
+    ')
+
+    if [ -n "${match_id:-}" ] && [ "${match_proxied:-}" = "false" ]; then
+      echo "    ✓ Cloudflare DNS already has ${rtype} ${domain} -> ${rdata} (DNS Only)"
+      continue
+    fi
+
+    local payload
+    payload="$(jq -n --arg t "${rtype}" --arg n "${domain}" --arg c "${rdata}" \
+      '{type: $t, name: $n, content: $c, ttl: 1, proxied: false}')"
+
+    local update_id=""
+    local action_label="+ Created"
+    if [ -n "${match_id:-}" ]; then
+      update_id="${match_id}"
+      action_label="~ Updated"
+    elif [ "${rtype}" = "CNAME" ]; then
+      update_id="$(printf '%s' "${existing_resp}" | jq -r '[.result[]? | select(.type == "CNAME") | .id][0] // empty')"
+      if [ -n "${update_id}" ]; then
+        action_label="~ Updated"
+      fi
+    fi
+
+    local api_resp
+    if [ -n "${update_id}" ]; then
+      api_resp="$(curl -sS --max-time 15 -X PUT \
+        -H "Authorization: Bearer ${HUB_CLOUDFLARE_API_TOKEN}" \
+        -H "Content-Type: application/json" \
+        --data "${payload}" \
+        "https://api.cloudflare.com/client/v4/zones/${zone_id}/dns_records/${update_id}" 2>/dev/null || true)"
+    else
+      api_resp="$(curl -sS --max-time 15 -X POST \
+        -H "Authorization: Bearer ${HUB_CLOUDFLARE_API_TOKEN}" \
+        -H "Content-Type: application/json" \
+        --data "${payload}" \
+        "https://api.cloudflare.com/client/v4/zones/${zone_id}/dns_records" 2>/dev/null || true)"
+    fi
+
+    if [ -z "${api_resp}" ] || [ "$(printf '%s' "${api_resp}" | jq -r '.success // false')" != "true" ]; then
+      local err
+      err="$(cf_api_error "${api_resp}")"
+      echo "    WARN: Failed to upsert Cloudflare DNS ${rtype} ${domain} -> ${rdata}${err:+: ${err}}" >&2
+      return 1
+    fi
+    echo "    ${action_label} Cloudflare DNS ${rtype} ${domain} -> ${rdata} (DNS Only)"
+  done <<< "${records_tsv}"
+
+  local extra_records
+  extra_records="$(printf '%s' "${existing_resp}" | jq -r --argjson req "${req_json}" '
+    .result[]?
+    | select(.type == "A" or .type == "AAAA")
+    | . as $rec
+    | select(($req | any(.type == $rec.type and ((.content | ascii_downcase) == (($rec.content // "") | sub("\\.$"; "") | ascii_downcase)))) | not)
+    | "      \(.type) \(.name) -> \(.content)"
+  ')"
+  if [ -n "${extra_records}" ]; then
+    echo "    WARN: Extra A/AAAA record(s) exist on ${domain} that are not in Cloud Run's mapping (not deleted):" >&2
+    printf '%s\n' "${extra_records}" >&2
+  fi
+
+  echo "    Cloudflare DNS synced for ${domain} (DNS Only). Google-managed TLS provisioning typically takes 5–15 minutes."
+  return 0
+}
+
 check_or_map_domain() {
   local label="$1"
   local domain="$2"
@@ -223,12 +425,10 @@ check_or_map_domain() {
 
   echo ""
   echo "==> Checking Cloud Run domain mapping for ${label}: ${domain}"
-  if gcloud beta run domain-mappings describe \
+  if ! gcloud beta run domain-mappings describe \
     --domain="${domain}" \
     --region="${REGION}" \
     --project="${PROJECT_ID}" >/dev/null 2>&1; then
-    echo "    Domain mapping already exists for ${domain}."
-  else
     if gcloud beta run domain-mappings create \
       --service="${SERVICE_NAME}" \
       --domain="${domain}" \
@@ -248,27 +448,40 @@ check_or_map_domain() {
         echo "    Then re-run:"
         echo "      mise x -- gcloud beta run domain-mappings create --service=\"${SERVICE_NAME}\" --domain=\"${domain}\" --region=\"${REGION}\" --project=\"${PROJECT_ID}\""
       fi
+      return 0
     fi
   fi
 
-  if is_apex_domain "${domain}"; then
-    cat <<EOF
-    DNS records for apex domain (${domain}):
-      Fetch the exact 4 A + 4 AAAA records assigned to your mapping:
-        mise x -- gcloud beta run domain-mappings describe --domain="${domain}" --region="${REGION}" --project="${PROJECT_ID}" --format="yaml(status.resourceRecords)"
-      Add all returned A and AAAA records at your DNS provider.
-      Cloudflare users: set Proxy Status to DNS Only (Gray Cloud) during TLS cert provisioning.
-EOF
+  local mapping_json
+  mapping_json="$(gcloud beta run domain-mappings describe \
+    --domain="${domain}" \
+    --region="${REGION}" \
+    --project="${PROJECT_ID}" \
+    --format=json 2>/dev/null || true)"
+
+  local ready_status
+  ready_status="$(printf '%s' "${mapping_json}" | jq -r '[.status.conditions[]? | select(.type == "Ready") | .status][0] // empty' 2>/dev/null || true)"
+  if [ "${ready_status}" = "True" ]; then
+    echo "    ✓ ${domain} is mapped and TLS certificate is Ready."
+    return 0
+  fi
+
+  local records_tsv
+  records_tsv="$(printf '%s' "${mapping_json}" | jq -r '.status.resourceRecords[]? | [.type, (.rrdata // "" | sub("\\.$"; ""))] | @tsv' 2>/dev/null || true)"
+  if [ -z "${records_tsv}" ]; then
+    echo "    Cloud Run is still preparing DNS records for ${domain}; re-run 'mise run hub:deploy' in a minute."
+    return 0
+  fi
+
+  local cf_zone
+  cf_zone="$(detect_cloudflare_apex "${domain}" || true)"
+  if [ -n "${cf_zone}" ] && [ -n "${HUB_CLOUDFLARE_API_TOKEN:-}" ]; then
+    sync_cloudflare_dns "${cf_zone}" "${domain}" "${records_tsv}" \
+      || print_manual_dns_records "${domain}" "${records_tsv}" "true" "${cf_zone}"
+  elif [ -n "${cf_zone}" ]; then
+    print_manual_dns_records "${domain}" "${records_tsv}" "true" "${cf_zone}"
   else
-    local sub="${domain%%.*}"
-    cat <<EOF
-    DNS record for subdomain (${domain}):
-      Type:  CNAME
-      Name:  ${sub}
-      Value: ghs.googlehosted.com
-      Cloudflare users: set Proxy Status to DNS Only (Gray Cloud) during TLS cert provisioning.
-      (If you later enable Orange Cloud proxying, set Cloudflare SSL/TLS mode to Full (strict).)
-EOF
+    print_manual_dns_records "${domain}" "${records_tsv}" "false" ""
   fi
 }
 
