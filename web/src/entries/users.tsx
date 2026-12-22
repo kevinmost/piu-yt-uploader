@@ -4,7 +4,7 @@ import { type FormEvent, StrictMode, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
 
 import { BrandHeader } from "../components/BrandHeader";
-import { APIError, hubAPI } from "../lib/api";
+import { APIError, platformAPI } from "../lib/api";
 import {
   parseHubPageConfig,
   RECENT_PLAYER_KEY,
@@ -34,11 +34,10 @@ function UsersApp() {
 
     setSubmitting(true);
     try {
-      const entry = await hubAPI.getDirectoryEntry(slug);
+      const entry = await platformAPI.getDirectoryEntry(slug);
       const next = upsertRecentArcade(RECENT_PLAYER_KEY, {
         slug: entry.slug,
         name: entry.name || entry.slug,
-        api_url: entry.api_url || "",
       });
       setRecents(next);
       window.location.href = `/${encodeURIComponent(entry.slug)}`;

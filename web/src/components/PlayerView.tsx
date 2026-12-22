@@ -1,20 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { APIError, type ArcadeAPI } from "../lib/api";
 import {
+  arcadeLoginURL,
   formatBytes,
   formatDuration,
   formatRecordedAt,
   formatRelativeTime,
-  loginURL,
-  mediaURL,
 } from "../lib/hub";
-import type { CabView, HubArcadeMeta, JobItem, ReplayItem } from "../types";
+import type { CabView, JobItem, ReplayItem } from "../types";
 
 export interface PlayerViewProps {
   api: ArcadeAPI;
-  meta: HubArcadeMeta;
+  slug: string;
   cabs: CabView[];
   jobs: JobItem[];
+  youtubeConnected: boolean;
   needsReconnect?: boolean;
   onJobsUpdated: (updater: JobItem[] | ((prev: JobItem[]) => JobItem[])) => void;
   onCabsUpdated?: (updater: (prev: CabView[]) => CabView[]) => void;
@@ -29,21 +29,21 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
-function getSelectedCabStorageKey(apiBase: string): string {
-  return apiBase ? `stream_cab_selected_cab::${apiBase}` : "stream_cab_selected_cab";
+function getSelectedCabStorageKey(slug: string): string {
+  return slug ? `stream_cab_selected_cab::${slug}` : "stream_cab_selected_cab";
 }
 
-function readStoredCabID(apiBase: string): string {
+function readStoredCabID(slug: string): string {
   try {
-    return window.localStorage.getItem(getSelectedCabStorageKey(apiBase)) || "";
+    return window.localStorage.getItem(getSelectedCabStorageKey(slug)) || "";
   } catch {
     return "";
   }
 }
 
-function writeStoredCabID(apiBase: string, cabID: string): void {
+function writeStoredCabID(slug: string, cabID: string): void {
   try {
-    window.localStorage.setItem(getSelectedCabStorageKey(apiBase), cabID);
+    window.localStorage.setItem(getSelectedCabStorageKey(slug), cabID);
   } catch {
     // Ignore storage errors (private browsing, quota exceeded).
   }
@@ -131,7 +131,7 @@ function cabStatusDisplay(cab: CabView): {
 }
 
 interface ReplayCardProps {
-  apiBase: string;
+  slug: string;
   cabID: string;
   replay: ReplayItem;
   busy: boolean;
@@ -142,7 +142,7 @@ interface ReplayCardProps {
 }
 
 function ReplayCard({
-  apiBase,
+  slug,
   cabID,
   replay,
   busy,
@@ -152,23 +152,16 @@ function ReplayCard({
 }: ReplayCardProps) {
   const [playing, setPlaying] = useState(false);
 
-  const thumbSrc = mediaURL(
-    apiBase,
-    replay.thumb_url,
-    `/api/cabs/${encodeURIComponent(cabID)}/replays/${encodeURIComponent(replay.id)}/thumb`,
-  );
-  const timelapseSrc = mediaURL(
-    apiBase,
-    replay.timelapse_url,
-    `/api/cabs/${encodeURIComponent(cabID)}/replays/${encodeURIComponent(replay.id)}/timelapse`,
-  );
+  const fallbackBase = `/api/arcades/${encodeURIComponent(slug)}/cabs/${encodeURIComponent(cabID)}/replays/${encodeURIComponent(replay.id)}`;
+  const thumbSrc = replay.thumb_url || `${fallbackBase}/thumb`;
+  const timelapseSrc = replay.timelapse_url || `${fallbackBase}/timelapse`;
 
   return (
     <article className="overflow-hidden rounded-2xl border border-border bg-surface shadow-lg shadow-black/25 transition hover:border-border-strong">
       <div className="relative aspect-video w-full overflow-hidden bg-black/70">
         {playing && replay.has_timelapse ? (
           <video
-            className="h-full w-full object-contain bg-black"
+            className="h-full w-full bg-black object-contain"
             src={timelapseSrc}
             poster={replay.has_thumb ? thumbSrc : undefined}
             controls
@@ -264,9 +257,10 @@ function ReplayCard({
 
 export function PlayerView({
   api,
-  meta,
+  slug,
   cabs,
   jobs,
+  youtubeConnected,
   needsReconnect = false,
   onJobsUpdated,
   onCabsUpdated,
@@ -274,7 +268,7 @@ export function PlayerView({
   onAlert,
 }: PlayerViewProps) {
   const [selectedCabID, setSelectedCabID] = useState<string>(() => {
-    const saved = readStoredCabID(meta.api_base);
+    const saved = readStoredCabID(slug);
     if (saved && cabs.some((c) => c.id === saved)) return saved;
     return cabs[0]?.id || "";
   });
@@ -301,11 +295,11 @@ export function PlayerView({
       return;
     }
     if (!cabs.some((c) => c.id === selectedCabID)) {
-      const saved = readStoredCabID(meta.api_base);
+      const saved = readStoredCabID(slug);
       const next = saved && cabs.some((c) => c.id === saved) ? saved : cabs[0].id;
       setSelectedCabID(next);
     }
-  }, [cabs, meta.api_base, selectedCabID]);
+  }, [cabs, slug, selectedCabID]);
 
   const selectedCab = useMemo(
     () => cabs.find((c) => c.id === selectedCabID) || cabs[0] || null,
@@ -354,7 +348,7 @@ export function PlayerView({
 
   const handleCabChange = (cabID: string) => {
     setSelectedCabID(cabID);
-    writeStoredCabID(meta.api_base, cabID);
+    writeStoredCabID(slug, cabID);
   };
 
   const handleTriggerSave = async () => {
@@ -408,7 +402,10 @@ export function PlayerView({
       }
     } catch (err) {
       if (!mountedRef.current) return;
-      if (err instanceof APIError && err.code === "reauth_required") {
+      if (
+        err instanceof APIError &&
+        (err.code === "reauth_required" || err.code === "youtube_not_connected")
+      ) {
         onNeedsReconnect();
       }
       onAlert(err instanceof Error ? err.message : "Failed to queue upload.");
@@ -434,7 +431,10 @@ export function PlayerView({
       }
     } catch (err) {
       if (!mountedRef.current) return;
-      if (err instanceof APIError && err.code === "reauth_required") {
+      if (
+        err instanceof APIError &&
+        (err.code === "reauth_required" || err.code === "youtube_not_connected")
+      ) {
         onNeedsReconnect();
       }
       onAlert(err instanceof Error ? err.message : "Retry failed.");
@@ -457,10 +457,28 @@ export function PlayerView({
     selectedCab.obs_connected &&
     selectedCab.replay_buffer_active &&
     !triggerBusy;
-  const authHref = loginURL(meta);
+  const connectYouTubeRequired = !youtubeConnected || needsReconnect;
+  const connectHref = arcadeLoginURL(slug, `/${encodeURIComponent(slug)}`, "youtube");
 
   return (
     <div className="space-y-6">
+      {/* YouTube connection CTA banner */}
+      {connectYouTubeRequired ? (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-warn/35 bg-warn/10 px-4 py-3.5 text-sm text-amber-200">
+          <span>
+            {needsReconnect
+              ? "Your Google YouTube upload permission needs to be refreshed before uploading."
+              : "Connect your YouTube channel once to upload replays as unlisted videos."}
+          </span>
+          <a
+            href={connectHref}
+            className="shrink-0 rounded-xl bg-accent px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-accent-hover"
+          >
+            Connect YouTube to Upload
+          </a>
+        </div>
+      ) : null}
+
       {/* Cab selector & live status */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         {cabs.length > 1 ? (
@@ -537,6 +555,7 @@ export function PlayerView({
               ].filter(Boolean);
               const needsReauth =
                 job.error_code === "reauth_required" ||
+                job.error_code === "youtube_not_connected" ||
                 job.error_code === "authError" ||
                 job.error_code === "forbidden";
               const isRetrying = retryingIDs.has(job.id);
@@ -610,10 +629,10 @@ export function PlayerView({
                         <div className="flex flex-wrap gap-2">
                           {needsReauth ? (
                             <a
-                              href={authHref}
+                              href={connectHref}
                               className="inline-flex items-center rounded-xl bg-accent px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-accent-hover"
                             >
-                              Reconnect Google
+                              Connect YouTube to Upload
                             </a>
                           ) : null}
                           {job.can_retry ? (
@@ -662,11 +681,11 @@ export function PlayerView({
             {replays.map((replay) => (
               <ReplayCard
                 key={`${selectedCab.id}:${replay.id}`}
-                apiBase={meta.api_base}
+                slug={slug}
                 cabID={selectedCab.id}
                 replay={replay}
                 busy={uploadingIDs.has(replay.id)}
-                uploadDisabled={needsReconnect}
+                uploadDisabled={connectYouTubeRequired}
                 onUpload={(cabID, replayID) => void handleUploadReplay(cabID, replayID)}
               />
             ))}

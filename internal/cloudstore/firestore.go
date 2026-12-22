@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"cloud.google.com/go/firestore"
@@ -14,6 +15,8 @@ import (
 
 	"github.com/kevinmost/stream-cab/internal/crypto"
 )
+
+var _ Store = (*FirestoreStore)(nil)
 
 // FirestoreStore implements Store on Google Cloud Firestore without requiring custom composite indexes.
 type FirestoreStore struct {
@@ -42,6 +45,33 @@ func (s *FirestoreStore) Close() error {
 	return s.client.Close()
 }
 
+type fsPlatformConfigDoc struct {
+	ApprovedCreators []string  `firestore:"approved_creators"`
+	UpdatedAt        time.Time `firestore:"updated_at"`
+}
+
+type fsArcadeDoc struct {
+	Slug                 string    `firestore:"slug"`
+	Name                 string    `firestore:"name"`
+	OwnerEmails          []string  `firestore:"owner_emails"`
+	AdminEmails          []string  `firestore:"admin_emails"`
+	Timezone             string    `firestore:"timezone"`
+	TitlePrefix          string    `firestore:"title_prefix"`
+	OAuthClientID        string    `firestore:"oauth_client_id,omitempty"`
+	OAuthClientSecretEnc string    `firestore:"oauth_client_secret_enc"`
+	CreatedAt            time.Time `firestore:"created_at"`
+	UpdatedAt            time.Time `firestore:"updated_at"`
+}
+
+type fsUserOAuthTokenDoc struct {
+	GoogleSub       string    `firestore:"google_sub"`
+	ScopeKey        string    `firestore:"scope_key"`
+	RefreshTokenEnc string    `firestore:"refresh_token_enc"`
+	AccessTokenEnc  string    `firestore:"access_token_enc"`
+	TokenExpiry     time.Time `firestore:"token_expiry"`
+	UpdatedAt       time.Time `firestore:"updated_at"`
+}
+
 type fsUserDoc struct {
 	GoogleSub       string    `firestore:"google_sub"`
 	Email           string    `firestore:"email"`
@@ -62,6 +92,7 @@ type fsSessionDoc struct {
 
 type fsJobDoc struct {
 	ID             string    `firestore:"id"`
+	ArcadeSlug     string    `firestore:"arcade_slug"`
 	CabID          string    `firestore:"cab_id"`
 	CabName        string    `firestore:"cab_name"`
 	CabStatusKey   string    `firestore:"cab_status_key"` // "<cabID>:<status>" avoids composite indexes
@@ -84,6 +115,7 @@ type fsJobDoc struct {
 
 type fsCommandDoc struct {
 	ID             string    `firestore:"id"`
+	ArcadeSlug     string    `firestore:"arcade_slug"`
 	CabID          string    `firestore:"cab_id"`
 	CabStatusKey   string    `firestore:"cab_status_key"` // "<cabID>:<status>" avoids composite indexes
 	Type           string    `firestore:"type"`
@@ -98,6 +130,307 @@ type fsCommandDoc struct {
 
 func isNotFoundErr(err error) bool {
 	return status.Code(err) == codes.NotFound
+}
+
+func isAlreadyExistsErr(err error) bool {
+	return status.Code(err) == codes.AlreadyExists
+}
+
+func oauthTokenDocID(googleSub, scopeKey string) string {
+	return googleSub + "__" + scopeKey
+}
+
+func (s *FirestoreStore) GetPlatformConfig(ctx context.Context) (PlatformConfig, error) {
+	snap, err := s.client.Collection("platform").Doc("config").Get(ctx)
+	if isNotFoundErr(err) {
+		return PlatformConfig{}, nil
+	}
+	if err != nil {
+		return PlatformConfig{}, err
+	}
+	var doc fsPlatformConfigDoc
+	if err := snap.DataTo(&doc); err != nil {
+		return PlatformConfig{}, err
+	}
+	return PlatformConfig{
+		ApprovedCreators: NormalizeEmails(doc.ApprovedCreators),
+		UpdatedAt:        doc.UpdatedAt.UTC(),
+	}, nil
+}
+
+func (s *FirestoreStore) SetApprovedCreators(ctx context.Context, emails []string) error {
+	doc := fsPlatformConfigDoc{
+		ApprovedCreators: NormalizeEmails(emails),
+		UpdatedAt:        time.Now().UTC(),
+	}
+	_, err := s.client.Collection("platform").Doc("config").Set(ctx, doc)
+	return err
+}
+
+func (s *FirestoreStore) CreateArcade(ctx context.Context, a Arcade) error {
+	slug, err := ValidateSlug(a.Slug)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	if a.CreatedAt.IsZero() {
+		a.CreatedAt = now
+	}
+	a.Slug = slug
+	a.OwnerEmails = NormalizeEmails(a.OwnerEmails)
+	a.AdminEmails = NormalizeEmails(a.AdminEmails)
+	a.OAuthClientID = strings.TrimSpace(a.OAuthClientID)
+	secretEnc, err := s.box.Encrypt(strings.TrimSpace(a.OAuthClientSecret))
+	if err != nil {
+		return err
+	}
+	doc := fsArcadeDoc{
+		Slug:                 a.Slug,
+		Name:                 a.Name,
+		OwnerEmails:          a.OwnerEmails,
+		AdminEmails:          a.AdminEmails,
+		Timezone:             a.Timezone,
+		TitlePrefix:          a.TitlePrefix,
+		OAuthClientID:        a.OAuthClientID,
+		OAuthClientSecretEnc: secretEnc,
+		CreatedAt:            a.CreatedAt.UTC(),
+		UpdatedAt:            now,
+	}
+	_, err = s.client.Collection("arcades").Doc(a.Slug).Create(ctx, doc)
+	if isAlreadyExistsErr(err) {
+		return ErrAlreadyExists
+	}
+	return err
+}
+
+func (s *FirestoreStore) UpsertArcade(ctx context.Context, a Arcade) error {
+	slug, err := ValidateSlug(a.Slug)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	if a.CreatedAt.IsZero() {
+		if existing, err := s.GetArcade(ctx, slug); err == nil {
+			a.CreatedAt = existing.CreatedAt
+		} else if !errors.Is(err, ErrNotFound) {
+			return err
+		} else {
+			a.CreatedAt = now
+		}
+	}
+	a.Slug = slug
+	a.OwnerEmails = NormalizeEmails(a.OwnerEmails)
+	a.AdminEmails = NormalizeEmails(a.AdminEmails)
+	a.OAuthClientID = strings.TrimSpace(a.OAuthClientID)
+	secretEnc, err := s.box.Encrypt(strings.TrimSpace(a.OAuthClientSecret))
+	if err != nil {
+		return err
+	}
+	doc := fsArcadeDoc{
+		Slug:                 a.Slug,
+		Name:                 a.Name,
+		OwnerEmails:          a.OwnerEmails,
+		AdminEmails:          a.AdminEmails,
+		Timezone:             a.Timezone,
+		TitlePrefix:          a.TitlePrefix,
+		OAuthClientID:        a.OAuthClientID,
+		OAuthClientSecretEnc: secretEnc,
+		CreatedAt:            a.CreatedAt.UTC(),
+		UpdatedAt:            now,
+	}
+	_, err = s.client.Collection("arcades").Doc(a.Slug).Set(ctx, doc)
+	return err
+}
+
+func (s *FirestoreStore) GetArcade(ctx context.Context, slug string) (Arcade, error) {
+	key := strings.ToLower(strings.TrimSpace(slug))
+	if key == "" {
+		return Arcade{}, ErrNotFound
+	}
+	snap, err := s.client.Collection("arcades").Doc(key).Get(ctx)
+	if isNotFoundErr(err) {
+		return Arcade{}, ErrNotFound
+	}
+	if err != nil {
+		return Arcade{}, err
+	}
+	var doc fsArcadeDoc
+	if err := snap.DataTo(&doc); err != nil {
+		return Arcade{}, err
+	}
+	return s.fromFSArcade(snap.Ref.ID, doc)
+}
+
+func (s *FirestoreStore) ListArcades(ctx context.Context) ([]Arcade, error) {
+	it := s.client.Collection("arcades").Documents(ctx)
+	defer it.Stop()
+
+	var out []Arcade
+	for {
+		snap, err := it.Next()
+		if errors.Is(err, iterator.Done) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		var doc fsArcadeDoc
+		if err := snap.DataTo(&doc); err != nil {
+			return nil, err
+		}
+		a, err := s.fromFSArcade(snap.Ref.ID, doc)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].Slug < out[j].Slug
+	})
+	return out, nil
+}
+
+func (s *FirestoreStore) ListArcadesByAdmin(ctx context.Context, email string) ([]Arcade, error) {
+	target := strings.ToLower(strings.TrimSpace(email))
+	if target == "" {
+		return nil, nil
+	}
+	all, err := s.ListArcades(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []Arcade
+	for _, a := range all {
+		if containsEmail(a.OwnerEmails, target) || containsEmail(a.AdminEmails, target) {
+			out = append(out, a)
+		}
+	}
+	return out, nil
+}
+
+func (s *FirestoreStore) DeleteArcade(ctx context.Context, slug string) error {
+	key := strings.ToLower(strings.TrimSpace(slug))
+	if key == "" {
+		return ErrNotFound
+	}
+	ref := s.client.Collection("arcades").Doc(key)
+	if _, err := ref.Get(ctx); err != nil {
+		if isNotFoundErr(err) {
+			return ErrNotFound
+		}
+		return err
+	}
+	_, err := ref.Delete(ctx)
+	if isNotFoundErr(err) {
+		return ErrNotFound
+	}
+	return err
+}
+
+func (s *FirestoreStore) fromFSArcade(id string, doc fsArcadeDoc) (Arcade, error) {
+	secret, err := s.box.Decrypt(doc.OAuthClientSecretEnc)
+	if err != nil {
+		return Arcade{}, err
+	}
+	slug := doc.Slug
+	if slug == "" {
+		slug = id
+	}
+	return Arcade{
+		Slug:              slug,
+		Name:              doc.Name,
+		OwnerEmails:       NormalizeEmails(doc.OwnerEmails),
+		AdminEmails:       NormalizeEmails(doc.AdminEmails),
+		Timezone:          doc.Timezone,
+		TitlePrefix:       doc.TitlePrefix,
+		OAuthClientID:     doc.OAuthClientID,
+		OAuthClientSecret: secret,
+		CreatedAt:         doc.CreatedAt.UTC(),
+		UpdatedAt:         doc.UpdatedAt.UTC(),
+	}, nil
+}
+
+func (s *FirestoreStore) GetUserOAuthToken(ctx context.Context, googleSub, scopeKey string) (UserOAuthToken, error) {
+	if googleSub == "" || scopeKey == "" {
+		return UserOAuthToken{}, ErrNotFound
+	}
+	snap, err := s.client.Collection("user_oauth_tokens").Doc(oauthTokenDocID(googleSub, scopeKey)).Get(ctx)
+	if isNotFoundErr(err) {
+		return UserOAuthToken{}, ErrNotFound
+	}
+	if err != nil {
+		return UserOAuthToken{}, err
+	}
+	var doc fsUserOAuthTokenDoc
+	if err := snap.DataTo(&doc); err != nil {
+		return UserOAuthToken{}, err
+	}
+	refresh, err := s.box.Decrypt(doc.RefreshTokenEnc)
+	if err != nil {
+		return UserOAuthToken{}, err
+	}
+	access, err := s.box.Decrypt(doc.AccessTokenEnc)
+	if err != nil {
+		return UserOAuthToken{}, err
+	}
+	return UserOAuthToken{
+		GoogleSub:    doc.GoogleSub,
+		ScopeKey:     doc.ScopeKey,
+		RefreshToken: refresh,
+		AccessToken:  access,
+		TokenExpiry:  doc.TokenExpiry.UTC(),
+		UpdatedAt:    doc.UpdatedAt.UTC(),
+	}, nil
+}
+
+func (s *FirestoreStore) UpsertUserOAuthToken(ctx context.Context, tok UserOAuthToken) error {
+	if tok.GoogleSub == "" || tok.ScopeKey == "" {
+		return errors.New("google_sub and scope_key are required")
+	}
+	if tok.RefreshToken == "" {
+		if existing, err := s.GetUserOAuthToken(ctx, tok.GoogleSub, tok.ScopeKey); err == nil {
+			tok.RefreshToken = existing.RefreshToken
+		} else if !errors.Is(err, ErrNotFound) {
+			return err
+		}
+	}
+	refreshEnc, err := s.box.Encrypt(tok.RefreshToken)
+	if err != nil {
+		return err
+	}
+	accessEnc, err := s.box.Encrypt(tok.AccessToken)
+	if err != nil {
+		return err
+	}
+	doc := fsUserOAuthTokenDoc{
+		GoogleSub:       tok.GoogleSub,
+		ScopeKey:        tok.ScopeKey,
+		RefreshTokenEnc: refreshEnc,
+		AccessTokenEnc:  accessEnc,
+		TokenExpiry:     tok.TokenExpiry.UTC(),
+		UpdatedAt:       time.Now().UTC(),
+	}
+	_, err = s.client.Collection("user_oauth_tokens").Doc(oauthTokenDocID(tok.GoogleSub, tok.ScopeKey)).Set(ctx, doc)
+	return err
+}
+
+func (s *FirestoreStore) ClearUserOAuthToken(ctx context.Context, googleSub, scopeKey string) error {
+	if googleSub == "" || scopeKey == "" {
+		return nil
+	}
+	_, err := s.client.Collection("user_oauth_tokens").Doc(oauthTokenDocID(googleSub, scopeKey)).Update(ctx, []firestore.Update{
+		{Path: "refresh_token_enc", Value: ""},
+		{Path: "access_token_enc", Value: ""},
+		{Path: "token_expiry", Value: time.Time{}},
+		{Path: "updated_at", Value: time.Now().UTC()},
+	})
+	if isNotFoundErr(err) {
+		return nil
+	}
+	return err
 }
 
 func (s *FirestoreStore) UpsertUser(ctx context.Context, u User) error {
@@ -371,6 +704,30 @@ func (s *FirestoreStore) ListCabs(ctx context.Context) ([]Cab, error) {
 	return out, nil
 }
 
+func (s *FirestoreStore) ListCabsByArcade(ctx context.Context, arcadeSlug string) ([]Cab, error) {
+	it := s.client.Collection("cabs").Where("arcade_slug", "==", arcadeSlug).Documents(ctx)
+	defer it.Stop()
+
+	var out []Cab
+	for {
+		snap, err := it.Next()
+		if errors.Is(err, iterator.Done) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		var c Cab
+		if err := snap.DataTo(&c); err != nil {
+			return nil, err
+		}
+		c.ID = snap.Ref.ID
+		out = append(out, c)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
 func (s *FirestoreStore) DeleteCab(ctx context.Context, cabID string) error {
 	ref := s.client.Collection("cabs").Doc(cabID)
 	if _, err := ref.Get(ctx); err != nil {
@@ -535,6 +892,38 @@ func (s *FirestoreStore) ListJobsByUser(ctx context.Context, userSub string, lim
 	return out, nil
 }
 
+func (s *FirestoreStore) ListJobsByUserAndArcade(ctx context.Context, userSub, arcadeSlug string, limit int) ([]Job, error) {
+	if limit <= 0 {
+		limit = 25
+	}
+	it := s.client.Collection("jobs").Where("user_sub", "==", userSub).Documents(ctx)
+	defer it.Stop()
+
+	var out []Job
+	for {
+		snap, err := it.Next()
+		if errors.Is(err, iterator.Done) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		var doc fsJobDoc
+		if err := snap.DataTo(&doc); err != nil {
+			return nil, err
+		}
+		if doc.ArcadeSlug != arcadeSlug {
+			continue
+		}
+		out = append(out, fromFSJob(doc))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
 func (s *FirestoreStore) ListPendingJobsByCab(ctx context.Context, cabID string, limit int) ([]Job, error) {
 	if limit <= 0 {
 		limit = 5
@@ -627,6 +1016,7 @@ func (s *FirestoreStore) ListPendingCommandsByCab(ctx context.Context, cabID str
 func toFSJob(j Job) fsJobDoc {
 	return fsJobDoc{
 		ID:             j.ID,
+		ArcadeSlug:     j.ArcadeSlug,
 		CabID:          j.CabID,
 		CabName:        j.CabName,
 		CabStatusKey:   j.CabID + ":" + string(j.Status),
@@ -651,6 +1041,7 @@ func toFSJob(j Job) fsJobDoc {
 func fromFSJob(d fsJobDoc) Job {
 	j := Job{
 		ID:             d.ID,
+		ArcadeSlug:     d.ArcadeSlug,
 		CabID:          d.CabID,
 		CabName:        d.CabName,
 		ReplayID:       d.ReplayID,
@@ -676,6 +1067,7 @@ func fromFSJob(d fsJobDoc) Job {
 func toFSCommand(c Command) fsCommandDoc {
 	return fsCommandDoc{
 		ID:             c.ID,
+		ArcadeSlug:     c.ArcadeSlug,
 		CabID:          c.CabID,
 		CabStatusKey:   c.CabID + ":" + string(c.Status),
 		Type:           c.Type,
@@ -692,6 +1084,7 @@ func toFSCommand(c Command) fsCommandDoc {
 func fromFSCommand(d fsCommandDoc) Command {
 	return Command{
 		ID:             d.ID,
+		ArcadeSlug:     d.ArcadeSlug,
 		CabID:          d.CabID,
 		Type:           d.Type,
 		RequestedBy:    d.RequestedBy,

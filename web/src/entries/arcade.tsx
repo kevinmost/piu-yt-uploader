@@ -7,11 +7,8 @@ import { createArcadeAPI } from "../lib/api";
 import {
   RECENT_ADMIN_KEY,
   RECENT_PLAYER_KEY,
-  adminArcadeURL,
-  loginURL,
-  parseArcadeMeta,
-  playerArcadeURL,
-  setStoredToken,
+  arcadeLoginURL,
+  parseHubPageConfig,
   upsertRecentArcade,
 } from "../lib/hub";
 import type { CabView, JobItem, UserProfile } from "../types";
@@ -23,7 +20,7 @@ const AUTH_ERROR_MESSAGES: Record<string, string> = {
   access_denied: "Google sign-in was canceled.",
   expired_state: "Login session expired — please tap Sign in with Google again.",
   invalid_state: "Login verification failed — please try signing in again.",
-  exchange_failed: "Could not complete Google sign-in. Check the server OAuth config.",
+  exchange_failed: "Could not complete Google sign-in. Check the server OAuth configuration.",
 };
 
 function hasActiveJobs(jobs: JobItem[]): boolean {
@@ -56,34 +53,42 @@ function GoogleIcon() {
 }
 
 function ArcadeApp() {
-  const meta = useMemo(() => parseArcadeMeta(), []);
-  const api = useMemo(() => createArcadeAPI(meta.api_base), [meta.api_base]);
-  const authHref = useMemo(() => loginURL(meta), [meta]);
-  const adminLink = useMemo(() => adminArcadeURL(meta), [meta]);
-  const playerLink = useMemo(() => playerArcadeURL(meta), [meta]);
+  const cfg = useMemo(() => parseHubPageConfig(), []);
+  const slug = cfg.slug;
+  const api = useMemo(() => createArcadeAPI(slug), [slug]);
+  const returnTo = useMemo(() => window.location.pathname || `/${slug}`, [slug]);
+  const authHref = useMemo(
+    () => arcadeLoginURL(slug, returnTo, "youtube"),
+    [returnTo, slug],
+  );
+  const adminLink = slug ? `/admin/${encodeURIComponent(slug)}` : "/admin";
+  const playerLink = slug ? `/${encodeURIComponent(slug)}` : "/";
 
   const [loading, setLoading] = useState(true);
   const [alertMsg, setAlertMsg] = useState("");
   const [authenticated, setAuthenticated] = useState(false);
   const [oauthConfigured, setOauthConfigured] = useState(true);
+  const [arcadeName, setArcadeName] = useState(cfg.name || cfg.slug || "Stream Cab");
   const [user, setUser] = useState<UserProfile | null>(null);
   const [cabs, setCabs] = useState<CabView[]>([]);
   const [jobs, setJobs] = useState<JobItem[]>([]);
-  const [showingAdmin, setShowingAdmin] = useState(meta.mode === "admin");
+  const [showingAdmin, setShowingAdmin] = useState(cfg.mode === "admin");
   const [avatarFailed, setAvatarFailed] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
 
   const bootStartedRef = useRef(false);
 
+  const canAccessAdmin = Boolean(user && (user.is_global_admin || user.is_any_cab_admin));
+
   const refreshMe = useCallback(
     async (isInitial: boolean) => {
       const data = await api.getMe();
+      const nextName = data.arcade?.name || cfg.name || cfg.slug || "Stream Cab";
+      setArcadeName(nextName);
+      setOauthConfigured(data.oauth_configured !== false);
+
       if (!data.authenticated || !data.user) {
-        if (meta.api_base) {
-          setStoredToken(meta.api_base, "");
-        }
         setAuthenticated(false);
-        setOauthConfigured(data.oauth_configured !== false);
         setUser(null);
         setCabs([]);
         setJobs([]);
@@ -91,44 +96,60 @@ function ArcadeApp() {
       }
 
       setAuthenticated(true);
-      setOauthConfigured(data.oauth_configured !== false);
       setUser(data.user);
       setAvatarFailed(false);
       const nextCabs = data.cabs || [];
       setCabs(nextCabs);
       setJobs(data.jobs || []);
 
+      if (slug) {
+        document.title =
+          cfg.mode === "admin" ? `${nextName} Admin — Stream Cab` : `${nextName} — Stream Cab`;
+        upsertRecentArcade(cfg.mode === "admin" ? RECENT_ADMIN_KEY : RECENT_PLAYER_KEY, {
+          slug,
+          name: nextName,
+          lastVisited: Date.now(),
+        });
+      }
+
       if (isInitial) {
-        if (meta.mode === "admin") {
+        if (cfg.mode === "admin") {
           setShowingAdmin(true);
-        } else if (meta.mode === "" && nextCabs.length === 0 && data.user.is_admin) {
+        } else if (
+          cfg.mode === "" &&
+          nextCabs.length === 0 &&
+          (data.user.is_global_admin || data.user.is_any_cab_admin)
+        ) {
           setShowingAdmin(true);
         }
       }
     },
-    [api, meta.api_base, meta.mode],
+    [api, cfg.mode, cfg.name, cfg.slug, slug],
   );
 
-  // One-time startup: persist recent arcade, read auth errors, consume #auth_code, load session.
+  // One-time startup: persist recent arcade, read auth errors, load session.
   useEffect(() => {
     if (bootStartedRef.current) return;
     bootStartedRef.current = true;
 
-    const displayName = meta.arcade_name || meta.arcade_slug || "Stream Cab";
-    if (meta.api_base && meta.arcade_slug) {
+    const initialName = cfg.name || cfg.slug || "Stream Cab";
+    if (slug) {
       document.title =
-        meta.mode === "admin" ? `${displayName} Admin — Stream Cab` : `${displayName} — Stream Cab`;
-      upsertRecentArcade(meta.mode === "admin" ? RECENT_ADMIN_KEY : RECENT_PLAYER_KEY, {
-        slug: meta.arcade_slug,
-        name: displayName,
-        api_url: meta.api_base,
+        cfg.mode === "admin" ? `${initialName} Admin — Stream Cab` : `${initialName} — Stream Cab`;
+      upsertRecentArcade(cfg.mode === "admin" ? RECENT_ADMIN_KEY : RECENT_PLAYER_KEY, {
+        slug,
+        name: initialName,
         lastVisited: Date.now(),
       });
     }
 
     const run = async () => {
       try {
-        // Check ?auth_error=... and strip it cleanly from the URL.
+        if (!slug) {
+          setAlertMsg("Missing arcade identifier.");
+          return;
+        }
+
         const searchParams = new URLSearchParams(window.location.search);
         const authErr = searchParams.get("auth_error");
         if (authErr) {
@@ -144,31 +165,6 @@ function ArcadeApp() {
           );
         }
 
-        // Consume #auth_code=... from federated OAuth callback.
-        const hash = window.location.hash || "";
-        if (meta.api_base && hash.includes("auth_code=")) {
-          const hashParams = new URLSearchParams(hash.slice(1));
-          const code = hashParams.get("auth_code");
-          // Strip auth_code from URL bar / history immediately before exchanging.
-          window.history.replaceState({}, "", window.location.pathname + window.location.search);
-          if (code) {
-            try {
-              const res = await api.exchangeAuthCode(code);
-              if (res.session_token) {
-                setStoredToken(meta.api_base, res.session_token);
-              } else {
-                setAlertMsg("Could not complete sign-in. Please try again.");
-              }
-            } catch (err) {
-              setAlertMsg(
-                err instanceof Error
-                  ? `Could not complete sign-in: ${err.message}`
-                  : "Could not complete sign-in. Please try again.",
-              );
-            }
-          }
-        }
-
         await refreshMe(true);
       } catch (err) {
         setAlertMsg(
@@ -182,9 +178,9 @@ function ArcadeApp() {
     };
 
     void run();
-  }, [api, meta.api_base, meta.arcade_name, meta.arcade_slug, meta.mode, refreshMe]);
+  }, [cfg.mode, cfg.name, cfg.slug, refreshMe, slug]);
 
-  // Poll /api/me every 3s while any job is active.
+  // Poll /api/arcades/{slug}/me every 3s while any job is active.
   const activeJobs = hasActiveJobs(jobs);
   useEffect(() => {
     if (!authenticated || !activeJobs) return;
@@ -201,9 +197,8 @@ function ArcadeApp() {
     try {
       await api.logout();
     } catch {
-      // Proceed with clearing local token even if server logout fails.
+      // Reload even if logout request fails so session state resets cleanly.
     } finally {
-      setStoredToken(meta.api_base, "");
       setAuthenticated(false);
       setUser(null);
       setCabs([]);
@@ -221,27 +216,40 @@ function ArcadeApp() {
     void refreshMe(false).catch(() => {});
   }, [refreshMe]);
 
-  // Header chrome rules per mode.
-  const isFederatedPlayer = meta.mode === "player";
-  const isFederatedAdmin = meta.mode === "admin";
-  const displayTitle =
-    meta.mode === "" ? "Stream Cab" : meta.arcade_name || meta.arcade_slug || "Stream Cab";
-  const headerSubtitle = isFederatedAdmin
+  const handleArcadeUpdated = useCallback(
+    (name: string) => {
+      if (!name) return;
+      setArcadeName(name);
+      if (slug) {
+        document.title =
+          cfg.mode === "admin" ? `${name} Admin — Stream Cab` : `${name} — Stream Cab`;
+        upsertRecentArcade(cfg.mode === "admin" ? RECENT_ADMIN_KEY : RECENT_PLAYER_KEY, {
+          slug,
+          name,
+          lastVisited: Date.now(),
+        });
+      }
+    },
+    [cfg.mode, slug],
+  );
+
+  const isAdminMode = cfg.mode === "admin";
+  const isPlayerMode = cfg.mode === "player";
+  const headerSubtitle = isAdminMode
     ? "Stream Cab · Admin Console"
-    : isFederatedPlayer
+    : isPlayerMode
       ? "Stream Cab · Preview & upload replays"
       : "Preview replays & upload straight to YouTube";
-  const backHref = isFederatedAdmin ? "/admin" : "/";
-  const headerAction = isFederatedPlayer ? (
+  const headerAction = isPlayerMode ? (
     <a
       href="/"
       className="inline-flex items-center rounded-xl border border-border bg-surface px-3 py-1.5 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink"
     >
       ← Switch Arcade
     </a>
-  ) : isFederatedAdmin ? (
+  ) : isAdminMode ? (
     <a
-      href={backHref}
+      href="/admin"
       className="inline-flex items-center rounded-xl border border-border bg-surface px-3 py-1.5 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink"
     >
       ← All Arcades
@@ -250,7 +258,7 @@ function ArcadeApp() {
 
   return (
     <main className="mx-auto max-w-4xl px-4 py-6 sm:px-6 sm:py-8">
-      <BrandHeader title={displayTitle} subtitle={headerSubtitle} action={headerAction} />
+      <BrandHeader title={arcadeName} subtitle={headerSubtitle} action={headerAction} />
 
       {alertMsg ? (
         <div
@@ -289,11 +297,11 @@ function ArcadeApp() {
               role="status"
               className="mt-4 rounded-xl border border-warn/35 bg-warn/10 px-4 py-3 text-xs leading-relaxed text-amber-200"
             >
-              Setup almost complete — finish the Google OAuth step in the deploy wizard (or set{" "}
+              Google OAuth is not configured on this server yet. Set{" "}
               <code className="rounded bg-black/30 px-1 py-0.5 font-mono">GOOGLE_CLIENT_ID</code>{" "}
               and{" "}
               <code className="rounded bg-black/30 px-1 py-0.5 font-mono">GOOGLE_CLIENT_SECRET</code>{" "}
-              in Cloud Run) and refresh this page.
+              and refresh this page.
             </div>
           ) : (
             <div className="mt-6">
@@ -334,18 +342,16 @@ function ArcadeApp() {
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              {isFederatedPlayer && user.is_admin && adminLink ? (
+              {isPlayerMode && canAccessAdmin ? (
                 <a
                   href={adminLink}
-                  target="_blank"
-                  rel="noopener noreferrer"
                   className="rounded-xl border border-border-strong bg-elevated px-3 py-1.5 text-xs font-medium text-ink transition hover:bg-border"
                 >
-                  Manage Cabs ↗
+                  Manage Cabs →
                 </a>
               ) : null}
 
-              {meta.mode === "" && user.is_admin ? (
+              {cfg.mode === "" && canAccessAdmin ? (
                 <button
                   type="button"
                   onClick={() => setShowingAdmin((prev) => !prev)}
@@ -366,26 +372,16 @@ function ArcadeApp() {
             </div>
           </div>
 
-          {/* Reconnect Google banner */}
-          {user.needs_reconnect ? (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-warn/35 bg-warn/10 px-4 py-3 text-sm text-amber-200">
-              <span>Your Google YouTube permission needs to be refreshed before uploading.</span>
-              <a
-                href={authHref}
-                className="shrink-0 rounded-xl border border-warn/40 bg-elevated px-3.5 py-1.5 text-xs font-semibold text-ink transition hover:bg-border"
-              >
-                Reconnect Google
-              </a>
-            </div>
-          ) : null}
-
           {/* Main view selection */}
-          {isFederatedAdmin ? (
-            user.is_admin ? (
+          {isAdminMode ? (
+            canAccessAdmin ? (
               <AdminView
                 api={api}
-                meta={meta}
-                isGlobalAdmin={user.is_global_admin}
+                slug={slug}
+                baseUrl={cfg.base_url}
+                githubRepo={cfg.github_repo}
+                isArcadeAdmin={user.is_global_admin}
+                onArcadeUpdated={handleArcadeUpdated}
                 onAlert={setAlertMsg}
                 onCabsChanged={handleCabsChanged}
               />
@@ -398,18 +394,21 @@ function ArcadeApp() {
                   email, or switch to the player view to browse replays.
                 </p>
                 <a
-                  href={playerLink || meta.api_base || "/"}
+                  href={playerLink}
                   className="mt-4 inline-flex items-center rounded-xl bg-accent px-4 py-2 text-xs font-semibold text-white transition hover:bg-accent-hover"
                 >
                   Open Player View
                 </a>
               </section>
             )
-          ) : showingAdmin && user.is_admin ? (
+          ) : showingAdmin && canAccessAdmin ? (
             <AdminView
               api={api}
-              meta={meta}
-              isGlobalAdmin={user.is_global_admin}
+              slug={slug}
+              baseUrl={cfg.base_url}
+              githubRepo={cfg.github_repo}
+              isArcadeAdmin={user.is_global_admin}
+              onArcadeUpdated={handleArcadeUpdated}
               onAlert={setAlertMsg}
               onCabsChanged={handleCabsChanged}
             />
@@ -424,9 +423,10 @@ function ArcadeApp() {
           ) : (
             <PlayerView
               api={api}
-              meta={meta}
+              slug={slug}
               cabs={cabs}
               jobs={jobs}
+              youtubeConnected={user.youtube_connected}
               needsReconnect={user.needs_reconnect}
               onJobsUpdated={setJobs}
               onCabsUpdated={setCabs}

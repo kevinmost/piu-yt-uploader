@@ -19,15 +19,15 @@ extract_host() {
 }
 
 BASE_HOST=""
-if [ -n "${HUB_BASE_URL:-${HUB_USERS_BASE_URL:-}}" ]; then
-  BASE_HOST="$(extract_host "${HUB_BASE_URL:-${HUB_USERS_BASE_URL:-}}")"
+if [ -n "${HUB_BASE_URL:-}" ]; then
+  BASE_HOST="$(extract_host "${HUB_BASE_URL}")"
 fi
 
 DISPLAY_DOMAIN="${BASE_HOST:-example.com}"
 DOMAINS_LABEL="${DISPLAY_DOMAIN}"
 
 cat <<EOF
-=== Stream Cab Hub — Cloudflare DNS Token Setup ===
+=== Stream Cab — Cloudflare DNS Token Setup ===
 
 Configured host(s): ${DOMAINS_LABEL}
 
@@ -81,4 +81,4 @@ printf '%s' "${CF_TOKEN}" | fnox set HUB_CLOUDFLARE_API_TOKEN
 
 echo ""
 echo "Done! Cloudflare DNS token verified and encrypted in fnox."
-echo "Next step: mise run hub:deploy"
+echo "Next step: mise run deploy"

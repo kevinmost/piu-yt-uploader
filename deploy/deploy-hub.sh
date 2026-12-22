@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Deploys the Stream Cab Hub (cmd/hub) to Google Cloud Run using hermetic
-# gcloud config and secrets injected via `fnox exec`.
+# Deploys the multi-tenant Stream Cab server (cmd/server) to Google Cloud Run
+# using hermetic gcloud config and secrets injected via `fnox exec`.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -43,10 +43,11 @@ REGION="${HUB_GCP_REGION:-us-central1}"
 SERVICE_NAME="${HUB_SERVICE_NAME:-stream-cab-hub}"
 GITHUB_REPO="${GITHUB_REPO:-kevinmost/stream-cab}"
 HUB_ADMIN_EMAILS="${HUB_ADMIN_EMAILS:-}"
+R2_BUCKET="${R2_BUCKET:-stream-cab-previews}"
 AR_REPO="cloud-run-source-deploy"
 IMAGE_URI="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/${SERVICE_NAME}:latest"
 
-BASE_URL="${HUB_BASE_URL:-${HUB_USERS_BASE_URL:-}}"
+BASE_URL="${HUB_BASE_URL:-}"
 BASE_URL="${BASE_URL%/}"
 
 ACTIVE_ACCOUNT="$(gcloud auth list --filter=status:ACTIVE --format='value(account)' 2>/dev/null || true)"
@@ -65,7 +66,16 @@ gcloud services enable \
   cloudresourcemanager.googleapis.com \
   cloudbilling.googleapis.com \
   firestore.googleapis.com \
+  youtube.googleapis.com \
   --project="${PROJECT_ID}"
+
+echo "==> Checking (default) Firestore Native database in ${PROJECT_ID}..."
+if gcloud firestore databases describe --database="(default)" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+  echo "    Firestore (default) database exists."
+else
+  echo "    WARN: (default) Firestore database not found (or not readable by deployer SA)." >&2
+  echo "          Run 'mise run hub:bootstrap-sa' once with your personal account to create it." >&2
+fi
 
 echo "==> Ensuring Artifact Registry repository ${AR_REPO} exists in ${REGION}..."
 if gcloud artifacts repositories describe "${AR_REPO}" \
@@ -93,7 +103,7 @@ steps:
     args:
       - "build"
       - "-f"
-      - "Dockerfile.hub"
+      - "Dockerfile"
       - "--build-arg"
       - "VERSION=${VERSION}"
       - "-t"
@@ -103,7 +113,7 @@ images:
   - "${IMAGE_URI}"
 EOF
 
-echo "==> Building ${IMAGE_URI} via Cloud Build (Dockerfile.hub)..."
+echo "==> Building ${IMAGE_URI} via Cloud Build (Dockerfile)..."
 gcloud builds submit "${REPO_ROOT}" \
   --config="${BUILD_CFG}" \
   --project="${PROJECT_ID}" \
@@ -112,8 +122,21 @@ gcloud builds submit "${REPO_ROOT}" \
 PROJECT_NUM="$(gcloud projects describe "${PROJECT_ID}" --format='value(projectNumber)')"
 RUN_SA="${PROJECT_NUM}-compute@developer.gserviceaccount.com"
 
+SECRET_ENC_KEY="stream-cab-encryption-key"
 SECRET_CLIENT_ID="stream-cab-hub-google-client-id"
 SECRET_CLIENT_SECRET="stream-cab-hub-google-client-secret"
+SECRET_R2_ACCESS_KEY_ID="stream-cab-r2-access-key-id"
+SECRET_R2_SECRET_ACCESS_KEY="stream-cab-r2-secret-access-key"
+
+grant_secret_accessor() {
+  local name="$1"
+  gcloud secrets add-iam-policy-binding "${name}" \
+    --member="serviceAccount:${RUN_SA}" \
+    --role="roles/secretmanager.secretAccessor" \
+    --condition=None \
+    --project="${PROJECT_ID}" \
+    --quiet >/dev/null
+}
 
 upsert_secret() {
   local name="$1"
@@ -128,23 +151,47 @@ upsert_secret() {
     --data-file=- \
     --project="${PROJECT_ID}" \
     --quiet
-  gcloud secrets add-iam-policy-binding "${name}" \
-    --member="serviceAccount:${RUN_SA}" \
-    --role="roles/secretmanager.secretAccessor" \
-    --condition=None \
-    --project="${PROJECT_ID}" \
-    --quiet >/dev/null
+  grant_secret_accessor "${name}"
 }
 
-SECRET_ARGS=()
+ensure_encryption_key_secret() {
+  if ! gcloud secrets describe "${SECRET_ENC_KEY}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+    echo "==> Creating persistent encryption key secret ${SECRET_ENC_KEY}..."
+    local enc_key
+    if command -v openssl >/dev/null 2>&1; then
+      enc_key="$(openssl rand -hex 32)"
+    else
+      enc_key="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+    fi
+    gcloud secrets create "${SECRET_ENC_KEY}" \
+      --replication-policy=automatic \
+      --project="${PROJECT_ID}" \
+      --quiet
+    printf '%s' "${enc_key}" | gcloud secrets versions add "${SECRET_ENC_KEY}" \
+      --data-file=- \
+      --project="${PROJECT_ID}" \
+      --quiet
+  else
+    echo "==> Keeping existing encryption key secret ${SECRET_ENC_KEY} (never overwritten)."
+  fi
+  grant_secret_accessor "${SECRET_ENC_KEY}"
+}
+
+SECRET_PAIRS=()
+ensure_encryption_key_secret
+SECRET_PAIRS+=("ENCRYPTION_KEY_HEX=${SECRET_ENC_KEY}:latest")
+
 if [ -n "${HUB_GOOGLE_CLIENT_ID:-}" ] && [ -n "${HUB_GOOGLE_CLIENT_SECRET:-}" ]; then
-  echo "==> Syncing Hub Google OAuth secrets to Secret Manager..."
+  echo "==> Syncing shared Google OAuth secrets to Secret Manager..."
   upsert_secret "${SECRET_CLIENT_ID}" "${HUB_GOOGLE_CLIENT_ID}"
   upsert_secret "${SECRET_CLIENT_SECRET}" "${HUB_GOOGLE_CLIENT_SECRET}"
-  SECRET_ARGS+=(--set-secrets="GOOGLE_CLIENT_ID=${SECRET_CLIENT_ID}:latest,GOOGLE_CLIENT_SECRET=${SECRET_CLIENT_SECRET}:latest")
+  SECRET_PAIRS+=(
+    "GOOGLE_CLIENT_ID=${SECRET_CLIENT_ID}:latest"
+    "GOOGLE_CLIENT_SECRET=${SECRET_CLIENT_SECRET}:latest"
+  )
 else
   echo "WARN: HUB_GOOGLE_CLIENT_ID / HUB_GOOGLE_CLIENT_SECRET not set; deploying without OAuth secrets." >&2
-  echo "      Run 'mise run fnox:store-gcloud-api-credentials' and re-run 'mise run hub:deploy'." >&2
+  echo "      Run 'mise run fnox:store-gcloud-api-credentials' and re-run 'mise run deploy'." >&2
 fi
 
 if [ -z "${BASE_URL}" ]; then
@@ -158,18 +205,41 @@ if [ -z "${BASE_URL}" ]; then
 fi
 
 ENV_PAIRS=(
-  "HOST_GCP_PROJECT_ID=${PROJECT_ID}"
-  "DEFAULT_REGION=${REGION}"
+  "STORE_BACKEND=firestore"
+  "GCP_PROJECT_ID=${PROJECT_ID}"
   "GITHUB_REPO=${GITHUB_REPO}"
-  "HUB_ADMIN_EMAILS=${HUB_ADMIN_EMAILS}"
+  "SUPER_ADMIN_EMAILS=${HUB_ADMIN_EMAILS}"
 )
 if [ -n "${BASE_URL}" ]; then
-  ENV_PAIRS+=("BASE_URL=${BASE_URL}")
+  ENV_PAIRS+=("PUBLIC_BASE_URL=${BASE_URL}")
+fi
+
+if [ -n "${R2_ACCOUNT_ID:-}" ] && [ -n "${R2_ACCESS_KEY_ID:-}" ] && [ -n "${R2_SECRET_ACCESS_KEY:-}" ]; then
+  echo "==> Syncing Cloudflare R2 credentials to Secret Manager..."
+  upsert_secret "${SECRET_R2_ACCESS_KEY_ID}" "${R2_ACCESS_KEY_ID}"
+  upsert_secret "${SECRET_R2_SECRET_ACCESS_KEY}" "${R2_SECRET_ACCESS_KEY}"
+  SECRET_PAIRS+=(
+    "R2_ACCESS_KEY_ID=${SECRET_R2_ACCESS_KEY_ID}:latest"
+    "R2_SECRET_ACCESS_KEY=${SECRET_R2_SECRET_ACCESS_KEY}:latest"
+  )
+  ENV_PAIRS+=(
+    "R2_ACCOUNT_ID=${R2_ACCOUNT_ID}"
+    "R2_BUCKET=${R2_BUCKET}"
+  )
+else
+  echo "WARN: R2_ACCOUNT_ID / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY are not all set." >&2
+  echo "      Previews will fall back to ephemeral /tmp/data-server/blobs until you run:" >&2
+  echo "        mise run fnox:store-r2-credentials" >&2
 fi
 
 # Join with '|' using gcloud's custom delimiter syntax (^|^) so commas in
-# HUB_ADMIN_EMAILS are preserved verbatim.
+# SUPER_ADMIN_EMAILS are preserved verbatim.
 ENV_JOINED="^|^$(IFS='|'; echo "${ENV_PAIRS[*]}")"
+SECRET_ARGS=()
+if [ "${#SECRET_PAIRS[@]}" -gt 0 ]; then
+  SECRET_JOINED="$(IFS=','; echo "${SECRET_PAIRS[*]}")"
+  SECRET_ARGS+=(--set-secrets="${SECRET_JOINED}")
+fi
 
 echo "==> Deploying Cloud Run service ${SERVICE_NAME} in ${REGION}..."
 gcloud run deploy "${SERVICE_NAME}" \
@@ -180,7 +250,7 @@ gcloud run deploy "${SERVICE_NAME}" \
   --allow-unauthenticated \
   --min-instances=0 \
   --max-instances=2 \
-  --memory=128Mi \
+  --memory=256Mi \
   --set-env-vars="${ENV_JOINED}" \
   ${SECRET_ARGS[@]+"${SECRET_ARGS[@]}"} \
   --quiet
@@ -214,11 +284,11 @@ RUN_URL="$(gcloud run services describe "${SERVICE_NAME}" \
   --format='value(status.url)')"
 if [ -z "${BASE_URL}" ] && [ -n "${RUN_URL}" ]; then
   BASE_URL="${RUN_URL%/}"
-  echo "==> No custom domain set; configuring BASE_URL on ${BASE_URL}..."
+  echo "==> No custom domain set; configuring PUBLIC_BASE_URL on ${BASE_URL}..."
   gcloud run services update "${SERVICE_NAME}" \
     --region="${REGION}" \
     --project="${PROJECT_ID}" \
-    --update-env-vars="^|^BASE_URL=${BASE_URL}" \
+    --update-env-vars="^|^PUBLIC_BASE_URL=${BASE_URL}" \
     --quiet
 fi
 echo ""
@@ -298,7 +368,7 @@ print_manual_dns_records() {
     echo "    Detected Cloudflare DNS for ${cf_zone}."
     echo "    To configure these records automatically next time, run:"
     echo "      mise run fnox:store-cloudflare-token"
-    echo "      mise run hub:deploy"
+    echo "      mise run deploy"
   fi
 }
 
@@ -360,12 +430,12 @@ sync_cloudflare_dns() {
 
   if [ "${req_has_addr}" = "true" ] && [ "${existing_has_cname}" = "true" ]; then
     echo "    WARN: Cloudflare already has a CNAME record on ${domain}, which conflicts with required A/AAAA records." >&2
-    echo "          Remove the conflicting CNAME in Cloudflare and re-run 'mise run hub:deploy'." >&2
+    echo "          Remove the conflicting CNAME in Cloudflare and re-run 'mise run deploy'." >&2
     return 1
   fi
   if [ "${req_has_cname}" = "true" ] && [ "${existing_has_addr}" = "true" ]; then
     echo "    WARN: Cloudflare already has A/AAAA record(s) on ${domain}, which conflict with the required CNAME record." >&2
-    echo "          Remove the conflicting A/AAAA record(s) in Cloudflare and re-run 'mise run hub:deploy'." >&2
+    echo "          Remove the conflicting A/AAAA record(s) in Cloudflare and re-run 'mise run deploy'." >&2
     return 1
   fi
 
@@ -498,7 +568,7 @@ check_or_map_domain() {
   local records_tsv
   records_tsv="$(printf '%s' "${mapping_json}" | jq -r '.status.resourceRecords[]? | [.type, (.rrdata // "" | sub("\\.$"; ""))] | @tsv' 2>/dev/null || true)"
   if [ -z "${records_tsv}" ]; then
-    echo "    Cloud Run is still preparing DNS records for ${domain}; re-run 'mise run hub:deploy' in a minute."
+    echo "    Cloud Run is still preparing DNS records for ${domain}; re-run 'mise run deploy' in a minute."
     return 0
   fi
 
@@ -519,7 +589,7 @@ check_or_map_domain "HUB_DOMAIN" "${HUB_DOMAIN}"
 if [ -n "${BASE_URL}" ]; then
   echo ""
   echo "OAuth Authorized redirect URI for ${SERVICE_NAME}:"
-  echo "  ${BASE_URL}/admin/deploy/auth/google/callback"
+  echo "  ${BASE_URL}/auth/google/callback"
 fi
 
 if [ "${PUBLIC_ACCESS_BLOCKED}" = "true" ]; then
@@ -529,7 +599,7 @@ if [ "${PUBLIC_ACCESS_BLOCKED}" = "true" ]; then
 ERROR: Google Workspace's Domain Restricted Sharing org policy
        (constraints/iam.allowedPolicyMemberDomains) blocked granting
        allUsers -> roles/run.invoker on ${SERVICE_NAME}.
-       Until relaxed for project '${PROJECT_ID}', the Hub will return HTTP 403 Forbidden.
+       Until relaxed for project '${PROJECT_ID}', Stream Cab will return HTTP 403 Forbidden.
 
        Fix in Google Cloud Console:
          https://console.cloud.google.com/iam-admin/orgpolicies/iam-allowedPolicyMemberDomains?project=${PROJECT_ID}
@@ -538,12 +608,12 @@ ERROR: Google Workspace's Domain Restricted Sharing org policy
          2. Select "Override parent's policy" -> "Allow all" -> "Save".
          3. Re-run:
               mise x -- gcloud run services add-iam-policy-binding ${SERVICE_NAME} --region=${REGION} --project=${PROJECT_ID} --member=allUsers --role=roles/run.invoker
-            (or re-run 'mise run hub:deploy').
+            (or re-run 'mise run deploy').
 EOF
   else
     cat >&2 <<EOF
 ERROR: Could not grant public access (allUsers -> roles/run.invoker) on ${SERVICE_NAME}.
-       The Hub will return HTTP 403 Forbidden until public access is granted.
+       Stream Cab will return HTTP 403 Forbidden until public access is granted.
 
 ${PUBLIC_ACCESS_ERR}
 

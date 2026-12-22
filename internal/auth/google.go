@@ -20,8 +20,9 @@ const (
 	googleTokenURL    = "https://oauth2.googleapis.com/token"
 	googleUserInfoURL = "https://openidconnect.googleapis.com/v1/userinfo"
 
-	// Minimal scope set: basic identity (non-sensitive) + youtube.upload (single sensitive scope).
-	defaultScopes = "openid email profile https://www.googleapis.com/auth/youtube.upload"
+	// Minimal scope sets: basic identity (non-sensitive) and optional youtube.upload (single sensitive scope).
+	ScopeSignIn        = "openid email profile"
+	ScopeYouTubeUpload = "openid email profile https://www.googleapis.com/auth/youtube.upload"
 )
 
 // ErrReauthRequired indicates the user's OAuth grant is missing or revoked and they must sign in again.
@@ -72,18 +73,30 @@ type UserInfo struct {
 	Picture string `json:"picture"`
 }
 
-// AuthCodeURL builds the Google OAuth consent URL with PKCE (S256), CSRF state, and offline access.
+// AuthCodeURL builds the Google OAuth consent URL with PKCE (S256), CSRF state, offline access, and YouTube upload scope.
 func (g *GoogleClient) AuthCodeURL(state, pkceVerifier string) string {
+	return g.AuthCodeURLWithScopes(state, pkceVerifier, ScopeYouTubeUpload, true)
+}
+
+// AuthCodeURLWithScopes builds a Google OAuth consent URL with PKCE (S256), CSRF state, offline access, and custom scopes.
+func (g *GoogleClient) AuthCodeURLWithScopes(state, pkceVerifier, scopes string, forceConsent bool) string {
+	if strings.TrimSpace(scopes) == "" {
+		scopes = ScopeYouTubeUpload
+	}
 	q := url.Values{}
 	q.Set("client_id", g.ClientID)
 	q.Set("redirect_uri", g.RedirectURL)
 	q.Set("response_type", "code")
-	q.Set("scope", defaultScopes)
+	q.Set("scope", scopes)
 	q.Set("state", state)
 	q.Set("access_type", "offline")
-	// Always request consent + account picker so players can select their personal/Brand YouTube
-	// channel and Google issues a fresh refresh token.
-	q.Set("prompt", "consent select_account")
+	if forceConsent {
+		// Request consent + account picker so players can select their personal/Brand YouTube
+		// channel and Google issues a fresh refresh token.
+		q.Set("prompt", "consent select_account")
+	} else {
+		q.Set("prompt", "select_account")
+	}
 	q.Set("code_challenge", crypto.PKCEChallenge(pkceVerifier))
 	q.Set("code_challenge_method", "S256")
 	return g.AuthURL + "?" + q.Encode()
@@ -205,6 +218,43 @@ func (g *GoogleClient) ValidAccessTokenCloud(ctx context.Context, st cloudstore.
 	expiry := time.Now().UTC().Add(time.Duration(tr.ExpiresIn) * time.Second)
 	if err := st.UpdateUserTokens(ctx, googleSub, tr.AccessToken, tr.RefreshToken, expiry); err != nil {
 		return "", fmt.Errorf("persist refreshed token: %w", err)
+	}
+	return tr.AccessToken, nil
+}
+
+// ValidAccessTokenScoped returns a valid short-lived Google access token for (googleSub, scopeKey)
+// using cloudstore.Store's scoped OAuth token storage.
+func (g *GoogleClient) ValidAccessTokenScoped(ctx context.Context, st cloudstore.Store, googleSub, scopeKey string) (string, error) {
+	tok, err := st.GetUserOAuthToken(ctx, googleSub, scopeKey)
+	if err != nil {
+		if errors.Is(err, cloudstore.ErrNotFound) {
+			return "", ErrReauthRequired
+		}
+		return "", err
+	}
+	if tok.AccessToken != "" && time.Now().UTC().Add(2*time.Minute).Before(tok.TokenExpiry) {
+		return tok.AccessToken, nil
+	}
+	if tok.RefreshToken == "" {
+		return "", ErrReauthRequired
+	}
+
+	tr, err := g.Refresh(ctx, tok.RefreshToken)
+	if err != nil {
+		if errors.Is(err, ErrReauthRequired) {
+			_ = st.ClearUserOAuthToken(ctx, googleSub, scopeKey)
+		}
+		return "", err
+	}
+
+	expiry := time.Now().UTC().Add(time.Duration(tr.ExpiresIn) * time.Second)
+	tok.GoogleSub = googleSub
+	tok.ScopeKey = scopeKey
+	tok.AccessToken = tr.AccessToken
+	tok.RefreshToken = tr.RefreshToken
+	tok.TokenExpiry = expiry
+	if err := st.UpsertUserOAuthToken(ctx, tok); err != nil {
+		return "", fmt.Errorf("persist refreshed scoped token: %w", err)
 	}
 	return tr.AccessToken, nil
 }

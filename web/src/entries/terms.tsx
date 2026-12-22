@@ -12,17 +12,14 @@ function TermsPage() {
         <p className="text-xs text-subtle">Last updated: December 22, 2026</p>
 
         <section className="space-y-2">
-          <h2 className="text-base font-semibold text-ink">1. Acceptance &amp; description of service</h2>
+          <h2 className="text-base font-semibold text-ink">
+            1. Acceptance &amp; description of service
+          </h2>
           <p>
             By accessing or using Stream Cab, you agree to these Terms of Service. Stream Cab
             provides an unlisted web interface that lets allowlisted arcade players preview short
-            time-lapses of saved OBS replays and upload selected clips directly to their own YouTube
-            channels. It also provides an optional self-service deployment wizard (
-            <code className="rounded bg-bg px-1.5 py-0.5 font-mono text-xs text-ink">
-              /admin/deploy
-            </code>
-            ) that helps arcade operators provision an isolated backend inside their own Google
-            Cloud project.
+            silent 5-minute time-lapses of saved OBS replays and upload selected clips directly from
+            participating arcade capture PCs to their own YouTube channels.
           </p>
         </section>
 
@@ -65,22 +62,22 @@ function TermsPage() {
             </li>
             <li>
               <strong className="font-semibold text-ink">Arcade operators:</strong> You are solely
-              responsible for the Google Cloud project you deploy into, associated billing and API
-              quotas, cabinet capture hardware/software, camera placement, and the allowlists you
-              configure for each cabinet.
+              responsible for your cabinet capture hardware and software, camera placement, the
+              allowlists you configure for each cabinet, and any optional custom YouTube OAuth
+              credentials and API quotas you choose to attach.
             </li>
           </ul>
         </section>
 
         <section className="space-y-2">
-          <h2 className="text-base font-semibold text-ink">
-            4. Third-party services &amp; self-hosted infrastructure
-          </h2>
+          <h2 className="text-base font-semibold text-ink">4. Third-party services &amp; storage</h2>
           <p>
-            Each arcade backend runs independently in its operator&apos;s own Google Cloud project.
-            The Stream Cab Hub does not store or host replay videos and does not control the
-            availability, policies, or quotas of third-party services including Google Cloud,
-            YouTube, or Google OAuth.
+            Stream Cab relies on third-party infrastructure providers including Google Cloud
+            Firestore (for account, arcade, allowlist, and encrypted OAuth token storage),
+            Cloudflare R2 (for temporary 48-hour silent preview time-lapses and thumbnails), and
+            YouTube API Services. Full replay videos stream directly from the arcade capture PC to
+            YouTube. Stream Cab does not control the availability, policies, or quotas of those
+            third-party services.
           </p>
         </section>
 
@@ -91,9 +88,9 @@ function TermsPage() {
           <p>
             Stream Cab is provided &ldquo;as is&rdquo; and &ldquo;as available&rdquo; without
             warranties of any kind, express or implied. Features may change or be discontinued at
-            any time. Arcade operators may revoke player access or cabinet connections at any time,
-            and Hub operators may remove abusive or inactive slugs. You may stop using Stream Cab and
-            revoke its access to your Google account at any time via{" "}
+            any time. Arcade administrators may revoke player access or cabinet connections at any
+            time, and instance administrators may remove abusive or inactive arcades. You may stop
+            using Stream Cab and revoke its access to your Google account at any time via{" "}
             <a
               href="https://myaccount.google.com/permissions"
               target="_blank"
@@ -109,7 +106,7 @@ function TermsPage() {
         <section className="space-y-2">
           <h2 className="text-base font-semibold text-ink">6. Limitation of liability</h2>
           <p>
-            To the fullest extent permitted by applicable law, the Stream Cab contributors, Hub
+            To the fullest extent permitted by applicable law, the Stream Cab contributors, instance
             operators, and participating arcade operators shall not be liable for any indirect,
             incidental, special, consequential, or punitive damages, or any loss of data, footage,
             revenue, or Google/YouTube account access arising from your use of Stream Cab.

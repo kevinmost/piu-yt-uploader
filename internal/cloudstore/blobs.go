@@ -3,64 +3,11 @@ package cloudstore
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
-
-	"cloud.google.com/go/storage"
 )
-
-// GCSBlobStore stores replay thumbnails and 5-minute time-lapse MP4s in a Google Cloud Storage bucket.
-type GCSBlobStore struct {
-	client *storage.Client
-	bucket string
-}
-
-// OpenGCS opens a GCS-backed BlobStore using Application Default Credentials (automatic on Cloud Run).
-func OpenGCS(ctx context.Context, bucket string) (*GCSBlobStore, error) {
-	if strings.TrimSpace(bucket) == "" {
-		return nil, errors.New("GCS bucket name is required")
-	}
-	cl, err := storage.NewClient(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("open GCS client: %w", err)
-	}
-	return &GCSBlobStore{client: cl, bucket: bucket}, nil
-}
-
-func (g *GCSBlobStore) Put(ctx context.Context, key, contentType string, r io.Reader) error {
-	w := g.client.Bucket(g.bucket).Object(cleanBlobKey(key)).NewWriter(ctx)
-	if contentType != "" {
-		w.ContentType = contentType
-	}
-	w.CacheControl = "private, max-age=3600"
-	if _, err := io.Copy(w, r); err != nil {
-		_ = w.Close()
-		return fmt.Errorf("write GCS object %q: %w", key, err)
-	}
-	if err := w.Close(); err != nil {
-		return fmt.Errorf("close GCS object %q: %w", key, err)
-	}
-	return nil
-}
-
-func (g *GCSBlobStore) Open(ctx context.Context, key string) (io.ReadCloser, string, int64, error) {
-	obj := g.client.Bucket(g.bucket).Object(cleanBlobKey(key))
-	r, err := obj.NewReader(ctx)
-	if errors.Is(err, storage.ErrObjectNotExist) {
-		return nil, "", 0, ErrNotFound
-	}
-	if err != nil {
-		return nil, "", 0, err
-	}
-	return r, r.Attrs.ContentType, r.Attrs.Size, nil
-}
-
-func (g *GCSBlobStore) Close() error {
-	return g.client.Close()
-}
 
 // DiskBlobStore implements BlobStore on local disk for local dev and hermetic tests.
 type DiskBlobStore struct {

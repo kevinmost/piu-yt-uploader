@@ -45,10 +45,9 @@ jobs:
       - name: Test
         run: go test -race -v ./...
 
-      - name: Verify server, hub, and Windows daemon builds
+      - name: Verify server and Windows daemon builds
         env:
           CGO_ENABLED: "0"
         run: |
           GOOS=linux GOARCH=amd64 go build -o /tmp/server ./cmd/server
-          GOOS=linux GOARCH=amd64 go build -o /tmp/hub ./cmd/hub
           GOOS=windows GOARCH=amd64 go build -o /tmp/stream-cab-daemon-windows-amd64.exe ./cmd/daemon

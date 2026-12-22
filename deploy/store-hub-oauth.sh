@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Guided setup for the Stream Cab Hub's Google OAuth 2.0 Web Client.
-# Prints project-scoped Google Auth Platform links and exact callback URIs,
-# reads either a downloaded client_secret_*.json file or pasted credentials,
-# and encrypts them into fnox via stdin.
+# Guided setup for Stream Cab's shared Google OAuth 2.0 Web Client.
+# Prints project-scoped Google Auth Platform links, required scopes, branding
+# URLs, and exact callback URI, reads either a downloaded client_secret_*.json
+# file or pasted credentials, and encrypts them into fnox via stdin.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -24,7 +24,7 @@ unset GOOGLE_APPLICATION_CREDENTIALS \
 PROJECT_ID="${HUB_GCP_PROJECT_ID:-}"
 REGION="${HUB_GCP_REGION:-us-central1}"
 SERVICE_NAME="${HUB_SERVICE_NAME:-stream-cab-hub}"
-BASE_URL="${HUB_BASE_URL:-${HUB_USERS_BASE_URL:-}}"
+BASE_URL="${HUB_BASE_URL:-}"
 BASE_URL="${BASE_URL%/}"
 
 if [ -z "${PROJECT_ID}" ]; then
@@ -44,34 +44,42 @@ if [ -z "${BASE_URL}" ]; then
   echo "       Either set a custom domain with:" >&2
   echo "         fnox set HUB_BASE_URL   (e.g. https://example.com)" >&2
   echo "       Or deploy first on *.run.app with:" >&2
-  echo "         mise run hub:deploy" >&2
-  echo "       Then re-run 'mise run fnox:store-gcloud-api-credentials' and 'mise run hub:deploy'." >&2
+  echo "         mise run deploy" >&2
+  echo "       Then re-run 'mise run fnox:store-gcloud-api-credentials' and 'mise run deploy'." >&2
   exit 1
 fi
 
-CALLBACK_URL="${BASE_URL}/admin/deploy/auth/google/callback"
+CALLBACK_URL="${BASE_URL}/auth/google/callback"
 
 cat <<EOF
-=== Stream Cab Hub — Google OAuth Setup ===
+=== Stream Cab — Google OAuth Setup ===
 
 Project: ${PROJECT_ID}
 
 1. Open Google Auth Platform overview & configure the consent screen (if not done yet):
    https://console.cloud.google.com/auth/overview?project=${PROJECT_ID}
 
-   Recommended scopes to include:
+   Branding links:
+     - Application home page:           ${BASE_URL}
+     - Application privacy policy link: ${BASE_URL}/privacy
+     - Application terms of service:    ${BASE_URL}/terms
+
+   Data Access scopes (add ONLY these four):
      - openid
      - email
      - profile
-     - https://www.googleapis.com/auth/cloud-platform
+     - https://www.googleapis.com/auth/youtube.upload
 
-   Why cloud-platform?
-     ONLY the /admin/deploy wizard requests this scope, so arcade owners can let
-     the Hub provision their own Cloud Run service, Firestore DB, GCS bucket, and
-     Secret Manager entries inside their own Google Cloud project. Player views
-     and normal arcade admin pages never request this scope.
+2. Publish App on the Audience screen:
+   https://console.cloud.google.com/auth/audience?project=${PROJECT_ID}
 
-2. Create an OAuth 2.0 Web application client:
+   - Click "Publish App" and confirm so your app is "In production".
+     Leaving the app in "Testing" blocks players with Error 403: access_denied.
+   - Optional (recommended for public instances): complete Google's free
+     Sensitive Scope verification for youtube.upload to remove the 100-user cap,
+     skip the unverified-app warning screen, and enable YouTube Brand Accounts.
+
+3. Create an OAuth 2.0 Web application client:
    https://console.cloud.google.com/auth/clients/create?project=${PROJECT_ID}
 
    Application type: Web application
@@ -134,5 +142,5 @@ echo "==> Encrypting HUB_GOOGLE_CLIENT_SECRET into fnox..."
 printf '%s' "${CLIENT_SECRET}" | fnox set HUB_GOOGLE_CLIENT_SECRET
 
 echo ""
-echo "Done! Hub Google OAuth credentials are encrypted in fnox."
-echo "Next step: mise run hub:deploy"
+echo "Done! Shared Google OAuth credentials are encrypted in fnox."
+echo "Next step: mise run deploy"

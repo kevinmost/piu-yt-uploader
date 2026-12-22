@@ -231,6 +231,25 @@ func (d *Daemon) SyncReplays(ctx context.Context) {
 	}
 }
 
+type presignRequest struct {
+	HasThumb     bool `json:"has_thumb"`
+	HasTimelapse bool `json:"has_timelapse"`
+}
+
+type presignResponse struct {
+	DirectUpload     bool   `json:"direct_upload"`
+	ThumbPutURL      string `json:"thumb_put_url"`
+	ThumbBlobKey     string `json:"thumb_blob_key"`
+	TimelapsePutURL  string `json:"timelapse_put_url"`
+	TimelapseBlobKey string `json:"timelapse_blob_key"`
+}
+
+type completeReplayRequest struct {
+	Meta           cloudstore.ReplayMeta `json:"meta"`
+	ThumbBlobKey   string                `json:"thumb_blob_key,omitempty"`
+	PreviewBlobKey string                `json:"preview_blob_key,omitempty"`
+}
+
 func (d *Daemon) syncSingleReplay(ctx context.Context, r media.Replay) error {
 	var thumbPath, timelapsePath string
 	if p, err := d.library.EnsureThumbnail(ctx, r); err == nil {
@@ -244,16 +263,145 @@ func (d *Daemon) syncSingleReplay(ctx context.Context, r media.Replay) error {
 		d.logger.Warn("5-min time-lapse generation failed; syncing replay without time-lapse", "replay_id", r.ID, "file", r.Filename, "err", err)
 	}
 
-	var body bytes.Buffer
-	mw := multipart.NewWriter(&body)
-
-	metaBytes, err := json.Marshal(cloudstore.ReplayMeta{
+	meta := cloudstore.ReplayMeta{
 		ID:          r.ID,
 		Filename:    r.Filename,
 		SizeBytes:   r.SizeBytes,
 		DurationSec: r.DurationSec,
 		RecordedAt:  r.RecordedAt,
+	}
+
+	presign, fallback, err := d.requestReplayPresign(ctx, r.ID, thumbPath != "", timelapsePath != "")
+	if err != nil {
+		return err
+	}
+	if fallback {
+		return d.syncSingleReplayMultipart(ctx, r.ID, meta, thumbPath, timelapsePath)
+	}
+	return d.syncSingleReplayDirect(ctx, r.ID, meta, thumbPath, timelapsePath, presign)
+}
+
+func (d *Daemon) requestReplayPresign(ctx context.Context, replayID string, hasThumb, hasTimelapse bool) (presignResponse, bool, error) {
+	payload, err := json.Marshal(presignRequest{
+		HasThumb:     hasThumb,
+		HasTimelapse: hasTimelapse,
 	})
+	if err != nil {
+		return presignResponse{}, false, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.ServerURL+"/daemon/v1/replays/"+replayID+"/presign", bytes.NewReader(payload))
+	if err != nil {
+		return presignResponse{}, false, err
+	}
+	req.Header.Set("Authorization", "Bearer "+d.cfg.CabToken)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := d.http.Do(req)
+	if err != nil {
+		return presignResponse{}, false, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return presignResponse{}, true, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return presignResponse{}, false, fmt.Errorf("presign HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+
+	var out presignResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return presignResponse{}, false, fmt.Errorf("decode presign response: %w", err)
+	}
+	if !out.DirectUpload {
+		return out, true, nil
+	}
+	return out, false, nil
+}
+
+func (d *Daemon) syncSingleReplayDirect(ctx context.Context, replayID string, meta cloudstore.ReplayMeta, thumbPath, timelapsePath string, presign presignResponse) error {
+	var uploadedThumbKey, uploadedTimelapseKey string
+	if thumbPath != "" && presign.ThumbPutURL != "" {
+		if err := d.putFileDirect(ctx, presign.ThumbPutURL, "image/jpeg", thumbPath); err != nil {
+			return fmt.Errorf("upload thumbnail: %w", err)
+		}
+		uploadedThumbKey = presign.ThumbBlobKey
+	}
+	if timelapsePath != "" && presign.TimelapsePutURL != "" {
+		if err := d.putFileDirect(ctx, presign.TimelapsePutURL, "video/mp4", timelapsePath); err != nil {
+			return fmt.Errorf("upload timelapse: %w", err)
+		}
+		uploadedTimelapseKey = presign.TimelapseBlobKey
+	}
+
+	payload, err := json.Marshal(completeReplayRequest{
+		Meta:           meta,
+		ThumbBlobKey:   uploadedThumbKey,
+		PreviewBlobKey: uploadedTimelapseKey,
+	})
+	if err != nil {
+		return err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.ServerURL+"/daemon/v1/replays/"+replayID, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+d.cfg.CabToken)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := d.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("server HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	return nil
+}
+
+func (d *Daemon) putFileDirect(ctx context.Context, putURL, contentType, path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, putURL, f)
+	if err != nil {
+		return err
+	}
+	req.ContentLength = info.Size()
+	req.Header.Set("Content-Type", contentType)
+
+	resp, err := d.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("direct upload HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	return nil
+}
+
+func (d *Daemon) syncSingleReplayMultipart(ctx context.Context, replayID string, meta cloudstore.ReplayMeta, thumbPath, timelapsePath string) error {
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+
+	metaBytes, err := json.Marshal(meta)
 	if err != nil {
 		return err
 	}
@@ -274,7 +422,7 @@ func (d *Daemon) syncSingleReplay(ctx context.Context, r media.Replay) error {
 		return err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.ServerURL+"/daemon/v1/replays/"+r.ID, &body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.ServerURL+"/daemon/v1/replays/"+replayID, &body)
 	if err != nil {
 		return err
 	}

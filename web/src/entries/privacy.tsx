@@ -18,12 +18,7 @@ function PrivacyPage() {
             saved OBS replays from participating capture cabinets and upload their chosen replay
             directly from the arcade capture PC to their own YouTube account as an{" "}
             <code className="rounded bg-bg px-1.5 py-0.5 font-mono text-xs text-ink">unlisted</code>{" "}
-            video. Stream Cab also includes an optional self-service deployment wizard (
-            <code className="rounded bg-bg px-1.5 py-0.5 font-mono text-xs text-ink">
-              /admin/deploy
-            </code>
-            ) that helps arcade operators provision an isolated backend in their own Google Cloud
-            project.
+            video.
           </p>
         </section>
 
@@ -38,8 +33,8 @@ function PrivacyPage() {
                 <code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">profile</code>
                 ):
               </strong>{" "}
-              Used solely to identify your session, check per-cabinet allowlists, verify arcade slug
-              ownership, and display your own upload history.
+              Used solely to identify your session, check per-arcade and per-cabinet allowlists,
+              verify arcade administrator access, and display your own upload history.
             </li>
             <li>
               <strong className="font-semibold text-ink">
@@ -54,34 +49,6 @@ function PrivacyPage() {
               <code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">unlisted</code>
               ). Stream Cab cannot read, modify, or delete your existing YouTube videos, playlists,
               subscriptions, or comments.
-            </li>
-            <li>
-              <strong className="font-semibold text-ink">
-                Google Cloud provisioning (
-                <code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">
-                  https://www.googleapis.com/auth/cloud-platform
-                </code>{" "}
-                —{" "}
-                <code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">
-                  /admin/deploy
-                </code>{" "}
-                only):
-              </strong>{" "}
-              Requested exclusively when an arcade operator signs into the deployment wizard so it
-              can provision Cloud Run, Firestore, Artifact Registry, Cloud Storage, Secret Manager,
-              IAM bindings, and Cloud Scheduler inside the operator&apos;s own Google Cloud project.
-              This token is never requested on player or admin pages, is held only in volatile
-              memory for the duration of the setup session, is isolated behind an{" "}
-              <code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">HttpOnly</code>{" "}
-              cookie scoped strictly to{" "}
-              <code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">
-                Path=/admin/deploy
-              </code>
-              , is never persisted to disk or a database, and is immediately revoked when you click{" "}
-              <strong className="font-semibold text-ink">
-                Revoke Installer Access &amp; Sign Out
-              </strong>
-              .
             </li>
           </ul>
         </section>
@@ -142,21 +109,18 @@ function PrivacyPage() {
             Storage, encryption, retention &amp; deletion
           </h2>
           <p>
-            Each arcade operator runs an isolated backend in their own Google Cloud project. Player
-            OAuth refresh tokens are encrypted at rest (AES-256-GCM) in that project&apos;s Google
-            Cloud Firestore database and never leave the arcade&apos;s backend. No OAuth client
-            secrets or long-lived refresh tokens are stored on capture PCs — when you start an
-            upload, only a short-lived access token is sent to the capture PC so it can stream your
-            chosen video directly to YouTube.
+            Player OAuth refresh tokens (and any optional custom arcade OAuth client secrets) are
+            encrypted at rest (AES-256-GCM) in Google Cloud Firestore. No OAuth client secrets or
+            long-lived refresh tokens are stored on capture PCs — when you start an upload, only a
+            short-lived access token is sent to the arcade capture PC so it can stream your chosen
+            full-resolution replay video directly to YouTube.
           </p>
           <p>
-            Preview thumbnails and silent 5-minute time-lapses stored in Cloud Storage are
-            automatically deleted after 48 hours. Upload history records and allowlist entries are
-            managed by your arcade operator in Firestore.
-          </p>
-          <p>
-            The Hub directory stores only minimal unlisted routing metadata (slug, display name,
-            backend URL, and owner email addresses) so players can open the correct arcade URL.
+            Silent 5-minute time-lapse previews and replay thumbnails are stored in{" "}
+            <strong className="font-semibold text-ink">Cloudflare R2</strong> with automatic
+            48-hour expiration. Full replay videos are never uploaded to or stored in Cloudflare R2
+            or the Stream Cab web server. Upload history records and allowlist entries are stored in
+            Google Cloud Firestore and managed by your arcade administrator.
           </p>
         </section>
 
@@ -174,9 +138,8 @@ function PrivacyPage() {
               Google Account Permissions
             </a>{" "}
             page. To request removal of your email from a cabinet allowlist or deletion of upload
-            history metadata, contact your arcade operator directly. For Hub slug directory removal
-            or privacy questions, open an issue on the Stream Cab repository or contact the operator
-            of the Hub instance you use.
+            history metadata, contact your arcade administrator directly or reach out to the
+            operator of the Stream Cab instance you use.
           </p>
         </section>
 

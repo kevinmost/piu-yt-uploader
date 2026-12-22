@@ -14,7 +14,6 @@ export default defineConfig({
         index: resolve(__dirname, "index.html"),
         users: resolve(__dirname, "users.html"),
         adminHome: resolve(__dirname, "admin-home.html"),
-        deploy: resolve(__dirname, "deploy.html"),
         privacy: resolve(__dirname, "privacy.html"),
         terms: resolve(__dirname, "terms.html"),
       },
@@ -23,8 +22,6 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      "/admin/deploy/api": "http://localhost:8080",
-      "/admin/deploy/auth": "http://localhost:8080",
       "/api": "http://localhost:8080",
       "/auth": "http://localhost:8080",
       "/healthz": "http://localhost:8080",

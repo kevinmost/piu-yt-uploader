@@ -1,15 +1,13 @@
-name: Deploy Hub
+name: Deploy Stream Cab
 
 on:
   push:
     branches: [main]
     paths:
-      - "cmd/hub/**"
-      - "internal/hub/**"
+      - "cmd/server/**"
+      - "internal/**"
       - "web/**"
-      - "internal/webui/**"
-      - "internal/logging/**"
-      - "Dockerfile.hub"
+      - "Dockerfile"
       - ".gcloudignore"
       - "deploy/*.sh"
       - "mise.toml"
@@ -39,8 +37,8 @@ jobs:
             echo "enabled=true" >> "$GITHUB_OUTPUT"
           else
             echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "Skipping Hub deploy: repository secret FNOX_AGE_KEY is not configured yet."
-            echo "See docs/hub.md to set up age-encrypted fnox secrets for automatic deploys."
+            echo "Skipping deploy: repository secret FNOX_AGE_KEY is not configured yet."
+            echo "See docs/self-hosting.md to set up age-encrypted fnox secrets for automatic deploys."
           fi
 
       - if: steps.check_key.outputs.enabled == 'true'
@@ -62,11 +60,11 @@ jobs:
           DEPLOYER_SA="$(mise x -- fnox get HUB_DEPLOYER_SA 2>/dev/null || true)"
           if [ -z "${PROJECT_ID}" ]; then
             echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "Skipping Hub deploy: HUB_GCP_PROJECT_ID is not set in fnox.toml yet."
-            echo "See docs/hub.md to finish bootstrapping your Hub before enabling automatic deploys."
+            echo "Skipping deploy: HUB_GCP_PROJECT_ID is not set in fnox.toml yet."
+            echo "See docs/self-hosting.md to finish bootstrapping before enabling automatic deploys."
           elif [ -z "${WIF_PROVIDER}" ] || [ -z "${DEPLOYER_SA}" ]; then
             echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "Skipping Hub deploy: HUB_WIF_PROVIDER or HUB_DEPLOYER_SA is not set in fnox.toml yet."
+            echo "Skipping deploy: HUB_WIF_PROVIDER or HUB_DEPLOYER_SA is not set in fnox.toml yet."
             echo "Run 'mise run hub:bootstrap-sa' locally and commit/push fnox.toml to enable keyless OIDC deploys."
           else
             echo "enabled=true" >> "$GITHUB_OUTPUT"
@@ -92,8 +90,8 @@ jobs:
           service_account: ${{ steps.check_project.outputs.deployer_sa }}
 
       - if: steps.check_key.outputs.enabled == 'true' && steps.check_project.outputs.enabled == 'true'
-        name: Deploy Stream Cab Hub
+        name: Deploy Stream Cab
         env:
           CI: "true"
           FNOX_AGE_KEY: ${{ secrets.FNOX_AGE_KEY }}
-        run: mise run hub:deploy
+        run: mise run deploy

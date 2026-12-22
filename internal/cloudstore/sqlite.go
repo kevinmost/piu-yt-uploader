@@ -8,12 +8,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
 
 	"github.com/kevinmost/stream-cab/internal/crypto"
 )
+
+var _ Store = (*SQLiteStore)(nil)
 
 // SQLiteStore implements Store locally for zero-GCP development and unit/integration tests.
 type SQLiteStore struct {
@@ -45,6 +48,35 @@ func (s *SQLiteStore) Close() error { return s.db.Close() }
 
 func (s *SQLiteStore) migrate() error {
 	const schema = `
+CREATE TABLE IF NOT EXISTS platform_config (
+	id TEXT PRIMARY KEY,
+	approved_creators_json TEXT NOT NULL DEFAULT '[]',
+	updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS arcades (
+	slug TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	owner_emails_json TEXT NOT NULL DEFAULT '[]',
+	admin_emails_json TEXT NOT NULL DEFAULT '[]',
+	timezone TEXT NOT NULL DEFAULT '',
+	title_prefix TEXT NOT NULL DEFAULT '',
+	oauth_client_id TEXT NOT NULL DEFAULT '',
+	oauth_client_secret_enc TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_oauth_tokens (
+	google_sub TEXT NOT NULL,
+	scope_key TEXT NOT NULL,
+	refresh_token_enc TEXT NOT NULL DEFAULT '',
+	access_token_enc TEXT NOT NULL DEFAULT '',
+	token_expiry INTEGER NOT NULL DEFAULT 0,
+	updated_at INTEGER NOT NULL,
+	PRIMARY KEY (google_sub, scope_key)
+);
+
 CREATE TABLE IF NOT EXISTS users (
 	google_sub TEXT PRIMARY KEY,
 	email TEXT NOT NULL DEFAULT '',
@@ -66,6 +98,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 
 CREATE TABLE IF NOT EXISTS cabs (
 	id TEXT PRIMARY KEY,
+	arcade_slug TEXT NOT NULL DEFAULT '',
 	name TEXT NOT NULL,
 	daemon_token_hash TEXT NOT NULL,
 	allowed_emails_json TEXT NOT NULL DEFAULT '[]',
@@ -85,6 +118,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_cabs_token_hash ON cabs(daemon_token_hash)
 CREATE TABLE IF NOT EXISTS replays (
 	cab_id TEXT NOT NULL REFERENCES cabs(id) ON DELETE CASCADE,
 	id TEXT NOT NULL,
+	arcade_slug TEXT NOT NULL DEFAULT '',
 	filename TEXT NOT NULL,
 	size_bytes INTEGER NOT NULL DEFAULT 0,
 	duration_sec REAL NOT NULL DEFAULT 0,
@@ -100,6 +134,7 @@ CREATE INDEX IF NOT EXISTS idx_replays_cab_recorded ON replays(cab_id, recorded_
 
 CREATE TABLE IF NOT EXISTS jobs (
 	id TEXT PRIMARY KEY,
+	arcade_slug TEXT NOT NULL DEFAULT '',
 	cab_id TEXT NOT NULL,
 	cab_name TEXT NOT NULL DEFAULT '',
 	replay_id TEXT NOT NULL,
@@ -123,6 +158,7 @@ CREATE INDEX IF NOT EXISTS idx_jobs_cab_status ON jobs(cab_id, status, created_a
 
 CREATE TABLE IF NOT EXISTS commands (
 	id TEXT PRIMARY KEY,
+	arcade_slug TEXT NOT NULL DEFAULT '',
 	cab_id TEXT NOT NULL,
 	type TEXT NOT NULL,
 	requested_by TEXT NOT NULL DEFAULT '',
@@ -135,7 +171,284 @@ CREATE TABLE IF NOT EXISTS commands (
 );
 CREATE INDEX IF NOT EXISTS idx_commands_cab_status ON commands(cab_id, status, created_at ASC);
 `
-	_, err := s.db.Exec(schema)
+	if _, err := s.db.Exec(schema); err != nil {
+		return err
+	}
+	// Backfill arcade_slug on pre-existing local SQLite databases.
+	for _, stmt := range []string{
+		`ALTER TABLE cabs ADD COLUMN arcade_slug TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE replays ADD COLUMN arcade_slug TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE jobs ADD COLUMN arcade_slug TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE commands ADD COLUMN arcade_slug TEXT NOT NULL DEFAULT ''`,
+	} {
+		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
+			return err
+		}
+	}
+	const indexes = `
+CREATE INDEX IF NOT EXISTS idx_cabs_arcade ON cabs(arcade_slug);
+CREATE INDEX IF NOT EXISTS idx_jobs_user_arcade ON jobs(user_sub, arcade_slug, created_at DESC);
+`
+	_, err := s.db.Exec(indexes)
+	return err
+}
+
+func isSQLiteUniqueErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unique constraint failed") || strings.Contains(msg, "primary key constraint failed")
+}
+
+func (s *SQLiteStore) GetPlatformConfig(ctx context.Context) (PlatformConfig, error) {
+	var raw string
+	var updated int64
+	err := s.db.QueryRowContext(ctx, `SELECT approved_creators_json, updated_at FROM platform_config WHERE id = 'config'`).Scan(&raw, &updated)
+	if errors.Is(err, sql.ErrNoRows) {
+		return PlatformConfig{}, nil
+	}
+	if err != nil {
+		return PlatformConfig{}, err
+	}
+	var creators []string
+	_ = json.Unmarshal([]byte(raw), &creators)
+	return PlatformConfig{
+		ApprovedCreators: NormalizeEmails(creators),
+		UpdatedAt:        time.Unix(updated, 0).UTC(),
+	}, nil
+}
+
+func (s *SQLiteStore) SetApprovedCreators(ctx context.Context, emails []string) error {
+	raw, _ := json.Marshal(NormalizeEmails(emails))
+	now := time.Now().UTC().Unix()
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO platform_config (id, approved_creators_json, updated_at)
+VALUES ('config', ?, ?)
+ON CONFLICT(id) DO UPDATE SET approved_creators_json=excluded.approved_creators_json, updated_at=excluded.updated_at
+`, string(raw), now)
+	return err
+}
+
+func (s *SQLiteStore) CreateArcade(ctx context.Context, a Arcade) error {
+	slug, err := ValidateSlug(a.Slug)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC().Unix()
+	created := now
+	if !a.CreatedAt.IsZero() {
+		created = a.CreatedAt.UTC().Unix()
+	}
+	ownersJSON, _ := json.Marshal(NormalizeEmails(a.OwnerEmails))
+	adminsJSON, _ := json.Marshal(NormalizeEmails(a.AdminEmails))
+	secretEnc, err := s.box.Encrypt(strings.TrimSpace(a.OAuthClientSecret))
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `
+INSERT INTO arcades (slug, name, owner_emails_json, admin_emails_json, timezone, title_prefix, oauth_client_id, oauth_client_secret_enc, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`, slug, a.Name, string(ownersJSON), string(adminsJSON), a.Timezone, a.TitlePrefix, strings.TrimSpace(a.OAuthClientID), secretEnc, created, now)
+	if isSQLiteUniqueErr(err) {
+		return ErrAlreadyExists
+	}
+	return err
+}
+
+func (s *SQLiteStore) UpsertArcade(ctx context.Context, a Arcade) error {
+	slug, err := ValidateSlug(a.Slug)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC().Unix()
+	created := now
+	if !a.CreatedAt.IsZero() {
+		created = a.CreatedAt.UTC().Unix()
+	} else if existing, err := s.GetArcade(ctx, slug); err == nil {
+		created = existing.CreatedAt.UTC().Unix()
+	} else if !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	ownersJSON, _ := json.Marshal(NormalizeEmails(a.OwnerEmails))
+	adminsJSON, _ := json.Marshal(NormalizeEmails(a.AdminEmails))
+	secretEnc, err := s.box.Encrypt(strings.TrimSpace(a.OAuthClientSecret))
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `
+INSERT INTO arcades (slug, name, owner_emails_json, admin_emails_json, timezone, title_prefix, oauth_client_id, oauth_client_secret_enc, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(slug) DO UPDATE SET
+	name=excluded.name, owner_emails_json=excluded.owner_emails_json, admin_emails_json=excluded.admin_emails_json,
+	timezone=excluded.timezone, title_prefix=excluded.title_prefix,
+	oauth_client_id=excluded.oauth_client_id, oauth_client_secret_enc=excluded.oauth_client_secret_enc,
+	updated_at=excluded.updated_at
+`, slug, a.Name, string(ownersJSON), string(adminsJSON), a.Timezone, a.TitlePrefix, strings.TrimSpace(a.OAuthClientID), secretEnc, created, now)
+	return err
+}
+
+func (s *SQLiteStore) GetArcade(ctx context.Context, slug string) (Arcade, error) {
+	key := strings.ToLower(strings.TrimSpace(slug))
+	if key == "" {
+		return Arcade{}, ErrNotFound
+	}
+	return s.scanSQLiteArcade(s.db.QueryRowContext(ctx, `
+SELECT slug, name, owner_emails_json, admin_emails_json, timezone, title_prefix, oauth_client_id, oauth_client_secret_enc, created_at, updated_at
+FROM arcades WHERE slug = ?`, key))
+}
+
+func (s *SQLiteStore) ListArcades(ctx context.Context) ([]Arcade, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT slug, name, owner_emails_json, admin_emails_json, timezone, title_prefix, oauth_client_id, oauth_client_secret_enc, created_at, updated_at
+FROM arcades ORDER BY name ASC, slug ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Arcade
+	for rows.Next() {
+		a, err := s.scanSQLiteArcade(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) ListArcadesByAdmin(ctx context.Context, email string) ([]Arcade, error) {
+	target := strings.ToLower(strings.TrimSpace(email))
+	if target == "" {
+		return nil, nil
+	}
+	all, err := s.ListArcades(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []Arcade
+	for _, a := range all {
+		if containsEmail(a.OwnerEmails, target) || containsEmail(a.AdminEmails, target) {
+			out = append(out, a)
+		}
+	}
+	return out, nil
+}
+
+func (s *SQLiteStore) DeleteArcade(ctx context.Context, slug string) error {
+	key := strings.ToLower(strings.TrimSpace(slug))
+	if key == "" {
+		return ErrNotFound
+	}
+	res, err := s.db.ExecContext(ctx, `DELETE FROM arcades WHERE slug = ?`, key)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *SQLiteStore) scanSQLiteArcade(sc rowScanner) (Arcade, error) {
+	var a Arcade
+	var ownersJSON, adminsJSON, secretEnc string
+	var created, updated int64
+	err := sc.Scan(&a.Slug, &a.Name, &ownersJSON, &adminsJSON, &a.Timezone, &a.TitlePrefix, &a.OAuthClientID, &secretEnc, &created, &updated)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Arcade{}, ErrNotFound
+	}
+	if err != nil {
+		return Arcade{}, err
+	}
+	_ = json.Unmarshal([]byte(ownersJSON), &a.OwnerEmails)
+	_ = json.Unmarshal([]byte(adminsJSON), &a.AdminEmails)
+	a.OwnerEmails = NormalizeEmails(a.OwnerEmails)
+	a.AdminEmails = NormalizeEmails(a.AdminEmails)
+	if a.OAuthClientSecret, err = s.box.Decrypt(secretEnc); err != nil {
+		return Arcade{}, err
+	}
+	a.CreatedAt = time.Unix(created, 0).UTC()
+	a.UpdatedAt = time.Unix(updated, 0).UTC()
+	return a, nil
+}
+
+func (s *SQLiteStore) GetUserOAuthToken(ctx context.Context, googleSub, scopeKey string) (UserOAuthToken, error) {
+	if googleSub == "" || scopeKey == "" {
+		return UserOAuthToken{}, ErrNotFound
+	}
+	var tok UserOAuthToken
+	var refreshEnc, accessEnc string
+	var exp, updated int64
+	err := s.db.QueryRowContext(ctx, `
+SELECT google_sub, scope_key, refresh_token_enc, access_token_enc, token_expiry, updated_at
+FROM user_oauth_tokens WHERE google_sub = ? AND scope_key = ?`, googleSub, scopeKey).Scan(
+		&tok.GoogleSub, &tok.ScopeKey, &refreshEnc, &accessEnc, &exp, &updated,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return UserOAuthToken{}, ErrNotFound
+	}
+	if err != nil {
+		return UserOAuthToken{}, err
+	}
+	if tok.RefreshToken, err = s.box.Decrypt(refreshEnc); err != nil {
+		return UserOAuthToken{}, err
+	}
+	if tok.AccessToken, err = s.box.Decrypt(accessEnc); err != nil {
+		return UserOAuthToken{}, err
+	}
+	if exp > 0 {
+		tok.TokenExpiry = time.Unix(exp, 0).UTC()
+	}
+	tok.UpdatedAt = time.Unix(updated, 0).UTC()
+	return tok, nil
+}
+
+func (s *SQLiteStore) UpsertUserOAuthToken(ctx context.Context, tok UserOAuthToken) error {
+	if tok.GoogleSub == "" || tok.ScopeKey == "" {
+		return errors.New("google_sub and scope_key are required")
+	}
+	if tok.RefreshToken == "" {
+		if existing, err := s.GetUserOAuthToken(ctx, tok.GoogleSub, tok.ScopeKey); err == nil {
+			tok.RefreshToken = existing.RefreshToken
+		} else if !errors.Is(err, ErrNotFound) {
+			return err
+		}
+	}
+	refreshEnc, err := s.box.Encrypt(tok.RefreshToken)
+	if err != nil {
+		return err
+	}
+	accessEnc, err := s.box.Encrypt(tok.AccessToken)
+	if err != nil {
+		return err
+	}
+	var exp int64
+	if !tok.TokenExpiry.IsZero() {
+		exp = tok.TokenExpiry.UTC().Unix()
+	}
+	now := time.Now().UTC().Unix()
+	_, err = s.db.ExecContext(ctx, `
+INSERT INTO user_oauth_tokens (google_sub, scope_key, refresh_token_enc, access_token_enc, token_expiry, updated_at)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(google_sub, scope_key) DO UPDATE SET
+	refresh_token_enc=excluded.refresh_token_enc, access_token_enc=excluded.access_token_enc,
+	token_expiry=excluded.token_expiry, updated_at=excluded.updated_at
+`, tok.GoogleSub, tok.ScopeKey, refreshEnc, accessEnc, exp, now)
+	return err
+}
+
+func (s *SQLiteStore) ClearUserOAuthToken(ctx context.Context, googleSub, scopeKey string) error {
+	if googleSub == "" || scopeKey == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `
+UPDATE user_oauth_tokens SET refresh_token_enc='', access_token_enc='', token_expiry=0, updated_at=?
+WHERE google_sub=? AND scope_key=?`, time.Now().UTC().Unix(), googleSub, scopeKey)
 	return err
 }
 
@@ -321,14 +634,14 @@ func (s *SQLiteStore) UpsertCab(ctx context.Context, c Cab) error {
 		activeUntil = c.ActiveUntil.UTC().Unix()
 	}
 	_, err := s.db.ExecContext(ctx, `
-INSERT INTO cabs (id, name, daemon_token_hash, allowed_emails_json, trigger_emails_json, admin_emails_json,
+INSERT INTO cabs (id, arcade_slug, name, daemon_token_hash, allowed_emails_json, trigger_emails_json, admin_emails_json,
                   obs_connected, replay_buffer_active, obs_version, daemon_version, last_seen_at, active_until, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
-	name=excluded.name, daemon_token_hash=excluded.daemon_token_hash,
+	arcade_slug=excluded.arcade_slug, name=excluded.name, daemon_token_hash=excluded.daemon_token_hash,
 	allowed_emails_json=excluded.allowed_emails_json, trigger_emails_json=excluded.trigger_emails_json,
 	admin_emails_json=excluded.admin_emails_json, updated_at=excluded.updated_at
-`, c.ID, c.Name, c.DaemonTokenHash, string(allowedJSON), string(triggerJSON), string(adminJSON),
+`, c.ID, c.ArcadeSlug, c.Name, c.DaemonTokenHash, string(allowedJSON), string(triggerJSON), string(adminJSON),
 		boolToInt(c.OBSConnected), boolToInt(c.ReplayBufferActive), c.OBSVersion, c.DaemonVersion,
 		lastSeen, activeUntil, created, now)
 	return err
@@ -336,7 +649,7 @@ ON CONFLICT(id) DO UPDATE SET
 
 func (s *SQLiteStore) GetCab(ctx context.Context, cabID string) (Cab, error) {
 	return scanSQLiteCab(s.db.QueryRowContext(ctx, `
-SELECT id, name, daemon_token_hash, allowed_emails_json, trigger_emails_json, admin_emails_json,
+SELECT id, arcade_slug, name, daemon_token_hash, allowed_emails_json, trigger_emails_json, admin_emails_json,
        obs_connected, replay_buffer_active, obs_version, daemon_version, last_seen_at, active_until, created_at, updated_at
 FROM cabs WHERE id = ?`, cabID))
 }
@@ -346,16 +659,36 @@ func (s *SQLiteStore) GetCabByTokenHash(ctx context.Context, tokenHash string) (
 		return Cab{}, ErrNotFound
 	}
 	return scanSQLiteCab(s.db.QueryRowContext(ctx, `
-SELECT id, name, daemon_token_hash, allowed_emails_json, trigger_emails_json, admin_emails_json,
+SELECT id, arcade_slug, name, daemon_token_hash, allowed_emails_json, trigger_emails_json, admin_emails_json,
        obs_connected, replay_buffer_active, obs_version, daemon_version, last_seen_at, active_until, created_at, updated_at
 FROM cabs WHERE daemon_token_hash = ?`, tokenHash))
 }
 
 func (s *SQLiteStore) ListCabs(ctx context.Context) ([]Cab, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, name, daemon_token_hash, allowed_emails_json, trigger_emails_json, admin_emails_json,
+SELECT id, arcade_slug, name, daemon_token_hash, allowed_emails_json, trigger_emails_json, admin_emails_json,
        obs_connected, replay_buffer_active, obs_version, daemon_version, last_seen_at, active_until, created_at, updated_at
 FROM cabs ORDER BY name ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Cab
+	for rows.Next() {
+		c, err := scanSQLiteCab(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) ListCabsByArcade(ctx context.Context, arcadeSlug string) ([]Cab, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, arcade_slug, name, daemon_token_hash, allowed_emails_json, trigger_emails_json, admin_emails_json,
+       obs_connected, replay_buffer_active, obs_version, daemon_version, last_seen_at, active_until, created_at, updated_at
+FROM cabs WHERE arcade_slug = ? ORDER BY name ASC`, arcadeSlug)
 	if err != nil {
 		return nil, err
 	}
@@ -405,20 +738,20 @@ func (s *SQLiteStore) UpsertReplay(ctx context.Context, r ReplayMeta) error {
 		created = r.CreatedAt.UTC().Unix()
 	}
 	_, err := s.db.ExecContext(ctx, `
-INSERT INTO replays (cab_id, id, filename, size_bytes, duration_sec, recorded_at, has_thumb, has_timelapse, thumb_blob_key, preview_blob_key, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO replays (cab_id, id, arcade_slug, filename, size_bytes, duration_sec, recorded_at, has_thumb, has_timelapse, thumb_blob_key, preview_blob_key, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(cab_id, id) DO UPDATE SET
-	filename=excluded.filename, size_bytes=excluded.size_bytes, duration_sec=excluded.duration_sec,
+	arcade_slug=excluded.arcade_slug, filename=excluded.filename, size_bytes=excluded.size_bytes, duration_sec=excluded.duration_sec,
 	recorded_at=excluded.recorded_at, has_thumb=excluded.has_thumb, has_timelapse=excluded.has_timelapse,
 	thumb_blob_key=excluded.thumb_blob_key, preview_blob_key=excluded.preview_blob_key
-`, r.CabID, r.ID, r.Filename, r.SizeBytes, r.DurationSec, r.RecordedAt.UTC().Unix(),
+`, r.CabID, r.ID, r.ArcadeSlug, r.Filename, r.SizeBytes, r.DurationSec, r.RecordedAt.UTC().Unix(),
 		boolToInt(r.HasThumb), boolToInt(r.HasTimelapse), r.ThumbBlobKey, r.PreviewBlobKey, created)
 	return err
 }
 
 func (s *SQLiteStore) GetReplay(ctx context.Context, cabID, replayID string) (ReplayMeta, error) {
 	return scanSQLiteReplay(s.db.QueryRowContext(ctx, `
-SELECT cab_id, id, filename, size_bytes, duration_sec, recorded_at, has_thumb, has_timelapse, thumb_blob_key, preview_blob_key, created_at
+SELECT cab_id, id, arcade_slug, filename, size_bytes, duration_sec, recorded_at, has_thumb, has_timelapse, thumb_blob_key, preview_blob_key, created_at
 FROM replays WHERE cab_id = ? AND id = ?`, cabID, replayID))
 }
 
@@ -431,7 +764,7 @@ func (s *SQLiteStore) ListReplaysByCab(ctx context.Context, cabID string, maxAge
 		cutoff = time.Now().UTC().Add(-maxAge).Unix()
 	}
 	rows, err := s.db.QueryContext(ctx, `
-SELECT cab_id, id, filename, size_bytes, duration_sec, recorded_at, has_thumb, has_timelapse, thumb_blob_key, preview_blob_key, created_at
+SELECT cab_id, id, arcade_slug, filename, size_bytes, duration_sec, recorded_at, has_thumb, has_timelapse, thumb_blob_key, preview_blob_key, created_at
 FROM replays WHERE cab_id = ? AND recorded_at >= ?
 ORDER BY recorded_at DESC LIMIT ?`, cabID, cutoff, limit)
 	if err != nil {
@@ -456,10 +789,10 @@ func (s *SQLiteStore) CreateJob(ctx context.Context, j Job) error {
 		created = j.CreatedAt.UTC().Unix()
 	}
 	_, err := s.db.ExecContext(ctx, `
-INSERT INTO jobs (id, cab_id, cab_name, replay_id, user_sub, user_email, title, status, status_detail,
+INSERT INTO jobs (id, arcade_slug, cab_id, cab_name, replay_id, user_sub, user_email, title, status, status_detail,
                   bytes_uploaded, bytes_total, trimmed, duration_sec, youtube_video_id, error_code, error_message, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		j.ID, j.CabID, j.CabName, j.ReplayID, j.UserSub, j.UserEmail, j.Title, string(j.Status), j.StatusDetail,
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		j.ID, j.ArcadeSlug, j.CabID, j.CabName, j.ReplayID, j.UserSub, j.UserEmail, j.Title, string(j.Status), j.StatusDetail,
 		j.BytesUploaded, j.BytesTotal, boolToInt(j.Trimmed), j.DurationSec, j.YouTubeVideoID, j.ErrorCode, j.ErrorMessage,
 		created, now)
 	return err
@@ -467,17 +800,17 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 
 func (s *SQLiteStore) UpdateJob(ctx context.Context, j Job) error {
 	_, err := s.db.ExecContext(ctx, `
-UPDATE jobs SET status=?, status_detail=?, bytes_uploaded=?, bytes_total=?, trimmed=?, duration_sec=?,
+UPDATE jobs SET arcade_slug=?, status=?, status_detail=?, bytes_uploaded=?, bytes_total=?, trimmed=?, duration_sec=?,
                 youtube_video_id=?, error_code=?, error_message=?, updated_at=?
 WHERE id=?`,
-		string(j.Status), j.StatusDetail, j.BytesUploaded, j.BytesTotal, boolToInt(j.Trimmed), j.DurationSec,
+		j.ArcadeSlug, string(j.Status), j.StatusDetail, j.BytesUploaded, j.BytesTotal, boolToInt(j.Trimmed), j.DurationSec,
 		j.YouTubeVideoID, j.ErrorCode, j.ErrorMessage, time.Now().UTC().Unix(), j.ID)
 	return err
 }
 
 func (s *SQLiteStore) GetJob(ctx context.Context, jobID string) (Job, error) {
 	return scanSQLiteJob(s.db.QueryRowContext(ctx, `
-SELECT id, cab_id, cab_name, replay_id, user_sub, user_email, title, status, status_detail,
+SELECT id, arcade_slug, cab_id, cab_name, replay_id, user_sub, user_email, title, status, status_detail,
        bytes_uploaded, bytes_total, trimmed, duration_sec, youtube_video_id, error_code, error_message, created_at, updated_at
 FROM jobs WHERE id = ?`, jobID))
 }
@@ -487,9 +820,32 @@ func (s *SQLiteStore) ListJobsByUser(ctx context.Context, userSub string, limit 
 		limit = 25
 	}
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, cab_id, cab_name, replay_id, user_sub, user_email, title, status, status_detail,
+SELECT id, arcade_slug, cab_id, cab_name, replay_id, user_sub, user_email, title, status, status_detail,
        bytes_uploaded, bytes_total, trimmed, duration_sec, youtube_video_id, error_code, error_message, created_at, updated_at
 FROM jobs WHERE user_sub = ? ORDER BY created_at DESC LIMIT ?`, userSub, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Job
+	for rows.Next() {
+		j, err := scanSQLiteJob(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, j)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) ListJobsByUserAndArcade(ctx context.Context, userSub, arcadeSlug string, limit int) ([]Job, error) {
+	if limit <= 0 {
+		limit = 25
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, arcade_slug, cab_id, cab_name, replay_id, user_sub, user_email, title, status, status_detail,
+       bytes_uploaded, bytes_total, trimmed, duration_sec, youtube_video_id, error_code, error_message, created_at, updated_at
+FROM jobs WHERE user_sub = ? AND arcade_slug = ? ORDER BY created_at DESC LIMIT ?`, userSub, arcadeSlug, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -510,7 +866,7 @@ func (s *SQLiteStore) ListPendingJobsByCab(ctx context.Context, cabID string, li
 		limit = 5
 	}
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, cab_id, cab_name, replay_id, user_sub, user_email, title, status, status_detail,
+SELECT id, arcade_slug, cab_id, cab_name, replay_id, user_sub, user_email, title, status, status_detail,
        bytes_uploaded, bytes_total, trimmed, duration_sec, youtube_video_id, error_code, error_message, created_at, updated_at
 FROM jobs WHERE cab_id = ? AND status = ? ORDER BY created_at ASC LIMIT ?`, cabID, string(JobStatusQueued), limit)
 	if err != nil {
@@ -531,29 +887,29 @@ FROM jobs WHERE cab_id = ? AND status = ? ORDER BY created_at ASC LIMIT ?`, cabI
 func (s *SQLiteStore) CreateCommand(ctx context.Context, cmd Command) error {
 	now := time.Now().UTC().Unix()
 	_, err := s.db.ExecContext(ctx, `
-INSERT INTO commands (id, cab_id, type, requested_by, status, result_replay_id, error_message, created_at, updated_at, expires_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		cmd.ID, cmd.CabID, cmd.Type, cmd.RequestedBy, string(cmd.Status), cmd.ResultReplayID, cmd.ErrorMessage,
+INSERT INTO commands (id, arcade_slug, cab_id, type, requested_by, status, result_replay_id, error_message, created_at, updated_at, expires_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		cmd.ID, cmd.ArcadeSlug, cmd.CabID, cmd.Type, cmd.RequestedBy, string(cmd.Status), cmd.ResultReplayID, cmd.ErrorMessage,
 		now, now, cmd.ExpiresAt.UTC().Unix())
 	return err
 }
 
 func (s *SQLiteStore) GetCommand(ctx context.Context, cmdID string) (Command, error) {
 	return scanSQLiteCommand(s.db.QueryRowContext(ctx, `
-SELECT id, cab_id, type, requested_by, status, result_replay_id, error_message, created_at, updated_at, expires_at
+SELECT id, arcade_slug, cab_id, type, requested_by, status, result_replay_id, error_message, created_at, updated_at, expires_at
 FROM commands WHERE id = ?`, cmdID))
 }
 
 func (s *SQLiteStore) UpdateCommand(ctx context.Context, cmd Command) error {
 	_, err := s.db.ExecContext(ctx, `
-UPDATE commands SET status=?, result_replay_id=?, error_message=?, updated_at=? WHERE id=?`,
-		string(cmd.Status), cmd.ResultReplayID, cmd.ErrorMessage, time.Now().UTC().Unix(), cmd.ID)
+UPDATE commands SET arcade_slug=?, status=?, result_replay_id=?, error_message=?, updated_at=? WHERE id=?`,
+		cmd.ArcadeSlug, string(cmd.Status), cmd.ResultReplayID, cmd.ErrorMessage, time.Now().UTC().Unix(), cmd.ID)
 	return err
 }
 
 func (s *SQLiteStore) ListPendingCommandsByCab(ctx context.Context, cabID string, now time.Time) ([]Command, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, cab_id, type, requested_by, status, result_replay_id, error_message, created_at, updated_at, expires_at
+SELECT id, arcade_slug, cab_id, type, requested_by, status, result_replay_id, error_message, created_at, updated_at, expires_at
 FROM commands WHERE cab_id = ? AND status = ? ORDER BY created_at ASC LIMIT 10`, cabID, string(CommandPending))
 	if err != nil {
 		return nil, err
@@ -585,7 +941,7 @@ func scanSQLiteCab(sc rowScanner) (Cab, error) {
 	var allowedJSON, triggerJSON, adminJSON string
 	var obsConn, rbAct int
 	var lastSeen, activeUntil, created, updated int64
-	err := sc.Scan(&c.ID, &c.Name, &c.DaemonTokenHash, &allowedJSON, &triggerJSON, &adminJSON,
+	err := sc.Scan(&c.ID, &c.ArcadeSlug, &c.Name, &c.DaemonTokenHash, &allowedJSON, &triggerJSON, &adminJSON,
 		&obsConn, &rbAct, &c.OBSVersion, &c.DaemonVersion, &lastSeen, &activeUntil, &created, &updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Cab{}, ErrNotFound
@@ -613,7 +969,7 @@ func scanSQLiteReplay(sc rowScanner) (ReplayMeta, error) {
 	var r ReplayMeta
 	var recorded, created int64
 	var hasThumb, hasTL int
-	err := sc.Scan(&r.CabID, &r.ID, &r.Filename, &r.SizeBytes, &r.DurationSec, &recorded,
+	err := sc.Scan(&r.CabID, &r.ID, &r.ArcadeSlug, &r.Filename, &r.SizeBytes, &r.DurationSec, &recorded,
 		&hasThumb, &hasTL, &r.ThumbBlobKey, &r.PreviewBlobKey, &created)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ReplayMeta{}, ErrNotFound
@@ -633,7 +989,7 @@ func scanSQLiteJob(sc rowScanner) (Job, error) {
 	var status string
 	var trimmed int
 	var created, updated int64
-	err := sc.Scan(&j.ID, &j.CabID, &j.CabName, &j.ReplayID, &j.UserSub, &j.UserEmail, &j.Title,
+	err := sc.Scan(&j.ID, &j.ArcadeSlug, &j.CabID, &j.CabName, &j.ReplayID, &j.UserSub, &j.UserEmail, &j.Title,
 		&status, &j.StatusDetail, &j.BytesUploaded, &j.BytesTotal, &trimmed, &j.DurationSec,
 		&j.YouTubeVideoID, &j.ErrorCode, &j.ErrorMessage, &created, &updated)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -654,7 +1010,7 @@ func scanSQLiteCommand(sc rowScanner) (Command, error) {
 	var c Command
 	var status string
 	var created, updated, expires int64
-	err := sc.Scan(&c.ID, &c.CabID, &c.Type, &c.RequestedBy, &status, &c.ResultReplayID, &c.ErrorMessage,
+	err := sc.Scan(&c.ID, &c.ArcadeSlug, &c.CabID, &c.Type, &c.RequestedBy, &status, &c.ResultReplayID, &c.ErrorMessage,
 		&created, &updated, &expires)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Command{}, ErrNotFound

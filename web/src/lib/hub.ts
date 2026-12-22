@@ -1,36 +1,10 @@
-import type { HubArcadeMeta, HubPageConfig, RecentArcade } from "../types";
+import type { ArcadeMode, HubPageConfig, RecentArcade } from "../types";
 
 export const RECENT_PLAYER_KEY = "stream_cab_recent_player";
 export const RECENT_ADMIN_KEY = "stream_cab_recent_admin";
 
-const TOKEN_PREFIX = "stream_cab_token::";
-
 export function trimTrailingSlash(url: string): string {
   return url.replace(/\/+$/, "");
-}
-
-export function parseArcadeMeta(): HubArcadeMeta {
-  const empty: HubArcadeMeta = {
-    api_base: "",
-    arcade_slug: "",
-    arcade_name: "",
-    mode: "",
-    base_url: "",
-  };
-  const tag = document.querySelector('meta[name="stream-cab-hub"]');
-  if (!tag) return empty;
-  try {
-    const parsed = JSON.parse(tag.getAttribute("content") || "{}") as Partial<HubArcadeMeta>;
-    return {
-      api_base: trimTrailingSlash(String(parsed.api_base || "").trim()),
-      arcade_slug: String(parsed.arcade_slug || "").trim(),
-      arcade_name: String(parsed.arcade_name || "").trim(),
-      mode: parsed.mode === "player" || parsed.mode === "admin" ? parsed.mode : "",
-      base_url: trimTrailingSlash(String(parsed.base_url || "").trim()),
-    };
-  } catch {
-    return empty;
-  }
 }
 
 export function parseHubPageConfig(): HubPageConfig {
@@ -38,44 +12,37 @@ export function parseHubPageConfig(): HubPageConfig {
     base_url: window.location.origin,
     host: window.location.host,
     github_repo: "kevinmost/stream-cab",
-    default_region: "us-central1",
     version: "",
+    slug: "",
+    name: "",
+    mode: "",
   };
-  const tag = document.querySelector('meta[name="stream-cab-hub-config"]');
-  if (!tag) return fallback;
+  const scriptEl = document.getElementById("stream-cab-config");
+  if (!scriptEl) return fallback;
   try {
-    const parsed = JSON.parse(tag.getAttribute("content") || "{}") as Partial<HubPageConfig>;
+    const parsed = JSON.parse(scriptEl.textContent || "{}") as Partial<HubPageConfig>;
+    const baseURL = trimTrailingSlash(String(parsed.base_url || fallback.base_url).trim());
+    let host = String(parsed.host || "").trim();
+    if (!host && baseURL) {
+      try {
+        host = new URL(baseURL).host;
+      } catch {
+        host = fallback.host;
+      }
+    }
+    const rawMode = String(parsed.mode || "").trim();
+    const mode: ArcadeMode = rawMode === "player" || rawMode === "admin" ? rawMode : "";
     return {
-      base_url: trimTrailingSlash(parsed.base_url || fallback.base_url),
-      host: parsed.host || fallback.host,
-      github_repo: parsed.github_repo || fallback.github_repo,
-      default_region: parsed.default_region || fallback.default_region,
-      version: parsed.version || "",
+      base_url: baseURL || fallback.base_url,
+      host: host || fallback.host,
+      github_repo: String(parsed.github_repo || fallback.github_repo).trim() || fallback.github_repo,
+      version: String(parsed.version || "").trim(),
+      slug: String(parsed.slug || "").trim(),
+      name: String(parsed.name || "").trim(),
+      mode,
     };
   } catch {
     return fallback;
-  }
-}
-
-export function getStoredToken(apiBase: string): string {
-  if (!apiBase) return "";
-  try {
-    return localStorage.getItem(TOKEN_PREFIX + apiBase) || "";
-  } catch {
-    return "";
-  }
-}
-
-export function setStoredToken(apiBase: string, token: string): void {
-  if (!apiBase) return;
-  try {
-    if (token) {
-      localStorage.setItem(TOKEN_PREFIX + apiBase, token);
-    } else {
-      localStorage.removeItem(TOKEN_PREFIX + apiBase);
-    }
-  } catch {
-    // Ignore storage errors (private browsing, quota exceeded).
   }
 }
 
@@ -86,7 +53,10 @@ export function readRecentArcades(storageKey: string): RecentArcade[] {
     if (!Array.isArray(parsed)) return [];
     return parsed.filter(
       (item): item is RecentArcade =>
-        Boolean(item) && typeof item === "object" && typeof (item as RecentArcade).slug === "string" && (item as RecentArcade).slug !== "",
+        Boolean(item) &&
+        typeof item === "object" &&
+        typeof (item as RecentArcade).slug === "string" &&
+        (item as RecentArcade).slug !== "",
     );
   } catch {
     return [];
@@ -99,7 +69,6 @@ export function upsertRecentArcade(storageKey: string, entry: RecentArcade): Rec
     {
       slug: entry.slug,
       name: entry.name || entry.slug,
-      api_url: entry.api_url || "",
       lastVisited: entry.lastVisited ?? Date.now(),
     },
     ...readRecentArcades(storageKey).filter((item) => item.slug !== entry.slug),
@@ -107,7 +76,7 @@ export function upsertRecentArcade(storageKey: string, entry: RecentArcade): Rec
   try {
     localStorage.setItem(storageKey, JSON.stringify(next));
   } catch {
-    // Ignore storage errors.
+    // Ignore storage errors (private browsing, quota exceeded).
   }
   return next;
 }
@@ -122,39 +91,24 @@ export function removeRecentArcade(storageKey: string, slug: string): RecentArca
   return next;
 }
 
-export function loginURL(meta: HubArcadeMeta): string {
-  if (!meta.api_base) return "/auth/google/login";
-  const returnTo = window.location.origin + window.location.pathname;
-  return `${meta.api_base}/auth/google/login?return_to=${encodeURIComponent(returnTo)}`;
-}
-
-export function playerArcadeURL(meta: HubArcadeMeta): string {
-  if (meta.base_url && meta.arcade_slug) {
-    return `${meta.base_url}/${encodeURIComponent(meta.arcade_slug)}`;
-  }
-  return meta.api_base || window.location.origin;
-}
-
-export function adminArcadeURL(meta: HubArcadeMeta): string {
-  if (meta.base_url && meta.arcade_slug) {
-    return `${meta.base_url}/admin/${encodeURIComponent(meta.arcade_slug)}`;
-  }
-  return "";
-}
-
-export function mediaURL(apiBase: string, signedOrRelative: string | undefined, fallbackPath: string): string {
-  const candidate = signedOrRelative || fallbackPath;
-  if (!apiBase) return candidate;
-  if (/^https?:\/\//i.test(candidate)) return candidate;
-  return `${apiBase}${candidate.startsWith("/") ? "" : "/"}${candidate}`;
-}
-
 export function slugify(input: string): string {
   return input
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 40);
+}
+
+export function arcadeLoginURL(
+  slug: string,
+  returnTo: string,
+  scope: "signin" | "youtube" = "youtube",
+): string {
+  const params = new URLSearchParams();
+  if (slug) params.set("arcade", slug);
+  params.set("scope", scope);
+  params.set("return_to", returnTo || "/");
+  return `/auth/google/login?${params.toString()}`;
 }
 
 export function formatBytes(bytes: number): string {

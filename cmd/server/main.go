@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/kevinmost/stream-cab/internal/auth"
-	"github.com/kevinmost/stream-cab/internal/cloudrunupdate"
 	"github.com/kevinmost/stream-cab/internal/cloudserver"
 	"github.com/kevinmost/stream-cab/internal/cloudstore"
 	"github.com/kevinmost/stream-cab/internal/crypto"
@@ -64,10 +63,7 @@ func main() {
 		}
 	}
 
-	var (
-		st    cloudstore.Store
-		blobs cloudstore.BlobStore
-	)
+	var st cloudstore.Store
 	switch backend {
 	case "firestore":
 		if gcpProject == "" {
@@ -80,21 +76,10 @@ func main() {
 			logger.Error("Failed to open Firestore", "err", err)
 			os.Exit(1)
 		}
-		bucket := strings.TrimSpace(os.Getenv("GCS_BUCKET"))
-		blobs, err = cloudstore.OpenGCS(ctx, bucket)
-		if err != nil {
-			logger.Error("Failed to open GCS bucket", "bucket", bucket, "err", err)
-			os.Exit(1)
-		}
 	case "sqlite":
 		st, err = cloudstore.OpenSQLite(filepath.Join(dataDir, "cloud.db"), box)
 		if err != nil {
 			logger.Error("Failed to open SQLite store", "err", err)
-			os.Exit(1)
-		}
-		blobs, err = cloudstore.OpenDiskBlobStore(filepath.Join(dataDir, "blobs"))
-		if err != nil {
-			logger.Error("Failed to open disk blob store", "err", err)
 			os.Exit(1)
 		}
 	default:
@@ -102,20 +87,46 @@ func main() {
 		os.Exit(1)
 	}
 	defer st.Close()
-	defer blobs.Close()
 
-	loc := time.UTC
-	if tz := strings.TrimSpace(os.Getenv("TIMEZONE")); tz != "" {
-		if loaded, tzErr := time.LoadLocation(tz); tzErr == nil {
-			loc = loaded
-		} else {
-			logger.Warn("Invalid TIMEZONE, falling back to UTC", "timezone", tz, "err", tzErr)
+	var blobs cloudstore.BlobStore
+	r2AccountID := strings.TrimSpace(os.Getenv("R2_ACCOUNT_ID"))
+	r2AccessKey := strings.TrimSpace(os.Getenv("R2_ACCESS_KEY_ID"))
+	r2SecretKey := strings.TrimSpace(os.Getenv("R2_SECRET_ACCESS_KEY"))
+	r2Endpoint := strings.TrimSpace(os.Getenv("R2_ENDPOINT"))
+	r2Bucket := envOr("R2_BUCKET", "stream-cab-previews")
+	r2Configured := false
+	if r2AccountID != "" && r2AccessKey != "" && r2SecretKey != "" {
+		blobs, err = cloudstore.OpenR2(cloudstore.R2Config{
+			AccountID:       r2AccountID,
+			Bucket:          r2Bucket,
+			AccessKeyID:     r2AccessKey,
+			SecretAccessKey: r2SecretKey,
+			Endpoint:        r2Endpoint,
+		})
+		if err != nil {
+			logger.Error("Failed to initialize R2 blob store", "bucket", r2Bucket, "err", err)
+			os.Exit(1)
+		}
+		r2Configured = true
+	} else {
+		if backend == "firestore" {
+			logger.Warn("R2 credentials not configured; falling back to local disk blob store")
+		}
+		blobs, err = cloudstore.OpenDiskBlobStore(filepath.Join(dataDir, "blobs"))
+		if err != nil {
+			logger.Error("Failed to open disk blob store", "err", err)
+			os.Exit(1)
 		}
 	}
+	defer blobs.Close()
 
-	var globalAdmins []string
-	if rawAdmins := os.Getenv("ADMIN_EMAILS"); rawAdmins != "" {
-		globalAdmins = strings.Split(rawAdmins, ",")
+	rawSuperAdmins := strings.TrimSpace(os.Getenv("SUPER_ADMIN_EMAILS"))
+	if rawSuperAdmins == "" {
+		rawSuperAdmins = os.Getenv("ADMIN_EMAILS")
+	}
+	var superAdmins []string
+	if rawSuperAdmins != "" {
+		superAdmins = strings.Split(rawSuperAdmins, ",")
 	}
 
 	secureCookies := strings.HasPrefix(strings.ToLower(publicBaseURL), "https://")
@@ -126,45 +137,22 @@ func main() {
 	}
 
 	releaseRepo := envOr("GITHUB_REPO", "kevinmost/stream-cab")
-	var allowedFrontendOrigins []string
-	if rawOrigins := os.Getenv("ALLOWED_FRONTEND_ORIGINS"); rawOrigins != "" {
-		allowedFrontendOrigins = strings.Split(rawOrigins, ",")
-	}
 	signingSum := sha256.Sum256(key)
-
-	gcpRegion := strings.TrimSpace(os.Getenv("GCP_REGION"))
-	kService := strings.TrimSpace(os.Getenv("K_SERVICE"))
-	var runUpdater cloudserver.CloudRunUpdater
-	if gcpProject != "" && gcpRegion != "" && kService != "" {
-		runUpdater = &cloudrunupdate.Updater{
-			ProjectID:      gcpProject,
-			Region:         gcpRegion,
-			ServiceName:    kService,
-			ARRepo:         envOr("GHCR_AR_REPO", "ghcr"),
-			GitHubRepo:     releaseRepo,
-			CurrentVersion: version,
-			Logger:         logger,
-		}
-	}
 
 	googleClient := auth.NewGoogleClient(googleClientID, googleClientSecret, publicBaseURL+"/auth/google/callback")
 	srv := cloudserver.New(st, blobs, googleClient, cloudserver.Config{
-		GlobalAdmins:           globalAdmins,
-		AllowedFrontendOrigins: allowedFrontendOrigins,
-		SigningSecret:          signingSum[:],
-		SessionTTL:             90 * 24 * time.Hour,
-		SecureCookies:          secureCookies,
-		ReplayMaxAge:           time.Duration(envInt("REPLAY_MAX_AGE_HOURS", 48)) * time.Hour,
-		ReplayMaxFiles:         envInt("REPLAY_MAX_FILES", 20),
-		TitlePrefix:            envOr("TITLE_PREFIX", "Cab Replay"),
-		Location:               loc,
-		IdlePollSec:            envInt("DAEMON_IDLE_POLL_SEC", 15),
-		ActivePollSec:          envInt("DAEMON_ACTIVE_POLL_SEC", 2),
-		Logger:                 logger,
-		ServerVersion:          version,
-		ReleaseRepo:            releaseRepo,
-		AutoUpdateSecret:       strings.TrimSpace(os.Getenv("AUTO_UPDATE_SECRET")),
-		CloudRunUpdater:        runUpdater,
+		SuperAdmins:    superAdmins,
+		PublicBaseURL:  publicBaseURL,
+		SigningSecret:  signingSum[:],
+		SessionTTL:     90 * 24 * time.Hour,
+		SecureCookies:  secureCookies,
+		ReplayMaxAge:   time.Duration(envInt("REPLAY_MAX_AGE_HOURS", 48)) * time.Hour,
+		ReplayMaxFiles: envInt("REPLAY_MAX_FILES", 20),
+		IdlePollSec:    envInt("DAEMON_IDLE_POLL_SEC", 15),
+		ActivePollSec:  envInt("DAEMON_ACTIVE_POLL_SEC", 2),
+		Logger:         logger,
+		ServerVersion:  version,
+		ReleaseRepo:    releaseRepo,
 	})
 
 	httpSrv := &http.Server{
@@ -180,13 +168,13 @@ func main() {
 		_ = httpSrv.Shutdown(shutdownCtx)
 	}()
 
-	logger.Info("Stream Cab Cloud Run server listening",
+	logger.Info("Stream Cab server listening",
 		"version", version,
 		"port", port,
 		"backend", backend,
+		"r2_configured", r2Configured,
 		"public_url", publicBaseURL,
-		"global_admins", len(cloudstore.NormalizeEmails(globalAdmins)),
-		"allowed_frontend_origins", len(allowedFrontendOrigins),
+		"super_admins", len(cloudstore.NormalizeEmails(superAdmins)),
 		"log_level", logLevel.String(),
 	)
 

@@ -1,12 +1,16 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type ChangeEvent, type DragEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ArcadeAPI } from "../lib/api";
-import { copyToClipboard, formatSeenAgo, playerArcadeURL } from "../lib/hub";
-import type { AdminCabSummary, AdminUserSummary, HubArcadeMeta } from "../types";
+import { copyToClipboard, formatSeenAgo, trimTrailingSlash } from "../lib/hub";
+import { ensureTimezoneOption, getSortedTimezones } from "../lib/timezones";
+import type { AdminArcadeSettings, AdminCabSummary, AdminUserSummary } from "../types";
 
 export interface AdminViewProps {
   api: ArcadeAPI;
-  meta: HubArcadeMeta;
-  isGlobalAdmin: boolean;
+  slug: string;
+  baseUrl: string;
+  githubRepo: string;
+  isArcadeAdmin: boolean;
+  onArcadeUpdated?: (name: string) => void;
   onAlert: (msg: string) => void;
   onCabsChanged?: () => void;
 }
@@ -16,6 +20,14 @@ interface CabDraft {
   allowedText: string;
   triggerText: string;
   adminText: string;
+  dirty: boolean;
+}
+
+interface ArcadeSettingsDraft {
+  name: string;
+  adminText: string;
+  timezone: string;
+  titlePrefix: string;
   dirty: boolean;
 }
 
@@ -39,10 +51,17 @@ function sleep(ms: number): Promise<void> {
 }
 
 function parseEmailLines(raw: string): string[] {
-  return raw
-    .split(/[\r\n,]+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[\r\n,]+/)) {
+    const email = part.trim();
+    if (!email) continue;
+    const key = email.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(email);
+  }
+  return out;
 }
 
 function draftFromCab(cab: AdminCabSummary): CabDraft {
@@ -51,6 +70,16 @@ function draftFromCab(cab: AdminCabSummary): CabDraft {
     allowedText: (cab.allowed_emails || []).join("\n"),
     triggerText: (cab.trigger_emails || []).join("\n"),
     adminText: (cab.admin_emails || []).join("\n"),
+    dirty: false,
+  };
+}
+
+function draftFromArcade(arcade: AdminArcadeSettings): ArcadeSettingsDraft {
+  return {
+    name: arcade.name || "",
+    adminText: (arcade.admin_emails || []).join("\n"),
+    timezone: arcade.timezone || "UTC",
+    titlePrefix: arcade.title_prefix || "Cab Replay",
     dirty: false,
   };
 }
@@ -102,34 +131,62 @@ function resultBannerClass(kind: "pending" | "ok" | "err"): string {
   return "border-accent/35 bg-accent/10 text-indigo-200";
 }
 
+function extractClientIDFromJSON(raw: string): string {
+  try {
+    const parsed = JSON.parse(raw) as {
+      web?: { client_id?: string };
+      installed?: { client_id?: string };
+      client_id?: string;
+    };
+    return parsed.web?.client_id || parsed.installed?.client_id || parsed.client_id || "";
+  } catch {
+    return "";
+  }
+}
+
 export function AdminView({
   api,
-  meta,
-  isGlobalAdmin,
+  slug,
+  baseUrl,
+  githubRepo,
+  isArcadeAdmin: initialIsArcadeAdmin,
+  onArcadeUpdated,
   onAlert,
   onCabsChanged,
 }: AdminViewProps) {
+  const [arcade, setArcade] = useState<AdminArcadeSettings | null>(null);
+  const [settingsDraft, setSettingsDraft] = useState<ArcadeSettingsDraft | null>(null);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [settingsStatus, setSettingsStatus] = useState<StatusMessage | null>(null);
+
+  // Custom YouTube OAuth state
+  const [oauthClientID, setOAuthClientID] = useState("");
+  const [oauthClientSecret, setOAuthClientSecret] = useState("");
+  const [oauthJSON, setOAuthJSON] = useState("");
+  const [oauthFileName, setOAuthFileName] = useState("");
+  const [oauthDragActive, setOAuthDragActive] = useState(false);
+  const [savingOAuth, setSavingOAuth] = useState(false);
+  const [oauthStatus, setOAuthStatus] = useState<StatusMessage | null>(null);
+  const [redirectCopied, setRedirectCopied] = useState(false);
+
   const [cabs, setCabs] = useState<AdminCabSummary[]>([]);
   const [drafts, setDrafts] = useState<Record<string, CabDraft>>({});
   const [users, setUsers] = useState<AdminUserSummary[]>([]);
-  const [globalAdmin, setGlobalAdmin] = useState(isGlobalAdmin);
+  const [arcadeAdmin, setArcadeAdmin] = useState(initialIsArcadeAdmin);
   const [lastUpdated, setLastUpdated] = useState<string>("Auto-refreshing every 5s");
   const [refreshing, setRefreshing] = useState(false);
 
-  // Version / self-update state
+  // Compact server status
   const [serverVersion, setServerVersion] = useState("");
   const [desiredDaemonVersion, setDesiredDaemonVersion] = useState("");
-  const [latestVersion, setLatestVersion] = useState("");
-  const [updateAvailable, setUpdateAvailable] = useState(false);
-  const [canSelfUpdate, setCanSelfUpdate] = useState(false);
-  const [checkingUpdates, setCheckingUpdates] = useState(false);
-  const [updatingServer, setUpdatingServer] = useState(false);
-  const [updateStatus, setUpdateStatus] = useState<StatusMessage | null>(null);
+  const [publicURL, setPublicURL] = useState("");
 
-  // Token reveal state
+  // Copy/reveal state
   const [revealedToken, setRevealedToken] = useState("");
   const [tokenCopied, setTokenCopied] = useState(false);
   const [playerLinkCopied, setPlayerLinkCopied] = useState(false);
+  const [installCmdCopied, setInstallCmdCopied] = useState(false);
+  const [serverURLCopied, setServerURLCopied] = useState(false);
   const [copiedUserEmail, setCopiedUserEmail] = useState("");
 
   // Create cab state
@@ -143,8 +200,13 @@ export function AdminView({
   const [deletingCabs, setDeletingCabs] = useState<Record<string, boolean>>({});
 
   const mountedRef = useRef(true);
-  const versionCheckedRef = useRef(false);
   const tokenCardRef = useRef<HTMLDivElement | null>(null);
+  const oauthFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const timezoneOptions = useMemo(
+    () => ensureTimezoneOption(getSortedTimezones(), settingsDraft?.timezone || arcade?.timezone || "UTC"),
+    [arcade?.timezone, settingsDraft?.timezone],
+  );
 
   useEffect(() => {
     mountedRef.current = true;
@@ -154,54 +216,8 @@ export function AdminView({
   }, []);
 
   useEffect(() => {
-    setGlobalAdmin((prev) => prev || isGlobalAdmin);
-  }, [isGlobalAdmin]);
-
-  const checkServerVersion = useCallback(
-    async (force: boolean) => {
-      setCheckingUpdates(true);
-      if (force) setUpdateStatus(null);
-      try {
-        const data = await api.getAdminVersion(force);
-        if (!mountedRef.current) return;
-        setServerVersion(data.server_version || "");
-        setDesiredDaemonVersion(data.desired_daemon_version || "");
-        setLatestVersion(data.latest_version || "");
-        setUpdateAvailable(Boolean(data.update_available));
-        setCanSelfUpdate(Boolean(data.can_self_update));
-
-        if (data.check_error) {
-          if (force) {
-            setUpdateStatus({ kind: "err", text: `✗ Version check failed: ${data.check_error}` });
-          }
-        } else if (force) {
-          if (data.update_available) {
-            setUpdateStatus({
-              kind: "pending",
-              text: data.can_self_update
-                ? `Update available: ${data.latest_version} — click Update Server to roll out.`
-                : `Update available: ${data.latest_version} — ask a global admin to update.`,
-            });
-          } else {
-            setUpdateStatus({
-              kind: "ok",
-              text: `✓ Server is up to date (${data.server_version || "unknown"}).`,
-            });
-          }
-        }
-      } catch (err) {
-        if (force && mountedRef.current) {
-          setUpdateStatus({
-            kind: "err",
-            text: `✗ Could not check updates: ${err instanceof Error ? err.message : "unknown error"}`,
-          });
-        }
-      } finally {
-        if (mountedRef.current) setCheckingUpdates(false);
-      }
-    },
-    [api],
-  );
+    setArcadeAdmin((prev) => prev || initialIsArcadeAdmin);
+  }, [initialIsArcadeAdmin]);
 
   const loadOverview = useCallback(
     async (silent: boolean) => {
@@ -210,11 +226,21 @@ export function AdminView({
         const data = await api.getAdminOverview();
         if (!mountedRef.current) return;
 
-        setGlobalAdmin(Boolean(data.is_global_admin));
+        setArcadeAdmin(Boolean(data.is_arcade_admin));
         setServerVersion(data.server_version || "");
         setDesiredDaemonVersion(data.desired_daemon_version || "");
-        setCanSelfUpdate(Boolean(data.can_self_update));
+        setPublicURL(trimTrailingSlash(data.public_url || ""));
         setUsers(data.recent_users || []);
+
+        if (data.arcade) {
+          setArcade(data.arcade);
+          setSettingsDraft((prev) =>
+            prev && prev.dirty ? prev : draftFromArcade(data.arcade),
+          );
+          if (data.arcade.name) {
+            onArcadeUpdated?.(data.arcade.name);
+          }
+        }
 
         const nextCabs = data.cabs || [];
         setCabs(nextCabs);
@@ -230,20 +256,19 @@ export function AdminView({
         });
 
         setLastUpdated(`Updated ${formatUpdatedClock(new Date())} · auto-refreshes every 5s`);
-
-        if (!versionCheckedRef.current) {
-          versionCheckedRef.current = true;
-          void checkServerVersion(false);
-        }
       } catch (err) {
         if (!silent && mountedRef.current) {
-          onAlert(err instanceof Error ? `Failed to load admin overview: ${err.message}` : "Failed to load admin overview.");
+          onAlert(
+            err instanceof Error
+              ? `Failed to load admin overview: ${err.message}`
+              : "Failed to load admin overview.",
+          );
         }
       } finally {
         if (!silent && mountedRef.current) setRefreshing(false);
       }
     },
-    [api, checkServerVersion, onAlert],
+    [api, onAlert, onArcadeUpdated],
   );
 
   useEffect(() => {
@@ -256,36 +281,27 @@ export function AdminView({
     return () => window.clearInterval(timer);
   }, [loadOverview]);
 
+  const effectivePublicURL = trimTrailingSlash(publicURL || baseUrl || window.location.origin);
+  const shareablePlayerURL = `${effectivePublicURL}/${encodeURIComponent(slug)}`;
+  const installCommand = `irm https://raw.githubusercontent.com/${githubRepo || "kevinmost/stream-cab"}/main/scripts/install-daemon.ps1 | iex`;
+  const callbackURL = arcade?.callback_url || `${effectivePublicURL}/auth/google/callback`;
+
+  const flashCopy = async (text: string, setFlag: (v: boolean) => void) => {
+    if (!text) return;
+    if (await copyToClipboard(text)) {
+      setFlag(true);
+      window.setTimeout(() => {
+        if (mountedRef.current) setFlag(false);
+      }, 1500);
+    }
+  };
+
   const revealToken = (token: string) => {
     setRevealedToken(token);
     setTokenCopied(false);
     window.requestAnimationFrame(() => {
       tokenCardRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
     });
-  };
-
-  const handleCopyToken = async () => {
-    if (!revealedToken) return;
-    const ok = await copyToClipboard(revealedToken);
-    if (ok) {
-      setTokenCopied(true);
-      window.setTimeout(() => {
-        if (mountedRef.current) setTokenCopied(false);
-      }, 1500);
-    }
-  };
-
-  const shareablePlayerURL = meta.mode === "admin" ? playerArcadeURL(meta) || meta.api_base : "";
-
-  const handleCopyPlayerLink = async () => {
-    if (!shareablePlayerURL) return;
-    const ok = await copyToClipboard(shareablePlayerURL);
-    if (ok) {
-      setPlayerLinkCopied(true);
-      window.setTimeout(() => {
-        if (mountedRef.current) setPlayerLinkCopied(false);
-      }, 1500);
-    }
   };
 
   const handleCopyUserEmail = async (email: string) => {
@@ -301,37 +317,187 @@ export function AdminView({
     }
   };
 
-  const handleTriggerServerUpdate = async () => {
-    if (!latestVersion) return;
+  const updateSettingsField = (
+    field: keyof Omit<ArcadeSettingsDraft, "dirty">,
+    value: string,
+  ) => {
+    setSettingsDraft((prev) => {
+      const base = prev || (arcade ? draftFromArcade(arcade) : null);
+      if (!base) return prev;
+      return {
+        ...base,
+        [field]: value,
+        dirty: true,
+      };
+    });
+  };
+
+  const handleSaveSettings = async () => {
+    if (!settingsDraft) return;
+    setSettingsStatus(null);
+    const cleanName = settingsDraft.name.trim();
+    if (!cleanName) {
+      setSettingsStatus({ kind: "err", text: "Arcade name cannot be empty." });
+      return;
+    }
+    setSavingSettings(true);
+    try {
+      const adminEmails = parseEmailLines(settingsDraft.adminText);
+      const res = await api.updateSettings({
+        name: cleanName,
+        admin_emails: adminEmails,
+        timezone: settingsDraft.timezone,
+        title_prefix: settingsDraft.titlePrefix.trim() || "Cab Replay",
+      });
+      if (!mountedRef.current) return;
+      const updated = res.arcade;
+      setArcade(updated);
+      setSettingsDraft(draftFromArcade(updated));
+      onArcadeUpdated?.(updated.name);
+      setSettingsStatus({ kind: "ok", text: "✓ Arcade settings saved." });
+    } catch (err) {
+      if (mountedRef.current) {
+        setSettingsStatus({
+          kind: "err",
+          text: `✗ ${err instanceof Error ? err.message : "Failed to save arcade settings."}`,
+        });
+      }
+    } finally {
+      if (mountedRef.current) setSavingSettings(false);
+    }
+  };
+
+  const readOAuthFile = (file: File) => {
+    setOAuthStatus(null);
+    const reader = new FileReader();
+    reader.onload = () => {
+      const content = String(reader.result || "");
+      const detectedID = extractClientIDFromJSON(content);
+      if (!detectedID) {
+        setOAuthStatus({
+          kind: "err",
+          text: "Could not find client_id inside that JSON file. Upload the OAuth Web Client JSON downloaded from Google Cloud.",
+        });
+        return;
+      }
+      setOAuthJSON(content);
+      setOAuthFileName(file.name);
+      setOAuthClientID(detectedID);
+      setOAuthClientSecret("");
+      setOAuthStatus({
+        kind: "pending",
+        text: `Loaded ${file.name} (${detectedID}). Click Save Custom OAuth to apply.`,
+      });
+    };
+    reader.onerror = () => {
+      setOAuthStatus({ kind: "err", text: "Failed to read that JSON file." });
+    };
+    reader.readAsText(file);
+  };
+
+  const handleOAuthDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setOAuthDragActive(false);
+    const file = e.dataTransfer.files?.[0];
+    if (file) readOAuthFile(file);
+  };
+
+  const handleOAuthFileInput = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) readOAuthFile(file);
+    e.target.value = "";
+  };
+
+  const handleSaveCustomOAuth = async () => {
+    if (!arcade) return;
+    setOAuthStatus(null);
+
+    const hasJSON = oauthJSON.trim() !== "";
+    const hasPair = oauthClientID.trim() !== "" && oauthClientSecret.trim() !== "";
+    if (!hasJSON && !hasPair) {
+      setOAuthStatus({
+        kind: "err",
+        text: "Drop a client_secret_*.json file or enter both Client ID and Client Secret.",
+      });
+      return;
+    }
+
+    const activeDraft = settingsDraft || draftFromArcade(arcade);
+    setSavingOAuth(true);
+    try {
+      const res = await api.updateSettings({
+        name: activeDraft.name.trim() || arcade.name,
+        admin_emails: parseEmailLines(activeDraft.adminText),
+        timezone: activeDraft.timezone || arcade.timezone,
+        title_prefix: activeDraft.titlePrefix.trim() || arcade.title_prefix || "Cab Replay",
+        ...(hasJSON
+          ? { oauth_json: oauthJSON }
+          : {
+              oauth_client_id: oauthClientID.trim(),
+              oauth_client_secret: oauthClientSecret.trim(),
+            }),
+      });
+      if (!mountedRef.current) return;
+      setArcade(res.arcade);
+      setOAuthJSON("");
+      setOAuthFileName("");
+      setOAuthClientID("");
+      setOAuthClientSecret("");
+      setOAuthStatus({
+        kind: "ok",
+        text: "✓ Custom YouTube OAuth client saved (encrypted at rest). Players will reconnect on their next upload.",
+      });
+    } catch (err) {
+      if (mountedRef.current) {
+        setOAuthStatus({
+          kind: "err",
+          text: `✗ ${err instanceof Error ? err.message : "Failed to save custom OAuth client."}`,
+        });
+      }
+    } finally {
+      if (mountedRef.current) setSavingOAuth(false);
+    }
+  };
+
+  const handleResetOAuth = async () => {
+    if (!arcade) return;
     if (
       !window.confirm(
-        `Update Cloud Run server from ${serverVersion || "current"} to ${latestVersion}? Connected cab daemons will automatically sync to ${latestVersion} after the new revision is live.`,
+        "Reset this arcade back to the shared instance YouTube OAuth client? Custom credentials will be removed.",
       )
     ) {
       return;
     }
-    setUpdatingServer(true);
-    setUpdateStatus({ kind: "pending", text: `Rolling Cloud Run to ${latestVersion}…` });
+    const activeDraft = settingsDraft || draftFromArcade(arcade);
+    setOAuthStatus(null);
+    setSavingOAuth(true);
     try {
-      const data = await api.triggerServerUpdate(latestVersion);
+      const res = await api.updateSettings({
+        name: activeDraft.name.trim() || arcade.name,
+        admin_emails: parseEmailLines(activeDraft.adminText),
+        timezone: activeDraft.timezone || arcade.timezone,
+        title_prefix: activeDraft.titlePrefix.trim() || arcade.title_prefix || "Cab Replay",
+        clear_custom_oauth: true,
+      });
       if (!mountedRef.current) return;
-      if (!data.updated) {
-        setUpdateStatus({ kind: "ok", text: `✓ Already running ${data.to_version || latestVersion}.` });
-      } else {
-        setUpdateStatus({
-          kind: "ok",
-          text: `✓ Rollout started for ${data.to_version}. Refresh in ~30 seconds; cab daemons will sync automatically once it is live.`,
-        });
-      }
+      setArcade(res.arcade);
+      setOAuthJSON("");
+      setOAuthFileName("");
+      setOAuthClientID("");
+      setOAuthClientSecret("");
+      setOAuthStatus({
+        kind: "ok",
+        text: "✓ Reset to shared instance YouTube OAuth client.",
+      });
     } catch (err) {
       if (mountedRef.current) {
-        setUpdateStatus({
+        setOAuthStatus({
           kind: "err",
-          text: `✗ Update failed: ${err instanceof Error ? err.message : "unknown error"}`,
+          text: `✗ ${err instanceof Error ? err.message : "Failed to reset OAuth client."}`,
         });
       }
     } finally {
-      if (mountedRef.current) setUpdatingServer(false);
+      if (mountedRef.current) setSavingOAuth(false);
     }
   };
 
@@ -349,7 +515,8 @@ export function AdminView({
       if (!mountedRef.current) return;
       setNewCabID("");
       setNewCabName("");
-      if (data.cab_token) revealToken(data.cab_token);
+      const token = data.cab_token || data.daemon_token || "";
+      if (token) revealToken(token);
       await loadOverview(true);
       onCabsChanged?.();
     } catch (err) {
@@ -361,7 +528,12 @@ export function AdminView({
     }
   };
 
-  const updateDraftField = (cabID: string, cab: AdminCabSummary, field: keyof Omit<CabDraft, "dirty">, value: string) => {
+  const updateDraftField = (
+    cabID: string,
+    cab: AdminCabSummary,
+    field: keyof Omit<CabDraft, "dirty">,
+    value: string,
+  ) => {
     setDrafts((prev) => {
       const base = prev[cabID] || draftFromCab(cab);
       return {
@@ -398,9 +570,7 @@ export function AdminView({
           dirty: false,
         },
       }));
-      setCabs((prev) =>
-        prev.map((c) => (c.id === cab.id ? { ...c, ...payload } : c)),
-      );
+      setCabs((prev) => prev.map((c) => (c.id === cab.id ? { ...c, ...payload } : c)));
       setSavingCabs((prev) => ({ ...prev, [cab.id]: "saved" }));
       onCabsChanged?.();
     } catch (err) {
@@ -432,8 +602,9 @@ export function AdminView({
     try {
       const data = await api.rotateCabToken(cab.id);
       if (!mountedRef.current) return;
-      if (data.cab_token) {
-        revealToken(data.cab_token);
+      const token = data.cab_token || data.daemon_token || "";
+      if (token) {
+        revealToken(token);
       } else {
         onAlert("Failed to rotate token.");
       }
@@ -561,24 +732,11 @@ export function AdminView({
     }
   };
 
-  const versionSummaryParts = [`Running ${serverVersion || "unknown"}`];
-  if (latestVersion) {
-    versionSummaryParts.push(
-      latestVersion === serverVersion ? "up to date" : `latest release: ${latestVersion}`,
-    );
-  }
-  if (desiredDaemonVersion) {
-    versionSummaryParts.push(`daemons sync to ${desiredDaemonVersion}`);
-  }
-  const showUpdateButton = Boolean(
-    canSelfUpdate && (updateAvailable || (latestVersion && latestVersion !== serverVersion)),
-  );
-
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-lg font-semibold text-ink">Cab Management</h2>
+          <h2 className="text-lg font-semibold text-ink">Arcade Management</h2>
           <p className="text-xs text-muted">{lastUpdated}</p>
         </div>
         <button
@@ -594,75 +752,320 @@ export function AdminView({
         </button>
       </div>
 
-      {/* Shareable Player Link card (federated admin mode) */}
-      {meta.mode === "admin" && shareablePlayerURL ? (
-        <div className="rounded-2xl border border-border bg-surface p-4 shadow-md shadow-black/20">
-          <div className="flex items-center justify-between gap-3">
-            <div className="text-sm font-semibold text-ink">Player Link</div>
+      {/* Player Link card */}
+      <div className="rounded-2xl border border-border bg-surface p-4 shadow-md shadow-black/20">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-sm font-semibold text-ink">Player Link</div>
+          <div className="flex items-center gap-2">
+            <a
+              href={`/${encodeURIComponent(slug)}`}
+              className="rounded-lg border border-border bg-bg px-3 py-1 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink"
+            >
+              Open Player View
+            </a>
             <button
               type="button"
-              onClick={() => void handleCopyPlayerLink()}
+              onClick={() => void flashCopy(shareablePlayerURL, setPlayerLinkCopied)}
               className="rounded-lg border border-border-strong bg-elevated px-3 py-1 text-xs font-medium text-ink transition hover:bg-border"
             >
               {playerLinkCopied ? "Copied ✓" : "Copy Link"}
             </button>
           </div>
-          <p className="mt-1 text-xs text-muted">
-            Share this unlisted link with players so they can preview &amp; upload their replays.
-          </p>
-          <a
-            href={shareablePlayerURL}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="mt-2.5 block break-all rounded-xl border border-border bg-bg px-3 py-2 font-mono text-xs text-indigo-300 transition hover:border-border-strong hover:text-indigo-200"
-          >
-            {shareablePlayerURL}
-          </a>
-          {meta.api_base && meta.api_base !== shareablePlayerURL ? (
-            <div className="mt-2 break-all text-[11px] text-subtle">
-              Cloud Run backend: <span className="font-mono">{meta.api_base}</span>
-            </div>
-          ) : null}
         </div>
-      ) : null}
+        <p className="mt-1 text-xs text-muted">
+          Share this unlisted link with players so they can preview &amp; upload their replays.
+        </p>
+        <a
+          href={shareablePlayerURL}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="mt-2.5 block break-all rounded-xl border border-border bg-bg px-3 py-2 font-mono text-xs text-indigo-300 transition hover:border-border-strong hover:text-indigo-200"
+        >
+          {shareablePlayerURL}
+        </a>
+      </div>
 
-      {/* Server Version card */}
-      <div className="rounded-2xl border border-border bg-surface p-4 shadow-md shadow-black/20">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="min-w-0">
-            <div className="text-sm font-semibold text-ink">Server Version</div>
-            <div className="mt-0.5 text-xs text-muted">{versionSummaryParts.join(" · ")}</div>
+      {/* Compact Server & Target Daemon Version card */}
+      <div className="grid grid-cols-1 gap-3 rounded-2xl border border-border bg-surface p-4 shadow-md shadow-black/20 sm:grid-cols-2">
+        <div>
+          <div className="text-[11px] font-medium uppercase tracking-wide text-subtle">
+            Server Version
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              disabled={checkingUpdates}
-              onClick={() => void checkServerVersion(true)}
-              className="rounded-xl border border-border-strong bg-elevated px-3 py-1.5 text-xs font-semibold text-ink transition hover:bg-border disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {checkingUpdates ? "Checking…" : "Check for Updates"}
-            </button>
-            {showUpdateButton ? (
-              <button
-                type="button"
-                disabled={updatingServer}
-                onClick={() => void handleTriggerServerUpdate()}
-                className="rounded-xl bg-accent px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {updatingServer ? "Updating…" : `Update Server to ${latestVersion}`}
-              </button>
+          <div className="mt-0.5 font-mono text-sm font-semibold text-ink">
+            {serverVersion || "unknown"}
+          </div>
+        </div>
+        <div>
+          <div className="text-[11px] font-medium uppercase tracking-wide text-subtle">
+            Target Daemon Version
+          </div>
+          <div className="mt-0.5 font-mono text-sm font-semibold text-ink">
+            {desiredDaemonVersion || serverVersion || "latest"}
+          </div>
+        </div>
+      </div>
+
+      {/* Arcade Settings (arcade admin / super-admin only) */}
+      {arcadeAdmin && arcade && settingsDraft ? (
+        <section className="space-y-4 rounded-2xl border border-border bg-surface p-4 shadow-md shadow-black/20 sm:p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-ink">Arcade Settings</h3>
+              <p className="mt-0.5 text-xs text-muted">
+                Configure display name, arcade-level admins, timezone, and YouTube title prefix.
+              </p>
+            </div>
+            {settingsDraft.dirty ? (
+              <span className="rounded-full border border-warn/35 bg-warn/12 px-2 py-0.5 text-[11px] font-medium text-amber-200">
+                Unsaved changes
+              </span>
             ) : null}
           </div>
-        </div>
-        {updateStatus ? (
-          <div
-            role="status"
-            className={`mt-3 rounded-xl border px-3 py-2 text-xs ${resultBannerClass(updateStatus.kind)}`}
-          >
-            {updateStatus.text}
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <label className="block space-y-1">
+              <span className="text-xs font-medium text-muted">Arcade Name</span>
+              <input
+                type="text"
+                maxLength={80}
+                value={settingsDraft.name}
+                onChange={(e) => updateSettingsField("name", e.target.value)}
+                className="w-full rounded-xl border border-border bg-bg px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
+              />
+            </label>
+
+            <label className="block space-y-1">
+              <span className="text-xs font-medium text-muted">Replay Title Prefix</span>
+              <input
+                type="text"
+                maxLength={60}
+                value={settingsDraft.titlePrefix}
+                onChange={(e) => updateSettingsField("titlePrefix", e.target.value)}
+                placeholder="Cab Replay"
+                className="w-full rounded-xl border border-border bg-bg px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
+              />
+            </label>
           </div>
-        ) : null}
-      </div>
+
+          <label className="block space-y-1">
+            <span className="text-xs font-medium text-muted">Timezone</span>
+            <select
+              value={settingsDraft.timezone}
+              onChange={(e) => updateSettingsField("timezone", e.target.value)}
+              className="w-full rounded-xl border border-border bg-bg px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
+            >
+              {timezoneOptions.map((tz) => (
+                <option key={tz.value} value={tz.value}>
+                  {tz.label}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="block space-y-1">
+            <span className="text-xs font-medium text-muted">
+              Admin Google Emails (one per line or comma-separated)
+            </span>
+            <textarea
+              rows={2}
+              value={settingsDraft.adminText}
+              onChange={(e) => updateSettingsField("adminText", e.target.value)}
+              className="w-full rounded-xl border border-border bg-bg px-3 py-2 font-mono text-xs text-ink focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
+            />
+            {arcade.owner_emails?.length ? (
+              <span className="block text-[11px] text-subtle">
+                Owners: {arcade.owner_emails.join(", ")}
+              </span>
+            ) : null}
+          </label>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              disabled={savingSettings}
+              onClick={() => void handleSaveSettings()}
+              className="rounded-xl bg-accent px-4 py-2 text-xs font-semibold text-white transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {savingSettings ? "Saving…" : "Save Arcade Settings"}
+            </button>
+          </div>
+
+          {settingsStatus ? (
+            <div
+              role="status"
+              className={`rounded-xl border px-3 py-2 text-xs ${resultBannerClass(settingsStatus.kind)}`}
+            >
+              {settingsStatus.text}
+            </div>
+          ) : null}
+
+          {/* Collapsible Optional Custom YouTube OAuth Client */}
+          <details className="group overflow-hidden rounded-xl border border-border bg-bg/50">
+            <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-4 py-3 text-xs font-semibold text-muted transition hover:text-ink">
+              <div className="flex flex-wrap items-center gap-2">
+                <span>Custom YouTube OAuth Client (Optional — High-Volume Arcades)</span>
+                {arcade.has_custom_oauth ? (
+                  <span className="rounded-full border border-ok/35 bg-ok/15 px-2 py-0.5 text-[10px] font-medium text-emerald-200">
+                    Custom Active
+                  </span>
+                ) : (
+                  <span className="rounded-full border border-border-strong bg-elevated px-2 py-0.5 text-[10px] font-medium text-muted">
+                    Shared Default
+                  </span>
+                )}
+              </div>
+              <span className="text-subtle transition group-open:rotate-180">▾</span>
+            </summary>
+
+            <div className="space-y-4 border-t border-border px-4 py-4">
+              <p className="text-xs leading-relaxed text-muted">
+                By default, this arcade uses the shared instance YouTube OAuth client with zero
+                setup required. High-volume arcades can optionally attach their own Google Cloud
+                OAuth Web Client for dedicated YouTube Data API upload quota.
+              </p>
+
+              {arcade.has_custom_oauth && arcade.oauth_client_id ? (
+                <div className="rounded-xl border border-ok/30 bg-ok/10 px-3 py-2 text-xs text-emerald-200">
+                  Active custom client ID:{" "}
+                  <code className="break-all font-mono">{arcade.oauth_client_id}</code>
+                </div>
+              ) : null}
+
+              <div className="space-y-1.5">
+                <div className="text-xs font-medium text-muted">Authorized Redirect URI</div>
+                <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border bg-surface px-3 py-2">
+                  <code className="min-w-0 flex-1 break-all font-mono text-xs text-ink">
+                    {callbackURL}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => void flashCopy(callbackURL, setRedirectCopied)}
+                    className="shrink-0 rounded-lg border border-border-strong bg-elevated px-2.5 py-1 text-[11px] font-medium text-ink transition hover:bg-border"
+                  >
+                    {redirectCopied ? "Copied ✓" : "Copy URI"}
+                  </button>
+                </div>
+              </div>
+
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setOAuthDragActive(true);
+                }}
+                onDragLeave={() => setOAuthDragActive(false)}
+                onDrop={handleOAuthDrop}
+                className={`rounded-xl border border-dashed px-4 py-4 text-center transition ${
+                  oauthDragActive
+                    ? "border-accent bg-accent/10"
+                    : "border-border-strong bg-surface/60"
+                }`}
+              >
+                <input
+                  ref={oauthFileInputRef}
+                  type="file"
+                  accept="application/json,.json"
+                  onChange={handleOAuthFileInput}
+                  className="hidden"
+                />
+                <p className="text-xs text-muted">
+                  Drag and drop your{" "}
+                  <code className="rounded bg-bg px-1 py-0.5 font-mono text-[11px] text-ink">
+                    client_secret_*.json
+                  </code>{" "}
+                  file here, or{" "}
+                  <button
+                    type="button"
+                    onClick={() => oauthFileInputRef.current?.click()}
+                    className="font-semibold text-indigo-300 hover:text-indigo-200 hover:underline"
+                  >
+                    browse
+                  </button>
+                </p>
+                {oauthFileName ? (
+                  <div className="mt-2 inline-flex items-center gap-2 rounded-lg border border-indigo-400/35 bg-indigo-500/15 px-2.5 py-1 text-[11px] text-indigo-200">
+                    <span className="font-mono">{oauthFileName}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOAuthJSON("");
+                        setOAuthFileName("");
+                        setOAuthClientID("");
+                      }}
+                      className="text-indigo-200/80 hover:text-white"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="block space-y-1">
+                  <span className="text-xs font-medium text-muted">Or Client ID</span>
+                  <input
+                    type="text"
+                    value={oauthClientID}
+                    onChange={(e) => {
+                      setOAuthJSON("");
+                      setOAuthFileName("");
+                      setOAuthClientID(e.target.value);
+                    }}
+                    placeholder="123456.apps.googleusercontent.com"
+                    autoComplete="off"
+                    className="w-full rounded-xl border border-border bg-surface px-3 py-2 font-mono text-xs text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
+                  />
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-xs font-medium text-muted">Client Secret</span>
+                  <input
+                    type="password"
+                    value={oauthClientSecret}
+                    onChange={(e) => {
+                      setOAuthJSON("");
+                      setOAuthFileName("");
+                      setOAuthClientSecret(e.target.value);
+                    }}
+                    placeholder={oauthJSON ? "Loaded from JSON file" : "GOCSPX-..."}
+                    autoComplete="off"
+                    className="w-full rounded-xl border border-border bg-surface px-3 py-2 font-mono text-xs text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
+                  />
+                </label>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={savingOAuth}
+                  onClick={() => void handleSaveCustomOAuth()}
+                  className="rounded-xl bg-accent px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {savingOAuth ? "Saving…" : "Save Custom OAuth"}
+                </button>
+                {arcade.has_custom_oauth ? (
+                  <button
+                    type="button"
+                    disabled={savingOAuth}
+                    onClick={() => void handleResetOAuth()}
+                    className="rounded-xl border border-danger/40 bg-danger/15 px-3.5 py-1.5 text-xs font-semibold text-red-200 transition hover:bg-danger/25 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    Reset to Shared OAuth
+                  </button>
+                ) : null}
+              </div>
+
+              {oauthStatus ? (
+                <div
+                  role="status"
+                  className={`rounded-xl border px-3 py-2 text-xs ${resultBannerClass(oauthStatus.kind)}`}
+                >
+                  {oauthStatus.text}
+                </div>
+              ) : null}
+            </div>
+          </details>
+        </section>
+      ) : null}
 
       {/* One-time daemon token reveal */}
       {revealedToken ? (
@@ -687,14 +1090,18 @@ export function AdminView({
             <code className="rounded bg-black/30 px-1.5 py-0.5 font-mono text-[11px]">
               stream-cab-daemon.exe setup
             </code>{" "}
-            on the Windows OBS PC. It will not be shown again.
+            on the Windows OBS PC (Server URL:{" "}
+            <code className="rounded bg-black/30 px-1 py-0.5 font-mono text-[11px]">
+              {effectivePublicURL}
+            </code>
+            ). It will not be shown again.
           </p>
           <code className="mt-2.5 block break-all rounded-xl border border-warn/30 bg-bg/80 px-3 py-2 font-mono text-xs text-amber-100">
             {revealedToken}
           </code>
           <button
             type="button"
-            onClick={() => void handleCopyToken()}
+            onClick={() => void flashCopy(revealedToken, setTokenCopied)}
             className="mt-3 rounded-xl border border-warn/35 bg-elevated px-3.5 py-1.5 text-xs font-semibold text-ink transition hover:bg-border"
           >
             {tokenCopied ? "Copied ✓" : "Copy Token"}
@@ -702,8 +1109,48 @@ export function AdminView({
         </div>
       ) : null}
 
-      {/* Add New Cab (global admin only) */}
-      {globalAdmin ? (
+      {/* Windows Cab Daemon Installer card */}
+      <div className="rounded-2xl border border-border bg-surface p-4 shadow-md shadow-black/20">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-semibold text-ink">Windows Cab Daemon Setup</h3>
+            <p className="mt-0.5 text-xs text-muted">
+              Run in PowerShell on each cabinet&apos;s Windows OBS PC to install and connect the
+              daemon.
+            </p>
+          </div>
+        </div>
+        <div className="mt-3 space-y-2.5">
+          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border bg-bg px-3 py-2">
+            <code className="min-w-0 flex-1 break-all font-mono text-xs text-ink">
+              {installCommand}
+            </code>
+            <button
+              type="button"
+              onClick={() => void flashCopy(installCommand, setInstallCmdCopied)}
+              className="shrink-0 rounded-lg border border-border-strong bg-elevated px-2.5 py-1 text-[11px] font-medium text-ink transition hover:bg-border"
+            >
+              {installCmdCopied ? "Copied ✓" : "Copy Command"}
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
+            <span>Server URL when prompted:</span>
+            <code className="rounded bg-bg px-1.5 py-0.5 font-mono text-ink">
+              {effectivePublicURL}
+            </code>
+            <button
+              type="button"
+              onClick={() => void flashCopy(effectivePublicURL, setServerURLCopied)}
+              className="rounded-md border border-border bg-elevated px-2 py-0.5 text-[11px] font-medium text-ink transition hover:bg-border"
+            >
+              {serverURLCopied ? "Copied ✓" : "Copy"}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Add New Cab (arcade admin only) */}
+      {arcadeAdmin ? (
         <div className="rounded-2xl border border-border bg-surface p-4 shadow-md shadow-black/20">
           <h3 className="text-sm font-semibold text-ink">Add New Cab</h3>
           <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
@@ -964,11 +1411,12 @@ export function AdminView({
       <div className="rounded-2xl border border-border bg-surface p-4 shadow-md shadow-black/20">
         <h3 className="text-sm font-semibold text-ink">Recently Signed-In Users</h3>
         <p className="mt-1 text-xs text-muted">
-          Players who signed in appear here so you can easily copy their Google email into a cab allowlist.
+          Players associated with this arcade appear here so you can easily copy their Google email
+          into a cab allowlist.
         </p>
 
         {users.length === 0 ? (
-          <div className="mt-3 text-xs text-subtle">No users have signed in yet.</div>
+          <div className="mt-3 text-xs text-subtle">No users found for this arcade yet.</div>
         ) : (
           <div className="mt-3 divide-y divide-border">
             {users.map((u) => (
@@ -978,9 +1426,7 @@ export function AdminView({
               >
                 <div className="min-w-0">
                   <span className="break-all font-mono text-xs text-ink">{u.email}</span>
-                  {u.name ? (
-                    <span className="ml-2 text-xs text-muted">({u.name})</span>
-                  ) : null}
+                  {u.name ? <span className="ml-2 text-xs text-muted">({u.name})</span> : null}
                 </div>
                 <button
                   type="button"

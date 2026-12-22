@@ -2,14 +2,13 @@ package cloudserver
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"mime/multipart"
 	"net/http"
-	"net/http/cookiejar"
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,7 +24,7 @@ type adminTestHarness struct {
 	googleSrv *httptest.Server
 }
 
-func newAdminTestHarness(t *testing.T) *adminTestHarness {
+func newAdminTestHarness(t *testing.T, extraCfg func(*Config)) *adminTestHarness {
 	t.Helper()
 	dir := t.TempDir()
 
@@ -42,9 +41,13 @@ func newAdminTestHarness(t *testing.T) *adminTestHarness {
 			})
 		case "/userinfo":
 			users := map[string]map[string]any{
-				"Bearer tok-global":   {"sub": "sub-global", "email": "global@example.com", "name": "Global Admin"},
+				"Bearer tok-super":    {"sub": "sub-super", "email": "super@example.com", "name": "Super Admin"},
+				"Bearer tok-creator":  {"sub": "sub-creator", "email": "creator@example.com", "name": "Creator"},
+				"Bearer tok-admin-a":  {"sub": "sub-admin-a", "email": "admina@example.com", "name": "Admin A"},
+				"Bearer tok-admin-b":  {"sub": "sub-admin-b", "email": "adminb@example.com", "name": "Admin B"},
 				"Bearer tok-cabadmin": {"sub": "sub-cabadmin", "email": "cabadmin@example.com", "name": "Cab Admin"},
-				"Bearer tok-player":   {"sub": "sub-player", "email": "player@example.com", "name": "Regular Player"},
+				"Bearer tok-player-a": {"sub": "sub-player-a", "email": "playera@example.com", "name": "Player A"},
+				"Bearer tok-player-b": {"sub": "sub-player-b", "email": "playerb@example.com", "name": "Player B"},
 			}
 			u, ok := users[r.Header.Get("Authorization")]
 			if !ok {
@@ -89,14 +92,19 @@ func newAdminTestHarness(t *testing.T) *adminTestHarness {
 		UserInfoURL:  googleSrv.URL + "/userinfo",
 	}
 
-	cloudSrv := New(st, blobs, googleClient, Config{
-		GlobalAdmins:  []string{"global@example.com"},
+	cfg := Config{
+		SuperAdmins:   []string{"super@example.com"},
+		PublicBaseURL: "http://cloud.local",
 		SessionTTL:    24 * time.Hour,
 		ReplayMaxAge:  48 * time.Hour,
 		IdlePollSec:   15,
 		ActivePollSec: 2,
 		ActiveWindow:  5 * time.Minute,
-	})
+	}
+	if extraCfg != nil {
+		extraCfg(&cfg)
+	}
+	cloudSrv := New(st, blobs, googleClient, cfg)
 	httpSrv := httptest.NewServer(cloudSrv)
 	t.Cleanup(httpSrv.Close)
 
@@ -110,25 +118,32 @@ func newAdminTestHarness(t *testing.T) *adminTestHarness {
 
 func (h *adminTestHarness) loginAs(code string) *http.Client {
 	h.t.Helper()
-	jar, _ := cookiejar.New(nil)
-	cl := &http.Client{
-		Jar: jar,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-	lr, err := cl.Get(h.server.URL + "/auth/google/login")
-	if err != nil {
-		h.t.Fatalf("login %s: %v", code, err)
-	}
-	_ = lr.Body.Close()
-	loc, _ := lr.Location()
-	cb, err := cl.Get(h.server.URL + "/auth/google/callback?code=" + code + "&state=" + loc.Query().Get("state"))
-	if err != nil {
-		h.t.Fatalf("callback %s: %v", code, err)
-	}
-	_ = cb.Body.Close()
+	cl, _ := loginClient(h.t, h.server.URL, code, "")
 	return cl
+}
+
+func (h *adminTestHarness) createArcade(cl *http.Client, body string) int {
+	h.t.Helper()
+	resp, err := cl.Post(h.server.URL+"/api/platform/arcades", "application/json", bytes.NewBufferString(body))
+	if err != nil {
+		h.t.Fatalf("create arcade: %v", err)
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode
+}
+
+func (h *adminTestHarness) createCab(cl *http.Client, slug, body string) (int, string) {
+	h.t.Helper()
+	resp, err := cl.Post(h.server.URL+"/api/arcades/"+slug+"/admin/cabs", "application/json", bytes.NewBufferString(body))
+	if err != nil {
+		h.t.Fatalf("create cab: %v", err)
+	}
+	var out struct {
+		CabToken string `json:"cab_token"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	_ = resp.Body.Close()
+	return resp.StatusCode, out.CabToken
 }
 
 func (h *adminTestHarness) daemonHeartbeat(token string, body map[string]any) (*http.Response, map[string]any) {
@@ -174,16 +189,17 @@ func (h *adminTestHarness) daemonUploadReplay(token, replayID string, recordedAt
 }
 
 type overviewPayload struct {
-	IsGlobalAdmin bool              `json:"is_global_admin"`
+	Arcade        adminArcadeView   `json:"arcade"`
+	IsArcadeAdmin bool              `json:"is_arcade_admin"`
 	Cabs          []adminCabView    `json:"cabs"`
 	RecentUsers   []cloudstore.User `json:"recent_users"`
 }
 
-func (h *adminTestHarness) getOverview(cl *http.Client) (int, overviewPayload) {
+func (h *adminTestHarness) getOverview(cl *http.Client, slug string) (int, overviewPayload) {
 	h.t.Helper()
-	resp, err := cl.Get(h.server.URL + "/api/admin/overview")
+	resp, err := cl.Get(h.server.URL + "/api/arcades/" + slug + "/admin/overview")
 	if err != nil {
-		h.t.Fatalf("GET /api/admin/overview: %v", err)
+		h.t.Fatalf("GET overview: %v", err)
 	}
 	defer resp.Body.Close()
 	var out overviewPayload
@@ -191,425 +207,314 @@ func (h *adminTestHarness) getOverview(cl *http.Client) (int, overviewPayload) {
 	return resp.StatusCode, out
 }
 
-func TestAdminOverviewLiveHealthAndActivityTouch(t *testing.T) {
-	h := newAdminTestHarness(t)
-	globalClient := h.loginAs("global")
-	cabAdminClient := h.loginAs("cabadmin")
-	playerClient := h.loginAs("player")
+func TestApprovedCreatorsAndArcadeLifecycle(t *testing.T) {
+	h := newAdminTestHarness(t, nil)
+	superCl := h.loginAs("super")
+	creatorCl := h.loginAs("creator")
+	playerCl := h.loginAs("player-a")
 
-	// Global admin creates a cab with cabadmin@example.com as cab admin.
-	createBody := `{"id":"club-cab-live","name":"Club Live Cab","allowed_emails":["player@example.com"],"admin_emails":["cabadmin@example.com"]}`
-	resp, err := globalClient.Post(h.server.URL+"/api/admin/cabs", "application/json", bytes.NewBufferString(createBody))
-	if err != nil || resp.StatusCode != http.StatusCreated {
-		t.Fatalf("create cab failed: status=%v err=%v", resp.StatusCode, err)
+	// Unapproved creator cannot create arcades and does not see super-admin fields.
+	meResp, _ := creatorCl.Get(h.server.URL + "/api/platform/me")
+	var meBefore map[string]any
+	_ = json.NewDecoder(meResp.Body).Decode(&meBefore)
+	_ = meResp.Body.Close()
+	if meBefore["can_create_arcade"] != false || meBefore["is_super_admin"] != false {
+		t.Fatalf("unexpected creator platform/me: %+v", meBefore)
 	}
-	var created struct {
-		CabToken string `json:"cab_token"`
+	if _, hasApproved := meBefore["approved_creators"]; hasApproved {
+		t.Fatal("non-super must not receive approved_creators")
 	}
-	_ = json.NewDecoder(resp.Body).Decode(&created)
-	_ = resp.Body.Close()
+	if code := h.createArcade(creatorCl, `{"name":"Blocked Arc","slug":"blocked-arc"}`); code != http.StatusForbidden {
+		t.Fatalf("unapproved create arcade status = %d, want 403", code)
+	}
+
+	// Non-super cannot update approved creators list.
+	badApprove, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/platform/approved-creators",
+		bytes.NewBufferString(`{"emails":["creator@example.com"]}`))
+	badApproveResp, _ := creatorCl.Do(badApprove)
+	_ = badApproveResp.Body.Close()
+	if badApproveResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("non-super PUT approved-creators = %d, want 403", badApproveResp.StatusCode)
+	}
+
+	// Super-admin approves creator@example.com.
+	appReq, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/platform/approved-creators",
+		bytes.NewBufferString(`{"emails":[" Creator@Example.com "]}`))
+	appResp, err := superCl.Do(appReq)
+	if err != nil || appResp.StatusCode != http.StatusOK {
+		t.Fatalf("approve creator failed: status=%v err=%v", appResp.StatusCode, err)
+	}
+	_ = appResp.Body.Close()
+
+	// Creator checks slug availability: reserved -> unavailable, fresh -> available.
+	chkReserved, _ := creatorCl.Get(h.server.URL + "/api/platform/slug-check?slug=admin")
+	var chkResBody map[string]any
+	_ = json.NewDecoder(chkReserved.Body).Decode(&chkResBody)
+	_ = chkReserved.Body.Close()
+	if chkResBody["available"] != false {
+		t.Fatalf("reserved slug should be unavailable: %+v", chkResBody)
+	}
+	chkOK, _ := creatorCl.Get(h.server.URL + "/api/platform/slug-check?slug=fresh-arc")
+	var chkOKBody map[string]any
+	_ = json.NewDecoder(chkOK.Body).Decode(&chkOKBody)
+	_ = chkOK.Body.Close()
+	if chkOKBody["available"] != true {
+		t.Fatalf("fresh slug should be available: %+v", chkOKBody)
+	}
+
+	// Creator creates arcade; duplicate slug returns 409.
+	if code := h.createArcade(creatorCl, `{"name":"Fresh Arc","slug":"fresh-arc","timezone":"America/New_York","title_prefix":"Fresh"}`); code != http.StatusCreated {
+		t.Fatalf("approved create arcade = %d, want 201", code)
+	}
+	if code := h.createArcade(creatorCl, `{"name":"Dup Arc","slug":"fresh-arc"}`); code != http.StatusConflict {
+		t.Fatalf("duplicate create arcade = %d, want 409", code)
+	}
+
+	// Super-admin sees all_arcades and approved_creators.
+	sMeResp, _ := superCl.Get(h.server.URL + "/api/platform/me")
+	var sMe map[string]any
+	_ = json.NewDecoder(sMeResp.Body).Decode(&sMe)
+	_ = sMeResp.Body.Close()
+	if sMe["is_super_admin"] != true || len(sMe["all_arcades"].([]any)) != 1 {
+		t.Fatalf("unexpected super platform/me: %+v", sMe)
+	}
+
+	// Create a cab inside fresh-arc.
+	cCode, cabTok := h.createCab(creatorCl, "fresh-arc", `{"id":"fresh-cab-1","name":"Fresh Cab"}`)
+	if cCode != http.StatusCreated || cabTok == "" {
+		t.Fatalf("create cab failed: code=%d", cCode)
+	}
+
+	// Unrelated player cannot delete arcade.
+	badDel, _ := http.NewRequest(http.MethodDelete, h.server.URL+"/api/platform/arcades/fresh-arc", nil)
+	badDelResp, _ := playerCl.Do(badDel)
+	_ = badDelResp.Body.Close()
+	if badDelResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("player delete arcade = %d, want 403", badDelResp.StatusCode)
+	}
+
+	// Owner deletes arcade -> cab token is invalidated immediately.
+	delReq, _ := http.NewRequest(http.MethodDelete, h.server.URL+"/api/platform/arcades/fresh-arc", nil)
+	delResp, _ := creatorCl.Do(delReq)
+	_ = delResp.Body.Close()
+	if delResp.StatusCode != http.StatusOK {
+		t.Fatalf("owner delete arcade = %d, want 200", delResp.StatusCode)
+	}
+	if hb, _ := h.daemonHeartbeat(cabTok, map[string]any{}); hb.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("deleted arcade cab token heartbeat = %d, want 401", hb.StatusCode)
+	}
+}
+
+func TestMultiTenantAdminIsolationAndNoEmailLeak(t *testing.T) {
+	h := newAdminTestHarness(t, nil)
+	superCl := h.loginAs("super")
+	adminACl := h.loginAs("admin-a")
+	adminBCl := h.loginAs("admin-b")
+	h.loginAs("player-a")
+	h.loginAs("player-b")
+
+	// Super creates arcade-a and arcade-b with distinct admins.
+	if code := h.createArcade(superCl, `{"name":"Arcade A","slug":"arcade-a","admin_emails":["admina@example.com"]}`); code != http.StatusCreated {
+		t.Fatalf("create arcade-a = %d", code)
+	}
+	if code := h.createArcade(superCl, `{"name":"Arcade B","slug":"arcade-b","admin_emails":["adminb@example.com"]}`); code != http.StatusCreated {
+		t.Fatalf("create arcade-b = %d", code)
+	}
+	_, _ = h.createCab(adminACl, "arcade-a", `{"id":"cab-a","name":"Cab A","allowed_emails":["playera@example.com"]}`)
+	_, _ = h.createCab(adminBCl, "arcade-b", `{"id":"cab-b","name":"Cab B","allowed_emails":["playerb@example.com"]}`)
+
+	// Admin A cannot read Arcade B overview or modify Arcade B settings/cabs.
+	if code, _ := h.getOverview(adminACl, "arcade-b"); code != http.StatusForbidden {
+		t.Fatalf("adminA overview arcade-b = %d, want 403", code)
+	}
+	badSet, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/arcades/arcade-b/admin/settings", bytes.NewBufferString(`{"name":"Hacked"}`))
+	badSetResp, _ := adminACl.Do(badSet)
+	_ = badSetResp.Body.Close()
+	if badSetResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("adminA settings arcade-b = %d, want 403", badSetResp.StatusCode)
+	}
+	// Admin A cannot manipulate cab-b through arcade-a URL prefix.
+	crossPut, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/arcades/arcade-a/admin/cabs/cab-b", bytes.NewBufferString(`{"name":"Hacked"}`))
+	crossPutResp, _ := adminACl.Do(crossPut)
+	_ = crossPutResp.Body.Close()
+	if crossPutResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("cross-arcade PUT cab-b = %d, want 404", crossPutResp.StatusCode)
+	}
+	crossRot, _ := adminACl.Post(h.server.URL+"/api/arcades/arcade-a/admin/cabs/cab-b/rotate-token", "application/json", nil)
+	_ = crossRot.Body.Close()
+	if crossRot.StatusCode != http.StatusNotFound {
+		t.Fatalf("cross-arcade rotate cab-b = %d, want 404", crossRot.StatusCode)
+	}
+	crossDel, _ := http.NewRequest(http.MethodDelete, h.server.URL+"/api/arcades/arcade-a/admin/cabs/cab-b", nil)
+	crossDelResp, _ := adminACl.Do(crossDel)
+	_ = crossDelResp.Body.Close()
+	if crossDelResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("cross-arcade DELETE cab-b = %d, want 404", crossDelResp.StatusCode)
+	}
+
+	// Admin A overview recent_users must NOT leak playerb@example.com or adminb@example.com.
+	code, ovA := h.getOverview(adminACl, "arcade-a")
+	if code != http.StatusOK {
+		t.Fatalf("adminA overview arcade-a = %d, want 200", code)
+	}
+	for _, u := range ovA.RecentUsers {
+		if u.Email == "playerb@example.com" || u.Email == "adminb@example.com" {
+			t.Fatalf("arcade-a leaked email %q from arcade-b", u.Email)
+		}
+	}
+}
+
+func TestAdminOverviewLiveHealthSettingsAndCabLifecycle(t *testing.T) {
+	h := newAdminTestHarness(t, nil)
+	superCl := h.loginAs("super")
+	cabAdminCl := h.loginAs("cabadmin")
+	playerCl := h.loginAs("player-a")
+
+	if code := h.createArcade(superCl, `{"name":"Club Live","slug":"club-live","timezone":"UTC","title_prefix":"Live"}`); code != http.StatusCreated {
+		t.Fatalf("create arcade = %d", code)
+	}
+
+	createBody := `{"id":"club-cab-live","name":"Club Live Cab","allowed_emails":["playera@example.com"],"admin_emails":["cabadmin@example.com"]}`
+	code, oldTok := h.createCab(superCl, "club-live", createBody)
+	if code != http.StatusCreated {
+		t.Fatalf("create cab = %d", code)
+	}
 
 	// Regular player is denied admin overview.
-	if code, _ := h.getOverview(playerClient); code != http.StatusForbidden {
-		t.Fatalf("player overview status = %d, want 403", code)
+	if ovCode, _ := h.getOverview(playerCl, "club-live"); ovCode != http.StatusForbidden {
+		t.Fatalf("player overview = %d, want 403", ovCode)
 	}
 
-	// Before any heartbeat, cab is offline; overview also touches cab activity for fast polling.
-	code, ovBefore := h.getOverview(globalClient)
-	if code != http.StatusOK {
-		t.Fatalf("global overview before heartbeat = %d, want 200", code)
-	}
-	if !ovBefore.IsGlobalAdmin || len(ovBefore.Cabs) != 1 {
-		t.Fatalf("unexpected initial overview: %+v", ovBefore)
-	}
-	if ovBefore.Cabs[0].Online || ovBefore.Cabs[0].OBSConnected || ovBefore.Cabs[0].ReplayBufferActive {
-		t.Fatalf("expected cab offline before heartbeat, got %+v", ovBefore.Cabs[0])
-	}
-	if !ovBefore.Cabs[0].CanDelete {
-		t.Fatalf("expected can_delete=true for global admin")
+	// Overview before heartbeat shows offline and touches cab activity.
+	ovCode, ovBefore := h.getOverview(superCl, "club-live")
+	if ovCode != http.StatusOK || !ovBefore.IsArcadeAdmin || len(ovBefore.Cabs) != 1 || ovBefore.Cabs[0].Online {
+		t.Fatalf("unexpected initial overview: code=%d %+v", ovCode, ovBefore)
 	}
 
-	// Daemon sends heartbeat: because admin overview touched cab activity, next_poll_sec should be ActivePollSec (2).
-	hbResp, hbData := h.daemonHeartbeat(created.CabToken, map[string]any{
+	// Heartbeat gets ActivePollSec=2 after activity touch.
+	hbResp, hbData := h.daemonHeartbeat(oldTok, map[string]any{
 		"obs_connected":        true,
 		"replay_buffer_active": true,
 		"obs_version":          "30.2.3",
 		"daemon_version":       "v0.4.0-test",
 	})
-	if hbResp.StatusCode != http.StatusOK {
-		t.Fatalf("daemon heartbeat status = %d, want 200", hbResp.StatusCode)
-	}
-	if nextPoll, _ := hbData["next_poll_sec"].(float64); int(nextPoll) != 2 {
-		t.Fatalf("next_poll_sec = %v, want 2 (ActivePollSec after admin overview activity touch)", hbData["next_poll_sec"])
+	if hbResp.StatusCode != http.StatusOK || int(hbData["next_poll_sec"].(float64)) != 2 {
+		t.Fatalf("heartbeat unexpected: status=%d data=%+v", hbResp.StatusCode, hbData)
 	}
 
-	// Sync 2 recent replays and 1 expired replay (72h old, outside 48h ReplayMaxAge).
 	now := time.Now().UTC()
-	h.daemonUploadReplay(created.CabToken, "replay-recent-1", now.Add(-10*time.Minute))
-	h.daemonUploadReplay(created.CabToken, "replay-recent-2", now.Add(-2*time.Hour))
-	h.daemonUploadReplay(created.CabToken, "replay-old-1", now.Add(-72*time.Hour))
+	h.daemonUploadReplay(oldTok, "replay-recent-1", now.Add(-10*time.Minute))
+	h.daemonUploadReplay(oldTok, "replay-recent-2", now.Add(-2*time.Hour))
+	h.daemonUploadReplay(oldTok, "replay-old-1", now.Add(-72*time.Hour))
 
-	// Global admin overview should reflect live health & 2 recent replays.
-	code, ovAfter := h.getOverview(globalClient)
-	if code != http.StatusOK || len(ovAfter.Cabs) != 1 {
-		t.Fatalf("overview after heartbeat: code=%d cabs=%d", code, len(ovAfter.Cabs))
-	}
-	c := ovAfter.Cabs[0]
-	if !c.Online || !c.OBSConnected || !c.ReplayBufferActive {
-		t.Fatalf("expected online+obs+replay active, got %+v", c)
-	}
-	if c.OBSVersion != "30.2.3" || c.DaemonVersion != "v0.4.0-test" {
-		t.Fatalf("versions mismatch: obs=%q daemon=%q", c.OBSVersion, c.DaemonVersion)
-	}
-	if c.LastSeenAt.IsZero() {
-		t.Fatal("expected non-zero last_seen_at")
-	}
-	if c.RecentReplaysCount != 2 {
-		t.Fatalf("recent_replays_count = %d, want 2", c.RecentReplaysCount)
-	}
-	if !c.CanDelete {
-		t.Fatal("expected can_delete=true for global admin")
-	}
-	if len(ovAfter.RecentUsers) < 3 {
-		t.Fatalf("expected at least 3 recent users, got %d", len(ovAfter.RecentUsers))
+	// Cab-only admin sees live health with can_delete=false.
+	_, ovCabAdmin := h.getOverview(cabAdminCl, "club-live")
+	if ovCabAdmin.IsArcadeAdmin || ovCabAdmin.Cabs[0].CanDelete || ovCabAdmin.Cabs[0].RecentReplaysCount != 2 {
+		t.Fatalf("unexpected cab admin overview: %+v", ovCabAdmin)
 	}
 
-	// Cab admin overview should see the cab with live health, but can_delete=false.
-	code, ovCabAdmin := h.getOverview(cabAdminClient)
-	if code != http.StatusOK || len(ovCabAdmin.Cabs) != 1 {
-		t.Fatalf("cab admin overview: code=%d cabs=%d", code, len(ovCabAdmin.Cabs))
+	// Settings update: invalid timezone rejected, valid settings + custom OAuth JSON accepted, clear works.
+	badTZ, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/arcades/club-live/admin/settings", bytes.NewBufferString(`{"timezone":"Mars/Olympus"}`))
+	badTZResp, _ := superCl.Do(badTZ)
+	_ = badTZResp.Body.Close()
+	if badTZResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid timezone = %d, want 400", badTZResp.StatusCode)
 	}
-	if ovCabAdmin.IsGlobalAdmin || ovCabAdmin.Cabs[0].CanDelete {
-		t.Fatalf("expected non-global cab admin can_delete=false, got %+v", ovCabAdmin)
-	}
-	if !ovCabAdmin.Cabs[0].Online || ovCabAdmin.Cabs[0].RecentReplaysCount != 2 {
-		t.Fatalf("expected live health visible to cab admin, got %+v", ovCabAdmin.Cabs[0])
-	}
-}
 
-func TestAdminCabEditRotateTokenAndDelete(t *testing.T) {
-	h := newAdminTestHarness(t)
-	globalClient := h.loginAs("global")
-	cabAdminClient := h.loginAs("cabadmin")
-	playerClient := h.loginAs("player")
+	setReq, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/arcades/club-live/admin/settings",
+		bytes.NewBufferString(`{"name":"Club Live Updated","timezone":"America/Chicago","title_prefix":"CHI","oauth_json":"{\"installed\":{\"client_id\":\"cid-1\",\"client_secret\":\"csec-1\"}}"}`))
+	setResp, _ := superCl.Do(setReq)
+	var setOut struct {
+		Arcade adminArcadeView `json:"arcade"`
+	}
+	_ = json.NewDecoder(setResp.Body).Decode(&setOut)
+	_ = setResp.Body.Close()
+	if setResp.StatusCode != http.StatusOK || !setOut.Arcade.HasCustomOAuth || setOut.Arcade.OAuthClientID != "cid-1" || setOut.Arcade.Timezone != "America/Chicago" {
+		t.Fatalf("update settings unexpected: %d %+v", setResp.StatusCode, setOut)
+	}
 
-	// Create cab.
-	createBody := `{"id":"cab-manage","name":"Original Cab","admin_emails":["cabadmin@example.com"]}`
-	resp, err := globalClient.Post(h.server.URL+"/api/admin/cabs", "application/json", bytes.NewBufferString(createBody))
-	if err != nil || resp.StatusCode != http.StatusCreated {
-		t.Fatalf("create cab failed: status=%v err=%v", resp.StatusCode, err)
+	clrReq, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/arcades/club-live/admin/settings", bytes.NewBufferString(`{"clear_custom_oauth":true}`))
+	clrResp, _ := superCl.Do(clrReq)
+	var clrOut struct {
+		Arcade adminArcadeView `json:"arcade"`
 	}
-	var created struct {
-		CabToken string `json:"cab_token"`
+	_ = json.NewDecoder(clrResp.Body).Decode(&clrOut)
+	_ = clrResp.Body.Close()
+	if clrResp.StatusCode != http.StatusOK || clrOut.Arcade.HasCustomOAuth {
+		t.Fatalf("clear oauth unexpected: %d %+v", clrResp.StatusCode, clrOut)
 	}
-	_ = json.NewDecoder(resp.Body).Decode(&created)
-	_ = resp.Body.Close()
-	oldToken := created.CabToken
 
-	// 1. PUT /api/admin/cabs/{cabId} by cab admin updates name and separate allowlists.
-	updateBody := `{
-		"name": "Updated Arcade Cab #2",
-		"allowed_emails": [" Player@Example.com ", "friend@example.com"],
-		"trigger_emails": ["officer@example.com"],
-		"admin_emails": ["cabadmin@example.com", "global@example.com"]
-	}`
-	putReq, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/admin/cabs/cab-manage", bytes.NewBufferString(updateBody))
-	putReq.Header.Set("Content-Type", "application/json")
-	putResp, err := cabAdminClient.Do(putReq)
-	if err != nil || putResp.StatusCode != http.StatusOK {
-		t.Fatalf("PUT cab failed: status=%v err=%v", putResp.StatusCode, err)
-	}
+	// Cab edit + rotate token + delete.
+	putReq, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/arcades/club-live/admin/cabs/club-cab-live",
+		bytes.NewBufferString(`{"name":"Updated Cab","allowed_emails":["PlayerA@Example.com"],"trigger_emails":["off@example.com"],"admin_emails":["cabadmin@example.com"]}`))
+	putResp, _ := cabAdminCl.Do(putReq)
 	_ = putResp.Body.Close()
-
-	_, ov := h.getOverview(globalClient)
-	if len(ov.Cabs) != 1 {
-		t.Fatalf("expected 1 cab, got %d", len(ov.Cabs))
+	if putResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT cab = %d, want 200", putResp.StatusCode)
 	}
-	c := ov.Cabs[0]
-	if c.Name != "Updated Arcade Cab #2" {
-		t.Fatalf("name = %q, want Updated Arcade Cab #2", c.Name)
-	}
-	if !slices.Equal(c.AllowedEmails, []string{"player@example.com", "friend@example.com"}) {
-		t.Fatalf("allowed_emails = %v", c.AllowedEmails)
-	}
-	if !slices.Equal(c.TriggerEmails, []string{"officer@example.com"}) {
-		t.Fatalf("trigger_emails = %v", c.TriggerEmails)
-	}
-	if !slices.Equal(c.AdminEmails, []string{"cabadmin@example.com", "global@example.com"}) {
-		t.Fatalf("admin_emails = %v", c.AdminEmails)
+	_, ovAfter := h.getOverview(superCl, "club-live")
+	if !slices.Equal(ovAfter.Cabs[0].AllowedEmails, []string{"playera@example.com"}) {
+		t.Fatalf("allowed_emails = %v", ovAfter.Cabs[0].AllowedEmails)
 	}
 
-	// Regular player cannot edit cab.
-	badPutReq, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/admin/cabs/cab-manage", bytes.NewBufferString(`{"name":"Hacked"}`))
-	badPutResp, _ := playerClient.Do(badPutReq)
-	_ = badPutResp.Body.Close()
-	if badPutResp.StatusCode != http.StatusForbidden {
-		t.Fatalf("player PUT cab status = %d, want 403", badPutResp.StatusCode)
-	}
-
-	// 2. POST /api/admin/cabs/{cabId}/rotate-token invalidates old token & accepts new token.
-	rotResp, err := cabAdminClient.Post(h.server.URL+"/api/admin/cabs/cab-manage/rotate-token", "application/json", nil)
-	if err != nil || rotResp.StatusCode != http.StatusOK {
-		t.Fatalf("rotate-token status=%v err=%v", rotResp.StatusCode, err)
-	}
-	var rotated struct {
+	rotResp, _ := cabAdminCl.Post(h.server.URL+"/api/arcades/club-live/admin/cabs/club-cab-live/rotate-token", "application/json", nil)
+	var rotData struct {
 		CabToken string `json:"cab_token"`
 	}
-	_ = json.NewDecoder(rotResp.Body).Decode(&rotated)
+	_ = json.NewDecoder(rotResp.Body).Decode(&rotData)
 	_ = rotResp.Body.Close()
-	if rotated.CabToken == "" || rotated.CabToken == oldToken {
-		t.Fatalf("expected distinct new cab token")
+	if oldHB, _ := h.daemonHeartbeat(oldTok, map[string]any{}); oldHB.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("old token should be 401, got %d", oldHB.StatusCode)
+	}
+	if newHB, _ := h.daemonHeartbeat(rotData.CabToken, map[string]any{}); newHB.StatusCode != http.StatusOK {
+		t.Fatalf("new token should be 200, got %d", newHB.StatusCode)
 	}
 
-	if oldHB, _ := h.daemonHeartbeat(oldToken, map[string]any{}); oldHB.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("old token heartbeat status = %d, want 401", oldHB.StatusCode)
+	// Cab-only admin cannot delete cab; arcade admin can.
+	delCabAdm, _ := http.NewRequest(http.MethodDelete, h.server.URL+"/api/arcades/club-live/admin/cabs/club-cab-live", nil)
+	delCabAdmResp, _ := cabAdminCl.Do(delCabAdm)
+	_ = delCabAdmResp.Body.Close()
+	if delCabAdmResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cab-only admin DELETE = %d, want 403", delCabAdmResp.StatusCode)
 	}
-	if newHB, _ := h.daemonHeartbeat(rotated.CabToken, map[string]any{"obs_connected": true}); newHB.StatusCode != http.StatusOK {
-		t.Fatalf("new token heartbeat status = %d, want 200", newHB.StatusCode)
-	}
-
-	// 3. DELETE /api/admin/cabs/{cabId}: 403 for non-global admin (even cab admin) & player.
-	delByCabAdmin, _ := http.NewRequest(http.MethodDelete, h.server.URL+"/api/admin/cabs/cab-manage", nil)
-	resCabAdmin, err := cabAdminClient.Do(delByCabAdmin)
-	if err != nil {
-		t.Fatalf("delete by cab admin: %v", err)
-	}
-	_ = resCabAdmin.Body.Close()
-	if resCabAdmin.StatusCode != http.StatusForbidden {
-		t.Fatalf("cab admin DELETE status = %d, want 403", resCabAdmin.StatusCode)
-	}
-
-	delByPlayer, _ := http.NewRequest(http.MethodDelete, h.server.URL+"/api/admin/cabs/cab-manage", nil)
-	resPlayer, _ := playerClient.Do(delByPlayer)
-	_ = resPlayer.Body.Close()
-	if resPlayer.StatusCode != http.StatusForbidden {
-		t.Fatalf("player DELETE status = %d, want 403", resPlayer.StatusCode)
-	}
-
-	// 404 for unknown cab ID.
-	delMissing, _ := http.NewRequest(http.MethodDelete, h.server.URL+"/api/admin/cabs/nonexistent-cab", nil)
-	resMissing, _ := globalClient.Do(delMissing)
-	_ = resMissing.Body.Close()
-	if resMissing.StatusCode != http.StatusNotFound {
-		t.Fatalf("delete nonexistent cab status = %d, want 404", resMissing.StatusCode)
-	}
-
-	// 200 {"ok": true} for global admin.
-	delReq, _ := http.NewRequest(http.MethodDelete, h.server.URL+"/api/admin/cabs/cab-manage", nil)
-	delResp, err := globalClient.Do(delReq)
-	if err != nil {
-		t.Fatalf("global DELETE cab: %v", err)
-	}
-	var delPayload map[string]any
-	_ = json.NewDecoder(delResp.Body).Decode(&delPayload)
-	_ = delResp.Body.Close()
-	if delResp.StatusCode != http.StatusOK {
-		t.Fatalf("global DELETE status = %d, want 200", delResp.StatusCode)
-	}
-	if okVal, _ := delPayload["ok"].(bool); !okVal {
-		t.Fatalf("DELETE payload = %v, want ok=true", delPayload)
-	}
-
-	// Deleted cab is gone from overview, rejects daemon token, and returns 404 on second DELETE.
-	_, ovAfterDel := h.getOverview(globalClient)
-	if len(ovAfterDel.Cabs) != 0 {
-		t.Fatalf("expected 0 cabs after delete, got %d", len(ovAfterDel.Cabs))
-	}
-	if deadHB, _ := h.daemonHeartbeat(rotated.CabToken, map[string]any{}); deadHB.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("deleted cab token heartbeat status = %d, want 401", deadHB.StatusCode)
-	}
-	delAgain, _ := http.NewRequest(http.MethodDelete, h.server.URL+"/api/admin/cabs/cab-manage", nil)
-	resAgain, _ := globalClient.Do(delAgain)
-	_ = resAgain.Body.Close()
-	if resAgain.StatusCode != http.StatusNotFound {
-		t.Fatalf("second DELETE status = %d, want 404", resAgain.StatusCode)
+	delOK, _ := http.NewRequest(http.MethodDelete, h.server.URL+"/api/arcades/club-live/admin/cabs/club-cab-live", nil)
+	delOKResp, _ := superCl.Do(delOK)
+	_ = delOKResp.Body.Close()
+	if delOKResp.StatusCode != http.StatusOK {
+		t.Fatalf("arcade admin DELETE = %d, want 200", delOKResp.StatusCode)
 	}
 }
 
-type fakeCloudRunUpdater struct {
-	latestTag  string
-	latestErr  error
-	updatedTag string
-	updateErr  error
-	calls      int
-}
+func TestHeartbeatDesiredVersionCached(t *testing.T) {
+	var hits atomic.Int32
+	fakeGH := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"tag_name":"v0.5.0"}`))
+	}))
+	defer fakeGH.Close()
 
-func (f *fakeCloudRunUpdater) CheckLatest(_ context.Context, _ bool) (string, error) {
-	if f.latestErr != nil {
-		return "", f.latestErr
-	}
-	return f.latestTag, nil
-}
-
-func (f *fakeCloudRunUpdater) UpdateToTag(_ context.Context, tag string) (string, error) {
-	f.calls++
-	if f.updateErr != nil {
-		return "", f.updateErr
-	}
-	f.updatedTag = tag
-	return "us-central1-docker.pkg.dev/proj/ghcr/kevinmost/stream-cab:" + tag, nil
-}
-
-func newVersionTestServer(t *testing.T, serverVer string, fake *fakeCloudRunUpdater) *adminTestHarness {
-	t.Helper()
-	h := newAdminTestHarness(t)
-	h.server.Close()
-
-	googleClient := &auth.GoogleClient{
-		ClientID:     "cid",
-		ClientSecret: "csec",
-		RedirectURL:  "http://cloud.local/auth/google/callback",
-		HTTPClient:   h.googleSrv.Client(),
-		AuthURL:      h.googleSrv.URL + "/auth",
-		TokenURL:     h.googleSrv.URL + "/token",
-		UserInfoURL:  h.googleSrv.URL + "/userinfo",
-	}
-	blobs, err := cloudstore.OpenDiskBlobStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = blobs.Close() })
-
-	srv := New(h.store, blobs, googleClient, Config{
-		GlobalAdmins:     []string{"global@example.com"},
-		SessionTTL:       24 * time.Hour,
-		ServerVersion:    serverVer,
-		ReleaseRepo:      "kevinmost/stream-cab",
-		AutoUpdateSecret: "cron-secret-xyz",
-		CloudRunUpdater:  fake,
+	h := newAdminTestHarness(t, func(cfg *Config) {
+		cfg.ServerVersion = "v0.4.0"
+		cfg.ReleaseAPIBase = fakeGH.URL
+		cfg.ReleaseCheckTTL = 10 * time.Minute
 	})
-	h.server = httptest.NewServer(srv)
-	t.Cleanup(h.server.Close)
-	return h
-}
+	superCl := h.loginAs("super")
+	h.createArcade(superCl, `{"name":"Ver Arc","slug":"ver-arc"}`)
+	_, tok := h.createCab(superCl, "ver-arc", `{"id":"ver-cab","name":"Ver Cab"}`)
 
-func TestHeartbeatDesiredVersion(t *testing.T) {
-	// Tagged server version -> heartbeat returns desired_version.
-	hTagged := newVersionTestServer(t, "v0.3.0", &fakeCloudRunUpdater{latestTag: "v0.3.0"})
-	globalClient := hTagged.loginAs("global")
-	resp, err := globalClient.Post(hTagged.server.URL+"/api/admin/cabs", "application/json", bytes.NewBufferString(`{"id":"cab-ver","name":"Cab Ver"}`))
-	if err != nil || resp.StatusCode != http.StatusCreated {
-		t.Fatalf("create cab failed: status=%v err=%v", resp.StatusCode, err)
+	_, hb1 := h.daemonHeartbeat(tok, map[string]any{"daemon_version": "v0.4.0"})
+	_, hb2 := h.daemonHeartbeat(tok, map[string]any{"daemon_version": "v0.4.0"})
+	if hb1["desired_version"] != "v0.5.0" || hb2["desired_version"] != "v0.5.0" {
+		t.Fatalf("expected cached desired_version v0.5.0, got %v / %v", hb1["desired_version"], hb2["desired_version"])
 	}
-	var created struct {
-		CabToken string `json:"cab_token"`
-	}
-	_ = json.NewDecoder(resp.Body).Decode(&created)
-	_ = resp.Body.Close()
-
-	hbResp, hbData := hTagged.daemonHeartbeat(created.CabToken, map[string]any{"daemon_version": "v0.2.0"})
-	if hbResp.StatusCode != http.StatusOK {
-		t.Fatalf("heartbeat status = %d, want 200", hbResp.StatusCode)
-	}
-	if hbData["desired_version"] != "v0.3.0" || hbData["server_version"] != "v0.3.0" {
-		t.Fatalf("unexpected version fields in tagged heartbeat: %+v", hbData)
-	}
-
-	// Dev server version -> heartbeat leaves desired_version empty.
-	hDev := newVersionTestServer(t, "dev", &fakeCloudRunUpdater{latestTag: "v0.3.0"})
-	globalDev := hDev.loginAs("global")
-	resp2, err := globalDev.Post(hDev.server.URL+"/api/admin/cabs", "application/json", bytes.NewBufferString(`{"id":"cab-dev","name":"Cab Dev"}`))
-	if err != nil || resp2.StatusCode != http.StatusCreated {
-		t.Fatalf("create dev cab failed: status=%v err=%v", resp2.StatusCode, err)
-	}
-	var created2 struct {
-		CabToken string `json:"cab_token"`
-	}
-	_ = json.NewDecoder(resp2.Body).Decode(&created2)
-	_ = resp2.Body.Close()
-
-	_, hbDev := hDev.daemonHeartbeat(created2.CabToken, map[string]any{"daemon_version": "v0.2.0"})
-	if hbDev["desired_version"] != "" {
-		t.Fatalf("expected empty desired_version on dev server, got %v", hbDev["desired_version"])
-	}
-}
-
-func TestInternalAutoUpdateAndAdminVersionEndpoints(t *testing.T) {
-	fake := &fakeCloudRunUpdater{latestTag: "v0.2.0"}
-	h := newVersionTestServer(t, "v0.2.0", fake)
-	globalClient := h.loginAs("global")
-	cabAdminClient := h.loginAs("cabadmin")
-	playerClient := h.loginAs("player")
-
-	// Create cab so cabadmin@example.com is a cab-only admin.
-	resp, _ := globalClient.Post(h.server.URL+"/api/admin/cabs", "application/json", bytes.NewBufferString(`{"id":"cab-upd","name":"Cab Upd","admin_emails":["cabadmin@example.com"]}`))
-	_ = resp.Body.Close()
-
-	// 1. /internal/auto-update rejects missing/wrong bearer token.
-	unauthResp, _ := http.Post(h.server.URL+"/internal/auto-update", "application/json", nil)
-	_ = unauthResp.Body.Close()
-	if unauthResp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("missing bearer status = %d, want 401", unauthResp.StatusCode)
-	}
-	badReq, _ := http.NewRequest(http.MethodPost, h.server.URL+"/internal/auto-update", nil)
-	badReq.Header.Set("Authorization", "Bearer wrong")
-	badResp, _ := http.DefaultClient.Do(badReq)
-	_ = badResp.Body.Close()
-	if badResp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("wrong bearer status = %d, want 401", badResp.StatusCode)
-	}
-
-	// 2. When already at latest tag -> updated=false, no PATCH call.
-	okReq, _ := http.NewRequest(http.MethodPost, h.server.URL+"/internal/auto-update", nil)
-	okReq.Header.Set("Authorization", "Bearer cron-secret-xyz")
-	okResp, _ := http.DefaultClient.Do(okReq)
-	var cronPayload map[string]any
-	_ = json.NewDecoder(okResp.Body).Decode(&cronPayload)
-	_ = okResp.Body.Close()
-	if okResp.StatusCode != http.StatusOK || cronPayload["updated"] != false || fake.calls != 0 {
-		t.Fatalf("expected no-op cron response, status=%d body=%+v calls=%d", okResp.StatusCode, cronPayload, fake.calls)
-	}
-
-	// 3. When a newer tag exists -> updated=true, UpdateToTag("v0.3.0") invoked.
-	fake.latestTag = "v0.3.0"
-	upReq, _ := http.NewRequest(http.MethodPost, h.server.URL+"/internal/auto-update", nil)
-	upReq.Header.Set("Authorization", "Bearer cron-secret-xyz")
-	upResp, _ := http.DefaultClient.Do(upReq)
-	var upPayload map[string]any
-	_ = json.NewDecoder(upResp.Body).Decode(&upPayload)
-	_ = upResp.Body.Close()
-	if upResp.StatusCode != http.StatusOK || upPayload["updated"] != true || fake.updatedTag != "v0.3.0" || fake.calls != 1 {
-		t.Fatalf("expected cron update to v0.3.0, status=%d body=%+v tag=%q calls=%d", upResp.StatusCode, upPayload, fake.updatedTag, fake.calls)
-	}
-
-	// 4. GET /api/admin/version: 403 for player, 200 for cab admin (can_self_update=false), 200 for global admin (can_self_update=true).
-	pVer, _ := playerClient.Get(h.server.URL + "/api/admin/version")
-	_ = pVer.Body.Close()
-	if pVer.StatusCode != http.StatusForbidden {
-		t.Fatalf("player /api/admin/version = %d, want 403", pVer.StatusCode)
-	}
-	cVer, _ := cabAdminClient.Get(h.server.URL + "/api/admin/version")
-	var cVerData map[string]any
-	_ = json.NewDecoder(cVer.Body).Decode(&cVerData)
-	_ = cVer.Body.Close()
-	if cVer.StatusCode != http.StatusOK || cVerData["can_self_update"] != false {
-		t.Fatalf("cab admin /api/admin/version = %d %+v", cVer.StatusCode, cVerData)
-	}
-	gVer, _ := globalClient.Get(h.server.URL + "/api/admin/version?force=1")
-	var gVerData map[string]any
-	_ = json.NewDecoder(gVer.Body).Decode(&gVerData)
-	_ = gVer.Body.Close()
-	if gVer.StatusCode != http.StatusOK || gVerData["can_self_update"] != true || gVerData["update_available"] != true || gVerData["latest_version"] != "v0.3.0" {
-		t.Fatalf("global admin /api/admin/version = %d %+v", gVer.StatusCode, gVerData)
-	}
-
-	// 5. POST /api/admin/server-update: 403 for cab-only admin, 200 for global admin.
-	cUp, _ := cabAdminClient.Post(h.server.URL+"/api/admin/server-update", "application/json", bytes.NewBufferString(`{"tag":"v0.3.1"}`))
-	_ = cUp.Body.Close()
-	if cUp.StatusCode != http.StatusForbidden {
-		t.Fatalf("cab admin server-update = %d, want 403", cUp.StatusCode)
-	}
-	gUp, _ := globalClient.Post(h.server.URL+"/api/admin/server-update", "application/json", bytes.NewBufferString(`{"tag":"v0.3.1"}`))
-	var gUpData map[string]any
-	_ = json.NewDecoder(gUp.Body).Decode(&gUpData)
-	_ = gUp.Body.Close()
-	if gUp.StatusCode != http.StatusOK || gUpData["updated"] != true || fake.updatedTag != "v0.3.1" || fake.calls != 2 {
-		t.Fatalf("global admin server-update = %d %+v tag=%q calls=%d", gUp.StatusCode, gUpData, fake.updatedTag, fake.calls)
+	if hits.Load() != 1 {
+		t.Fatalf("expected 1 cached GitHub release fetch, got %d", hits.Load())
 	}
 }
 
 func TestOAuthSetupPendingMode(t *testing.T) {
-	h := newAdminTestHarness(t)
+	h := newAdminTestHarness(t, nil)
 	h.server.Close()
 
 	blobs, err := cloudstore.OpenDiskBlobStore(t.TempDir())
@@ -619,41 +524,33 @@ func TestOAuthSetupPendingMode(t *testing.T) {
 	t.Cleanup(func() { _ = blobs.Close() })
 
 	srv := New(h.store, blobs, auth.NewGoogleClient("", "", "http://cloud.local/auth/google/callback"), Config{
-		GlobalAdmins:  []string{"global@example.com"},
+		SuperAdmins:   []string{"super@example.com"},
+		PublicBaseURL: "http://cloud.local",
 		SessionTTL:    24 * time.Hour,
 		ServerVersion: "v0.3.1",
 	})
 	ts := httptest.NewServer(srv)
 	t.Cleanup(ts.Close)
 
-	hzResp, err := ts.Client().Get(ts.URL + "/healthz")
-	if err != nil {
-		t.Fatalf("GET /healthz: %v", err)
-	}
+	hzResp, _ := ts.Client().Get(ts.URL + "/healthz")
 	var hz map[string]any
 	_ = json.NewDecoder(hzResp.Body).Decode(&hz)
 	_ = hzResp.Body.Close()
-	if hzResp.StatusCode != http.StatusOK || hz["oauth_configured"] != false {
-		t.Fatalf("/healthz = %d %+v, want 200 oauth_configured=false", hzResp.StatusCode, hz)
+	if hzResp.StatusCode != http.StatusOK || hz["oauth_configured"] != false || hz["r2_configured"] != false {
+		t.Fatalf("/healthz = %d %+v", hzResp.StatusCode, hz)
 	}
 
-	meResp, err := ts.Client().Get(ts.URL + "/api/me")
-	if err != nil {
-		t.Fatalf("GET /api/me: %v", err)
-	}
+	meResp, _ := ts.Client().Get(ts.URL + "/api/platform/me")
 	var me map[string]any
 	_ = json.NewDecoder(meResp.Body).Decode(&me)
 	_ = meResp.Body.Close()
 	if meResp.StatusCode != http.StatusOK || me["authenticated"] != false || me["oauth_configured"] != false {
-		t.Fatalf("/api/me = %d %+v, want 200 authenticated=false oauth_configured=false", meResp.StatusCode, me)
+		t.Fatalf("/api/platform/me = %d %+v", meResp.StatusCode, me)
 	}
 
-	loginResp, err := ts.Client().Get(ts.URL + "/auth/google/login")
-	if err != nil {
-		t.Fatalf("GET /auth/google/login: %v", err)
-	}
+	loginResp, _ := ts.Client().Get(ts.URL + "/auth/google/login")
 	_ = loginResp.Body.Close()
 	if loginResp.StatusCode != http.StatusServiceUnavailable {
-		t.Fatalf("/auth/google/login status = %d, want 503", loginResp.StatusCode)
+		t.Fatalf("/auth/google/login = %d, want 503", loginResp.StatusCode)
 	}
 }

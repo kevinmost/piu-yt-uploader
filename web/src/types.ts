@@ -1,34 +1,88 @@
 export type ArcadeMode = "" | "player" | "admin";
 
-export interface HubArcadeMeta {
-  api_base: string;
-  arcade_slug: string;
-  arcade_name: string;
-  mode: ArcadeMode;
-  base_url: string;
-}
-
 export interface HubPageConfig {
   base_url: string;
   host: string;
   github_repo: string;
-  default_region: string;
   version: string;
+  slug: string;
+  name: string;
+  mode: ArcadeMode;
 }
 
 export interface RecentArcade {
   slug: string;
   name: string;
-  api_url: string;
   lastVisited?: number;
+}
+
+export interface DirectoryEntry {
+  slug: string;
+  name: string;
+}
+
+export interface PlatformUser {
+  email: string;
+  name: string;
+  picture: string;
+}
+
+export interface PlatformArcadeSummary {
+  slug: string;
+  name: string;
+  timezone: string;
+  title_prefix: string;
+  has_custom_oauth: boolean;
+  created_at?: string;
+}
+
+export interface PlatformMeResponse {
+  authenticated: boolean;
+  oauth_configured: boolean;
+  user?: PlatformUser;
+  is_super_admin: boolean;
+  can_create_arcade: boolean;
+  my_arcades: PlatformArcadeSummary[];
+  approved_creators?: string[];
+  all_arcades?: PlatformArcadeSummary[];
+}
+
+export interface SlugCheckResponse {
+  available: boolean;
+  error?: string;
+}
+
+export interface CreateArcadeRequest {
+  name: string;
+  slug: string;
+  timezone: string;
+  title_prefix: string;
+  admin_emails: string[];
+}
+
+export interface CreateArcadeResponse {
+  arcade: PlatformArcadeSummary;
+}
+
+export interface ApprovedCreatorsResponse {
+  approved_creators: string[];
+}
+
+export interface ArcadeInfo {
+  slug: string;
+  name: string;
+  timezone: string;
+  title_prefix: string;
+  has_custom_oauth: boolean;
 }
 
 export interface UserProfile {
   name: string;
   email: string;
   picture: string;
-  is_admin: boolean;
   is_global_admin: boolean;
+  is_any_cab_admin: boolean;
+  youtube_connected: boolean;
   needs_reconnect: boolean;
 }
 
@@ -84,6 +138,7 @@ export interface JobItem {
 export interface MeResponse {
   authenticated: boolean;
   oauth_configured: boolean;
+  arcade: ArcadeInfo;
   user?: UserProfile;
   cabs?: CabView[];
   jobs?: JobItem[];
@@ -107,6 +162,18 @@ export interface CommandStatus {
   created_at: string;
   updated_at: string;
   expires_at: string;
+}
+
+export interface AdminArcadeSettings {
+  slug: string;
+  name: string;
+  owner_emails: string[];
+  admin_emails: string[];
+  timezone: string;
+  title_prefix: string;
+  has_custom_oauth: boolean;
+  oauth_client_id: string;
+  callback_url: string;
 }
 
 export interface AdminCabSummary {
@@ -135,31 +202,28 @@ export interface AdminUserSummary {
 }
 
 export interface AdminOverviewResponse {
-  is_global_admin: boolean;
+  arcade: AdminArcadeSettings;
+  is_arcade_admin: boolean;
   server_version: string;
   desired_daemon_version: string;
-  release_repo: string;
-  can_self_update: boolean;
+  public_url: string;
   cabs: AdminCabSummary[];
   recent_users: AdminUserSummary[];
 }
 
-export interface ServerVersionResponse {
-  server_version: string;
-  desired_daemon_version: string;
-  latest_version: string;
-  update_available: boolean;
-  can_self_update: boolean;
-  release_repo: string;
-  check_error?: string;
+export interface UpdateArcadeSettingsRequest {
+  name: string;
+  admin_emails: string[];
+  timezone: string;
+  title_prefix: string;
+  oauth_client_id?: string;
+  oauth_client_secret?: string;
+  oauth_json?: string;
+  clear_custom_oauth?: boolean;
 }
 
-export interface ServerUpdateResponse {
-  ok: boolean;
-  updated: boolean;
-  from_version: string;
-  to_version: string;
-  image?: string;
+export interface UpdateArcadeSettingsResponse {
+  arcade: AdminArcadeSettings;
 }
 
 export interface CreateCabResponse {
@@ -167,107 +231,11 @@ export interface CreateCabResponse {
     id: string;
     name: string;
   };
-  cab_token: string;
+  cab_token?: string;
+  daemon_token?: string;
 }
 
 export interface RotateTokenResponse {
-  cab_token: string;
-}
-
-export interface HubMeResponse {
-  authenticated: boolean;
-  oauth_configured: boolean;
-  default_region?: string;
-  github_repo?: string;
-  version?: string;
-  base_url?: string;
-  email?: string;
-  name?: string;
-  picture?: string;
-  expires_at?: string;
-  deploying?: boolean;
-  last_deploy?: DeployResult;
-}
-
-export interface ProjectSummary {
-  project_id: string;
-  project_number: string;
-  name: string;
-}
-
-export interface BillingStatus {
-  project_id: string;
-  billing_enabled: boolean | null;
-  message?: string;
-}
-
-export interface DirectoryCheckResponse {
-  available: boolean;
-  owned_by_you: boolean;
-  error?: string;
-}
-
-export interface PublicArcadeEntry {
-  slug: string;
-  name: string;
-  api_url: string;
-}
-
-export interface DirectoryRegisterResponse {
-  slug: string;
-  name: string;
-  api_url: string;
-  player_url: string;
-  admin_url: string;
-}
-
-export interface DeployRequest {
-  slug: string;
-  arcade_name: string;
-  project_id: string;
-  region: string;
-  service_name: string;
-  admin_emails: string;
-  timezone: string;
-  title_prefix: string;
-  auto_update: boolean;
-  release_tag?: string;
-}
-
-export interface DeployProgressEvent {
-  step: string;
-  status: "running" | "done" | "warning" | "error";
-  message: string;
-}
-
-export interface DeployResult {
-  slug?: string;
-  arcade_name?: string;
-  player_url?: string;
-  admin_url?: string;
-  project_id: string;
-  project_number: string;
-  region: string;
-  service_name: string;
-  service_url: string;
-  public_url: string;
-  release_tag: string;
-  auto_update: boolean;
-  scheduler_job: string;
-  oauth_ready: boolean;
-  callback_url: string;
-  consent_url: string;
-  scopes_url?: string;
-  audience_url?: string;
-  create_oauth_url: string;
-}
-
-export interface ConfigureOAuthRequest {
-  project_id: string;
-  region: string;
-  service_name: string;
-  public_url: string;
-  oauth_json?: string;
-  client_id?: string;
-  client_secret?: string;
+  cab_token?: string;
+  daemon_token?: string;
 }

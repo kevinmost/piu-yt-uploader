@@ -66,12 +66,11 @@ python3 -c 'import tomllib; tomllib.load(open("mise.toml","rb")); tomllib.load(o
 """
 
 [tasks.build]
-description = "Build static binaries for server, hub, and Windows daemon"
+description = "Build static binaries for server and Windows daemon"
 depends = ["web:build"]
 run = """
 mkdir -p dist
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/server ./cmd/server
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/hub ./cmd/hub
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/stream-cab-daemon-windows-amd64.exe ./cmd/daemon
 """
 
@@ -111,12 +110,16 @@ description = "Verify fnox secrets resolve cleanly"
 run = "fnox check --all"
 
 [tasks."fnox:store-gcloud-api-credentials"]
-description = "Guided setup to create the Hub's Google OAuth client and encrypt its ID/secret into fnox.toml"
+description = "Guided setup to create the shared Google OAuth client and encrypt its ID/secret into fnox.toml"
 run = "fnox exec -- bash deploy/store-hub-oauth.sh"
 
 [tasks."fnox:store-cloudflare-token"]
 description = "Guided setup to store a scoped Cloudflare DNS API token in fnox.toml for automatic DNS setup"
 run = "fnox exec -- bash deploy/store-cloudflare-token.sh"
+
+[tasks."fnox:store-r2-credentials"]
+description = "Guided setup to store Cloudflare R2 preview storage credentials in fnox.toml"
+run = "fnox exec -- bash deploy/store-r2-credentials.sh"
 
 [tasks."gcloud:auth"]
 description = "Sign into Google Cloud interactively inside the hermetic .gcloud/ dir"
@@ -133,29 +136,51 @@ fnox exec -- sh -c '
 """
 
 [tasks."hub:bootstrap-sa"]
-description = "Create a Hub deployer service account, ensure Firestore, and configure keyless GitHub Actions WIF in fnox.toml"
+description = "Create a deployer service account, ensure Firestore, and configure keyless GitHub Actions WIF in fnox.toml"
 run = "fnox exec -- bash deploy/bootstrap-hub-sa.sh"
 
-[tasks."hub:dev"]
-description = "Run the Stream Cab Hub locally (in-memory directory) using fnox secrets"
+[tasks.dev]
+description = "Run Stream Cab locally (SQLite + disk blobs) reading optional OAuth, admin, and R2 config from fnox"
 depends = ["web:build"]
 run = """
 fnox exec -- sh -c '
-  unset HOST_GCP_PROJECT_ID GOOGLE_APPLICATION_CREDENTIALS
+  unset GCP_PROJECT_ID GOOGLE_APPLICATION_CREDENTIALS
   LOCAL_URL="http://localhost:${PORT:-8080}"
-  export BASE_URL="${LOCAL_URL}"
+  export STORE_BACKEND="sqlite"
+  export PUBLIC_BASE_URL="${LOCAL_URL}"
   export GOOGLE_CLIENT_ID="${HUB_GOOGLE_CLIENT_ID:-${GOOGLE_CLIENT_ID:-}}"
   export GOOGLE_CLIENT_SECRET="${HUB_GOOGLE_CLIENT_SECRET:-${GOOGLE_CLIENT_SECRET:-}}"
-  exec go run ./cmd/hub
+  export SUPER_ADMIN_EMAILS="${HUB_ADMIN_EMAILS:-${SUPER_ADMIN_EMAILS:-}}"
+  exec go run ./cmd/server
 '
 """
 
+[tasks."hub:dev"]
+description = "Alias for `mise run dev` (runs cmd/server locally with fnox secrets)"
+depends = ["web:build"]
+run = """
+fnox exec -- sh -c '
+  unset GCP_PROJECT_ID GOOGLE_APPLICATION_CREDENTIALS
+  LOCAL_URL="http://localhost:${PORT:-8080}"
+  export STORE_BACKEND="sqlite"
+  export PUBLIC_BASE_URL="${LOCAL_URL}"
+  export GOOGLE_CLIENT_ID="${HUB_GOOGLE_CLIENT_ID:-${GOOGLE_CLIENT_ID:-}}"
+  export GOOGLE_CLIENT_SECRET="${HUB_GOOGLE_CLIENT_SECRET:-${GOOGLE_CLIENT_SECRET:-}}"
+  export SUPER_ADMIN_EMAILS="${HUB_ADMIN_EMAILS:-${SUPER_ADMIN_EMAILS:-}}"
+  exec go run ./cmd/server
+'
+"""
+
+[tasks.deploy]
+description = "Deploy Stream Cab to Cloud Run using fnox secrets and hermetic gcloud"
+run = "fnox exec -- bash deploy/deploy-hub.sh"
+
 [tasks."hub:deploy"]
-description = "Deploy the Stream Cab Hub to Cloud Run using fnox secrets and hermetic gcloud"
+description = "Alias for `mise run deploy`"
 run = "fnox exec -- bash deploy/deploy-hub.sh"
 
 [tasks."hub:logs"]
-description = "Read recent Cloud Run logs for the Stream Cab Hub"
+description = "Read recent Cloud Run logs for Stream Cab"
 run = """
 fnox exec -- sh -c '
   unset GOOGLE_APPLICATION_CREDENTIALS CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE
@@ -167,6 +192,6 @@ fnox exec -- sh -c '
 """
 
 [tasks."server:dev"]
-description = "Run the per-arcade Cloud Run server locally (SQLite fallback)"
+description = "Run Stream Cab locally without fnox (SQLite + disk blobs fallback)"
 depends = ["web:build"]
 run = "sh -c 'unset GCP_PROJECT_ID GOOGLE_APPLICATION_CREDENTIALS; exec go run ./cmd/server'"
