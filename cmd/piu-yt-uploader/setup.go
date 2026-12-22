@@ -36,7 +36,7 @@ func runSetup(args []string, logger *slog.Logger) error {
 		_ = json.Unmarshal(raw, &cfg)
 	}
 	if cfg.PublicBaseURL == "http://localhost:8080" {
-		cfg.PublicBaseURL = "https://piu-yt.kevinmost.com"
+		cfg.PublicBaseURL = ""
 	}
 
 	vault := secrets.DefaultVault(cfg.SecretsVaultPath())
@@ -57,7 +57,7 @@ func runSetup(args []string, logger *slog.Logger) error {
 		fmt.Println()
 	}
 
-	cfg.PublicBaseURL = promptText(reader, "Public URL", cfg.PublicBaseURL)
+	cfg.PublicBaseURL = promptText(reader, "Public URL (e.g. https://piu-yt.example.com)", cfg.PublicBaseURL)
 	cfg.OBSWsURL = promptText(reader, "OBS WebSocket URL", cfg.OBSWsURL)
 
 	bundle := existing

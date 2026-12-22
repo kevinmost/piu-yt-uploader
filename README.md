@@ -26,12 +26,12 @@ See [DESIGN.md](DESIGN.md) for the full architecture and design rationale.
      - *Note:* As of November 2026, YouTube no longer locks uploads from unverified API projects to private, and default quota includes **100 video uploads/day**. Publish to Production (up to 100 lifetime users behind the unverified-app prompt) or complete free Sensitive Scope verification (~3–5 business days) to lift both limits.
    - Create an **OAuth 2.0 Web application** client with Authorized redirect URI:
      ```
-     https://piu-yt.kevinmost.com/auth/google/callback
+     https://piu-yt.example.com/auth/google/callback
      ```
    - Copy the **Client ID** and **Client Secret**.
 2. **Cloudflare Zero Trust:**
-   - Create a Tunnel → add Public Hostname `piu-yt.kevinmost.com` → `http://127.0.0.1:8080` → copy the **Tunnel Token** (you do **not** need to install `cloudflared` separately).
-   - Create a **Cloudflare Access** Self-Hosted application for `piu-yt.kevinmost.com` with your club access policy. *(Optional for Google OAuth verification: add a Bypass policy for `/privacy` and `/`.)*
+   - Create a Tunnel → add Public Hostname `piu-yt.example.com` → `http://127.0.0.1:8080` → copy the **Tunnel Token** (you do **not** need to install `cloudflared` separately).
+   - Create a **Cloudflare Access** Self-Hosted application for `piu-yt.example.com` with your club access policy. *(Optional for Google OAuth verification: add a Bypass policy for `/privacy` and `/`.)*
 3. **OBS Studio (v28+):**
    - Go to **Tools → WebSocket Server Settings**, enable the server (port `4455`), enable authentication, and copy the **Server Password**.
    - Make sure **Replay Buffer** is running.

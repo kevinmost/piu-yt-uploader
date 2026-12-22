@@ -8,14 +8,14 @@ Let Pump It Up players at a semi-public club/community cab export the current 15
 
 ```
 Player's Phone (Wi-Fi or Cell)
-        │ HTTPS (piu-yt.kevinmost.com)
+        │ HTTPS (piu-yt.example.com)
         ▼
 Cloudflare Access (club gating)
         │
         ▼
 piu-yt-uploader.exe (single Go binary, embedded web UI + SQLite + Windows DPAPI vault)
    ├── Managed cloudflared child process (auto-downloaded, TUNNEL_TOKEN via env, Windows Job Object)
-   │     └── Proxies piu-yt.kevinmost.com -> http://127.0.0.1:8080
+   │     └── Proxies piu-yt.example.com -> http://127.0.0.1:8080
    ├── Windows DPAPI Secrets Vault (data/secrets.dpapi — zero plaintext secrets on disk)
    ├── OBS WebSocket v5 client (ws://127.0.0.1:4455)
    │     └── Serialized SaveReplayBuffer -> ReplayBufferSaved (leaves original OBS file untouched)
@@ -30,9 +30,9 @@ piu-yt-uploader.exe (single Go binary, embedded web UI + SQLite + Windows DPAPI 
 ## Key Design Decisions
 
 ### 1. Access Control & Google OAuth
-- **Hosting:** Exposed at `https://piu-yt.kevinmost.com` via **Cloudflare Tunnel**, gated by **Cloudflare Access**.
+- **Hosting:** Exposed at `https://piu-yt.example.com` via **Cloudflare Tunnel**, gated by **Cloudflare Access**.
   - Because the video stays on the OBS PC and uploads straight to YouTube, Cloudflare's 100 MB request limit is never hit.
-  - Note for future Google OAuth verification: if you later submit for Sensitive Scope verification (to remove the 100-lifetime-user cap and unverified-app warning), add a Cloudflare Access Bypass rule for `/` and `/privacy` (or host the privacy policy on `kevinmost.com`).
+  - Note for future Google OAuth verification: if you later submit for Sensitive Scope verification (to remove the 100-lifetime-user cap and unverified-app warning), add a Cloudflare Access Bypass rule for `/` and `/privacy` (or host the privacy policy on `example.com`).
 - **OAuth Scopes:** Minimal scope set: `openid email profile` (non-sensitive) + `https://www.googleapis.com/auth/youtube.upload` (the single sensitive scope needed). Uses Authorization Code Flow with PKCE (`S256`) and CSRF `state`.
 - **Persistent Sessions:** Returning regulars stay signed in via an `HttpOnly`, `SameSite=Lax` (and `Secure` over HTTPS) session cookie backed by SQLite. Refresh tokens are encrypted at rest with **AES-256-GCM** using a server-side key stored in the app's data directory (or provided via config/env).
 

@@ -1,6 +1,6 @@
 {
   "listen_addr": "127.0.0.1:8080",
-  "public_base_url": "https://piu-yt.kevinmost.com",
+  "public_base_url": "https://piu-yt.example.com",
   "data_dir": "./data",
   "obs_ws_url": "ws://127.0.0.1:4455",
   "obs_save_timeout_sec": 30,
