@@ -63,6 +63,14 @@ if ! gcloud iam service-accounts describe "${SA_EMAIL}" --project="${GCP_PROJECT
   gcloud iam service-accounts create "${SA_NAME}" \
     --display-name="PIU Replay Uploader Installer Deployer" \
     --project="${GCP_PROJECT_ID}"
+  echo "Waiting for service account to propagate..."
+  sleep 5
+  for _ in $(seq 1 10); do
+    if gcloud iam service-accounts describe "${SA_EMAIL}" --project="${GCP_PROJECT_ID}" >/dev/null 2>&1; then
+      break
+    fi
+    sleep 2
+  done
 fi
 
 ROLES=(
@@ -76,11 +84,32 @@ ROLES=(
   roles/viewer
 )
 
+bind_project_role() {
+  local role="$1"
+  local max_attempts=6
+  local attempt=1
+  local output=""
+  while true; do
+    if output="$(gcloud projects add-iam-policy-binding "${GCP_PROJECT_ID}" \
+      --member="serviceAccount:${SA_EMAIL}" \
+      --role="${role}" \
+      --condition=None 2>&1)"; then
+      return 0
+    fi
+    if [[ "${attempt}" -lt "${max_attempts}" && "${output}" == *"does not exist"* ]]; then
+      echo "Waiting for service account propagation (attempt ${attempt}/${max_attempts})..."
+      sleep $((attempt * 2))
+      attempt=$((attempt + 1))
+      continue
+    fi
+    echo "${output}" >&2
+    return 1
+  done
+}
+
 echo "=== Granting deployer IAM roles to ${SA_EMAIL} ==="
 for role in "${ROLES[@]}"; do
-  gcloud projects add-iam-policy-binding "${GCP_PROJECT_ID}" \
-    --member="serviceAccount:${SA_EMAIL}" \
-    --role="${role}" >/dev/null
+  bind_project_role "${role}"
 done
 
 TMP_KEY=""
