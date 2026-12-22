@@ -109,10 +109,12 @@ if (Test-Path $DataDir) {
 }
 
 # 5. Register Scheduled Tasks under the current user (required so Windows DPAPI can decrypt data\secrets.dpapi)
+# Use conhost.exe --headless so the Interactive task runs with zero visible console window or taskbar icon.
+$Conhost = "$env:SystemRoot\System32\conhost.exe"
 $CurrentUserId = "$env:USERDOMAIN\$env:USERNAME"
 $Principal = New-ScheduledTaskPrincipal -UserId $CurrentUserId -LogonType Interactive -RunLevel Limited
 
-$RunAction = New-ScheduledTaskAction -Execute $ExePath -WorkingDirectory $InstallDir
+$RunAction = New-ScheduledTaskAction -Execute $Conhost -Argument "--headless `"$ExePath`"" -WorkingDirectory $InstallDir
 $RunTrigger = New-ScheduledTaskTrigger -AtLogOn -User $CurrentUserId
 $RunSettings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `
@@ -133,8 +135,8 @@ Register-ScheduledTask `
     -Force | Out-Null
 
 $UpdateAction = New-ScheduledTaskAction `
-    -Execute $ExePath `
-    -Argument "self-update -repo $Repo -restart-task $TaskName" `
+    -Execute $Conhost `
+    -Argument "--headless `"$ExePath`" self-update -repo $Repo -restart-task $TaskName" `
     -WorkingDirectory $InstallDir
 $UpdateTrigger = New-ScheduledTaskTrigger -Daily -At 4:00am
 $UpdateSettings = New-ScheduledTaskSettingsSet `
