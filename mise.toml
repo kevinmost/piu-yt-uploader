@@ -2,7 +2,9 @@
 go = "1.26.0"
 fnox = "latest"
 age = "latest"
-gcloud = "latest"
+jq = "latest"
+python = "3.14"
+gcloud = { version = "latest", components = ["beta"], depends = ["python"] }
 
 [env]
 # Hermetic project-local gcloud configuration, isolated from ~/.config/gcloud.
@@ -23,10 +25,12 @@ run = "go test -race ./..."
 [tasks.lint]
 description = "Run vet, JS syntax checks, and shell syntax checks"
 depends = ["vet"]
+tools = { node = "22" }
 run = """
 node --check internal/cloudserver/static/app.js
 node --check internal/installer/static/app.js
 bash -n deploy/*.sh
+python3 -c 'import tomllib; tomllib.load(open("mise.toml","rb")); tomllib.load(open("fnox.toml","rb"))'
 """
 
 [tasks.build]

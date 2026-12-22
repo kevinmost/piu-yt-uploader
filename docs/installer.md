@@ -31,7 +31,7 @@ Everything needed to build, encrypt secrets, and deploy the installer is pinned 
 mise install
 ```
 
-This installs pinned `go`, `fnox`, `age`, and `gcloud` with `CLOUDSDK_CONFIG` isolated to `.gcloud/`. (*macOS note:* `vfox-gcloud` requires Python 3.11+ on `PATH`.)
+This installs pinned `go`, `fnox`, `age`, `jq`, `python` (so macOS `gcloud` works without Homebrew Python), and `gcloud` (including the `beta` component for custom domain mappings), with `CLOUDSDK_CONFIG` isolated to `.gcloud/`. Nothing else is needed beyond `mise` and a standard shell (`bash`/`curl`, built-in on macOS and Linux; Git Bash or WSL on Windows).
 
 ### Step 2: Generate your `age` key
 

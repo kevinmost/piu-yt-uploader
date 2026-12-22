@@ -185,14 +185,22 @@ upsert_secret() {
   printf '%s' "${value}" | gcloud secrets versions add "${name}" --data-file=- --project="${GCP_PROJECT_ID}" >/dev/null
 }
 
+rand_hex32() {
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex 32
+  else
+    python3 -c 'import secrets; print(secrets.token_hex(32))'
+  fi
+}
+
 echo "=== Ensuring internal encryption & auto-update secrets in Secret Manager ==="
 if ! gcloud secrets describe "piu-token-encryption-key" --project="${GCP_PROJECT_ID}" >/dev/null 2>&1; then
-  ENC_KEY="$(openssl rand -hex 32)"
+  ENC_KEY="$(rand_hex32)"
   upsert_secret "piu-token-encryption-key" "${ENC_KEY}"
 fi
 
 if ! gcloud secrets describe "piu-auto-update-secret" --project="${GCP_PROJECT_ID}" >/dev/null 2>&1; then
-  UPD_SECRET="$(openssl rand -hex 32)"
+  UPD_SECRET="$(rand_hex32)"
   upsert_secret "piu-auto-update-secret" "${UPD_SECRET}"
 fi
 
