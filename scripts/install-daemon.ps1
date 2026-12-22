@@ -82,8 +82,9 @@ Write-Host "SHA-256 verified ($($Release.tag_name))." -ForegroundColor Green
 
 if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
     Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 800
 }
+Stop-Process -Name "stream-cab-daemon" -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 800
 Move-Item -Force -Path $TmpExe -Destination $ExePath
 
 # 3. Best-effort install ffmpeg via winget (used for 5-min time-lapses, thumbs, and 14:55 start-trimming)
@@ -105,7 +106,7 @@ if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
 # 4. Run interactive DPAPI setup wizard inside $InstallDir
 Push-Location $InstallDir
 try {
-    & $ExePath setup
+    & $ExePath setup -no-restart
     if ($LASTEXITCODE -ne 0) {
         throw "stream-cab-daemon.exe setup exited with code $LASTEXITCODE"
     }
@@ -144,6 +145,7 @@ Register-ScheduledTask `
     -Description "Stream Cab Daemon (outbound OBS replay sync + direct YouTube uploader)" `
     -Force | Out-Null
 
+Stop-Process -Name "stream-cab-daemon" -Force -ErrorAction SilentlyContinue
 Start-ScheduledTask -TaskName $TaskName
 
 Write-Host ""
@@ -153,4 +155,4 @@ Write-Host "  - Secrets:     $DataDir\daemon-secrets.dpapi (Windows DPAPI encryp
 Write-Host "  - Logs:        $DataDir\daemon.log"
 Write-Host "  - Tail logs:   Get-Content `"$DataDir\daemon.log`" -Tail 50 -Wait"
 Write-Host "  - Startup:     Scheduled Task '$TaskName' (headless, running now)"
-Write-Host "  - Updates:     Managed automatically by your Cloud Run server to match its exact release tag"
+Write-Host "  - Updates:     Managed automatically by your Stream Cab server to match its exact release tag"

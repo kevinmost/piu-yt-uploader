@@ -297,6 +297,12 @@ func main() {
 func runDaemonSetup(args []string) error {
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
 	configPath := fs.String("config", "daemon.json", "Path to non-secret daemon.json")
+	defaultTaskName := "StreamCab-Daemon"
+	if v := envOr("STREAM_CAB_TASK_NAME"); v != "" {
+		defaultTaskName = strings.TrimSpace(v)
+	}
+	taskName := fs.String("task-name", defaultTaskName, "Windows Scheduled Task name to restart after saving ('' disables auto-restart)")
+	noRestart := fs.Bool("no-restart", false, "Do not restart the Windows Scheduled Task after saving")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -323,7 +329,7 @@ func runDaemonSetup(args []string) error {
 	}
 	fmt.Println()
 
-	cfg.ServerURL = promptText(r, "Cloud Run Server URL (e.g. https://stream-cab-xxxx.run.app)", cfg.ServerURL)
+	cfg.ServerURL = promptText(r, "Stream Cab Server URL", cfg.ServerURL)
 	cfg.OBSWsURL = promptText(r, "OBS WebSocket URL", cfg.OBSWsURL)
 
 	bundle := existing
@@ -351,6 +357,9 @@ func runDaemonSetup(args []string) error {
 			return err
 		}
 		fmt.Printf("\nSaved daemon config to %s (mode 0600).\n", *configPath)
+	}
+	if !*noRestart && restartTaskIfExists(*taskName) {
+		fmt.Printf("Restarted Windows Scheduled Task %q with updated settings.\n", *taskName)
 	}
 	fmt.Println("Daemon setup complete!")
 	return nil
@@ -423,7 +432,11 @@ func promptText(r *bufio.Reader, label, def string) string {
 func promptSecret(r *bufio.Reader, label, existing string, required bool) string {
 	for {
 		if existing != "" {
-			fmt.Printf("%s [Enter to keep existing]: ", label)
+			if required {
+				fmt.Printf("%s [Enter to keep existing]: ", label)
+			} else {
+				fmt.Printf("%s [Enter to keep existing, '-' to clear]: ", label)
+			}
 		} else {
 			fmt.Printf("%s: ", label)
 		}
@@ -441,6 +454,9 @@ func promptSecret(r *bufio.Reader, label, existing string, required bool) string
 		} else {
 			line, _ := r.ReadString('\n')
 			val = strings.TrimSpace(line)
+		}
+		if !required && existing != "" && val == "-" {
+			return ""
 		}
 		if val == "" {
 			if existing != "" {

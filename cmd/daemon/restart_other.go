@@ -19,3 +19,7 @@ func scheduleSelfRestart(_ string, logger *slog.Logger) {
 		logger.Error("Re-exec failed after update; exiting so supervisor can restart", "err", err)
 	}
 }
+
+func restartTaskIfExists(_ string) bool {
+	return false
+}
