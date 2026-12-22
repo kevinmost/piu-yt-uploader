@@ -435,6 +435,7 @@ func newTestServer(t *testing.T, ts *httptest.Server, baseURL string, dir Direct
 	t.Helper()
 	prov := NewProvisioner(ts.Client(), fakeEndpoints(ts.URL))
 	prov.pollInterval = 5 * time.Millisecond
+	prov.apiPropagationWait = 250 * time.Millisecond
 	srv, err := NewServer(Config{
 		Version:            "v0.4.0",
 		BaseURL:            baseURL,
@@ -596,6 +597,13 @@ func TestFullHubDeployFlow(t *testing.T) {
 	}
 	if !foundOrigins || !foundPrefix {
 		t.Fatalf("missing ALLOWED_FRONTEND_ORIGINS (%v) or TITLE_PREFIX (%v) in Cloud Run env: %+v", foundOrigins, foundPrefix, gcp.runService.Template.Containers[0].Env)
+	}
+	res := gcp.runService.Template.Containers[0].Resources
+	if !res.CPUIdle {
+		t.Fatalf("expected Cloud Run container resources.cpuIdle=true, got false")
+	}
+	if res.Limits["memory"] != "256Mi" {
+		t.Fatalf("expected Cloud Run container memory limit 256Mi, got %q", res.Limits["memory"])
 	}
 
 	// Verify entry was persisted in directory.
@@ -942,4 +950,68 @@ func extractMetaContent(t *testing.T, page, metaName string) string {
 		t.Fatalf("unterminated meta tag %q", metaName)
 	}
 	return html.UnescapeString(rest[:end])
+}
+
+func TestEnsureFirestoreRetriesAPIPropagation(t *testing.T) {
+	t.Run("retries service_disabled until API propagates then creates database", func(t *testing.T) {
+		var getCalls, postCalls int
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.Method {
+			case http.MethodGet:
+				getCalls++
+				if getCalls <= 2 {
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = w.Write([]byte(`{"error":{"message":"Cloud Firestore API has not been used in project my-proj before or it is disabled."}}`))
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":{"message":"not found"}}`))
+			case http.MethodPost:
+				postCalls++
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"done":true}`))
+			default:
+				http.Error(w, "unexpected method", http.StatusMethodNotAllowed)
+			}
+		}))
+		defer ts.Close()
+
+		ep := DefaultEndpoints()
+		ep.Firestore = ts.URL
+		prov := NewProvisioner(ts.Client(), ep)
+		prov.pollInterval = 5 * time.Millisecond
+		prov.apiPropagationWait = 250 * time.Millisecond
+
+		if err := prov.ensureFirestore(context.Background(), "tok", "my-proj", "us-central1"); err != nil {
+			t.Fatalf("expected ensureFirestore to succeed after API propagation, got: %v", err)
+		}
+		if getCalls != 3 || postCalls != 1 {
+			t.Fatalf("expected 3 GET calls and 1 POST call, got get=%d post=%d", getCalls, postCalls)
+		}
+	})
+
+	t.Run("fails immediately on non-propagation 403", func(t *testing.T) {
+		var getCalls int
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			getCalls++
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"message":"Caller does not have permission"}}`))
+		}))
+		defer ts.Close()
+
+		ep := DefaultEndpoints()
+		ep.Firestore = ts.URL
+		prov := NewProvisioner(ts.Client(), ep)
+		prov.pollInterval = 5 * time.Millisecond
+		prov.apiPropagationWait = 250 * time.Millisecond
+
+		if err := prov.ensureFirestore(context.Background(), "tok", "my-proj", "us-central1"); err == nil {
+			t.Fatalf("expected ensureFirestore to fail on permission 403")
+		}
+		if getCalls != 1 {
+			t.Fatalf("expected 1 GET call (no retry on non-propagation 403), got %d", getCalls)
+		}
+	})
 }

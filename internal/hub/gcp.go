@@ -236,10 +236,11 @@ func normalizeEmailList(raw string) []string {
 
 // Provisioner executes GCP REST API calls on behalf of a signed-in user token.
 type Provisioner struct {
-	httpClient   *http.Client
-	endpoints    Endpoints
-	pollInterval time.Duration
-	maxWait      time.Duration
+	httpClient         *http.Client
+	endpoints          Endpoints
+	pollInterval       time.Duration
+	maxWait            time.Duration
+	apiPropagationWait time.Duration
 }
 
 // NewProvisioner constructs a Provisioner with production endpoints.
@@ -251,10 +252,11 @@ func NewProvisioner(client *http.Client, endpoints Endpoints) *Provisioner {
 		endpoints = DefaultEndpoints()
 	}
 	return &Provisioner{
-		httpClient:   client,
-		endpoints:    endpoints,
-		pollInterval: 2 * time.Second,
-		maxWait:      4 * time.Minute,
+		httpClient:         client,
+		endpoints:          endpoints,
+		pollInterval:       2 * time.Second,
+		maxWait:            4 * time.Minute,
+		apiPropagationWait: 45 * time.Second,
 	}
 }
 
@@ -331,20 +333,87 @@ func (p *Provisioner) doJSON(ctx context.Context, token, method, rawURL string, 
 	return resp.StatusCode, nil
 }
 
-func (p *Provisioner) doRetry(ctx context.Context, token, method, rawURL string, reqBody, out any) (int, error) {
-	var lastErr error
-	var lastStatus int
-	wait := 750 * time.Millisecond
-	for attempt := 0; attempt < 4; attempt++ {
+func isAPIPropagationError(err error) bool {
+	var ae *apiError
+	if !errors.As(err, &ae) || ae.StatusCode != http.StatusForbidden {
+		return false
+	}
+	msg := strings.ToLower(ae.Message + " " + ae.Body)
+	return strings.Contains(msg, "service_disabled") ||
+		strings.Contains(msg, "has not been used in project") ||
+		strings.Contains(msg, "it is disabled") ||
+		strings.Contains(msg, "api is not enabled") ||
+		strings.Contains(msg, "not enabled")
+}
+
+func (p *Provisioner) waitInterval() time.Duration {
+	if p.pollInterval > 0 {
+		return p.pollInterval
+	}
+	return 2 * time.Second
+}
+
+func (p *Provisioner) propagationBudget() time.Duration {
+	if p.apiPropagationWait > 0 {
+		return p.apiPropagationWait
+	}
+	return 45 * time.Second
+}
+
+// doWaitAPI retries newly enabled API propagation 403s (up to apiPropagationWait)
+// and transient 429/502/503/504 responses, while returning 404/409 immediately.
+func (p *Provisioner) doWaitAPI(ctx context.Context, token, method, rawURL string, reqBody, out any) (int, error) {
+	propDeadline := time.Now().Add(p.propagationBudget())
+	transientWait := 750 * time.Millisecond
+	transientAttempts := 0
+	for {
 		status, err := p.doJSON(ctx, token, method, rawURL, reqBody, out)
 		if err == nil {
 			return status, nil
 		}
-		lastStatus = status
-		lastErr = err
-		if status != http.StatusTooManyRequests && status != http.StatusServiceUnavailable && status != http.StatusBadGateway && status != http.StatusGatewayTimeout && status != http.StatusConflict {
+		if isAPIPropagationError(err) && time.Now().Before(propDeadline) {
+			select {
+			case <-ctx.Done():
+				return status, ctx.Err()
+			case <-time.After(p.waitInterval()):
+			}
+			continue
+		}
+		if (status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable || status == http.StatusBadGateway || status == http.StatusGatewayTimeout) && transientAttempts < 3 {
+			transientAttempts++
+			select {
+			case <-ctx.Done():
+				return status, ctx.Err()
+			case <-time.After(transientWait):
+				transientWait *= 2
+			}
+			continue
+		}
+		return status, err
+	}
+}
+
+func (p *Provisioner) doRetry(ctx context.Context, token, method, rawURL string, reqBody, out any) (int, error) {
+	propDeadline := time.Now().Add(p.propagationBudget())
+	wait := 750 * time.Millisecond
+	attempts := 0
+	for {
+		status, err := p.doJSON(ctx, token, method, rawURL, reqBody, out)
+		if err == nil {
+			return status, nil
+		}
+		if isAPIPropagationError(err) && time.Now().Before(propDeadline) {
+			select {
+			case <-ctx.Done():
+				return status, ctx.Err()
+			case <-time.After(p.waitInterval()):
+			}
+			continue
+		}
+		if attempts >= 3 || (status != http.StatusTooManyRequests && status != http.StatusServiceUnavailable && status != http.StatusBadGateway && status != http.StatusGatewayTimeout && status != http.StatusConflict) {
 			return status, err
 		}
+		attempts++
 		select {
 		case <-ctx.Done():
 			return status, ctx.Err()
@@ -352,7 +421,6 @@ func (p *Provisioner) doRetry(ctx context.Context, token, method, rawURL string,
 			wait *= 2
 		}
 	}
-	return lastStatus, lastErr
 }
 
 // ListProjects returns active GCP projects accessible to the user token.
@@ -508,7 +576,7 @@ func (p *Provisioner) enableAPIs(ctx context.Context, token, projectID string) e
 func (p *Provisioner) ensureFirestore(ctx context.Context, token, projectID, region string) error {
 	getURL := fmt.Sprintf("%s/v1/projects/%s/databases/%s",
 		p.endpoints.Firestore, url.PathEscape(projectID), url.PathEscape("(default)"))
-	_, err := p.doJSON(ctx, token, http.MethodGet, getURL, nil, nil)
+	_, err := p.doWaitAPI(ctx, token, http.MethodGet, getURL, nil, nil)
 	if err == nil {
 		return nil
 	}
@@ -519,7 +587,7 @@ func (p *Provisioner) ensureFirestore(ctx context.Context, token, projectID, reg
 	createURL := fmt.Sprintf("%s/v1/projects/%s/databases?databaseId=%s",
 		p.endpoints.Firestore, url.PathEscape(projectID), url.QueryEscape("(default)"))
 	var op operation
-	_, err = p.doJSON(ctx, token, http.MethodPost, createURL, map[string]any{
+	_, err = p.doWaitAPI(ctx, token, http.MethodPost, createURL, map[string]any{
 		"type":       "FIRESTORE_NATIVE",
 		"locationId": region,
 	}, &op)
@@ -539,7 +607,7 @@ func (p *Provisioner) ensureFirestore(ctx context.Context, token, projectID, reg
 func (p *Provisioner) ensureArtifactRegistry(ctx context.Context, token, projectID, region, repo string) error {
 	getURL := fmt.Sprintf("%s/v1/projects/%s/locations/%s/repositories/%s",
 		p.endpoints.ArtifactReg, url.PathEscape(projectID), url.PathEscape(region), url.PathEscape(repo))
-	_, err := p.doJSON(ctx, token, http.MethodGet, getURL, nil, nil)
+	_, err := p.doWaitAPI(ctx, token, http.MethodGet, getURL, nil, nil)
 	if err == nil {
 		return nil
 	}
@@ -561,7 +629,7 @@ func (p *Provisioner) ensureArtifactRegistry(ctx context.Context, token, project
 		},
 	}
 	var op operation
-	_, err = p.doJSON(ctx, token, http.MethodPost, createURL, body, &op)
+	_, err = p.doWaitAPI(ctx, token, http.MethodPost, createURL, body, &op)
 	if err != nil {
 		if errors.As(err, &ae) && ae.StatusCode == http.StatusConflict {
 			return nil
@@ -585,7 +653,7 @@ func (p *Provisioner) ensureBucket(ctx context.Context, token, projectID, region
 			},
 		},
 	}
-	_, err := p.doJSON(ctx, token, http.MethodGet, getURL, nil, nil)
+	_, err := p.doWaitAPI(ctx, token, http.MethodGet, getURL, nil, nil)
 	if err == nil {
 		_, err = p.doRetry(ctx, token, http.MethodPatch, getURL, map[string]any{
 			"lifecycle":        lifecycle,
@@ -598,7 +666,7 @@ func (p *Provisioner) ensureBucket(ctx context.Context, token, projectID, region
 		return err
 	}
 	createURL := fmt.Sprintf("%s/storage/v1/b?project=%s", p.endpoints.Storage, url.QueryEscape(projectID))
-	_, err = p.doJSON(ctx, token, http.MethodPost, createURL, map[string]any{
+	_, err = p.doWaitAPI(ctx, token, http.MethodPost, createURL, map[string]any{
 		"name":             bucket,
 		"location":         region,
 		"iamConfiguration": map[string]any{"uniformBucketLevelAccess": map[string]any{"enabled": true}},
@@ -613,7 +681,7 @@ func (p *Provisioner) ensureBucket(ctx context.Context, token, projectID, region
 func (p *Provisioner) secretExists(ctx context.Context, token, projectID, name string) (bool, error) {
 	u := fmt.Sprintf("%s/v1/projects/%s/secrets/%s",
 		p.endpoints.SecretManager, url.PathEscape(projectID), url.PathEscape(name))
-	_, err := p.doJSON(ctx, token, http.MethodGet, u, nil, nil)
+	_, err := p.doWaitAPI(ctx, token, http.MethodGet, u, nil, nil)
 	if err == nil {
 		return true, nil
 	}
@@ -635,7 +703,7 @@ func (p *Provisioner) ensureSecret(ctx context.Context, token, projectID, name s
 	if !exists {
 		createURL := fmt.Sprintf("%s/v1/projects/%s/secrets?secretId=%s",
 			p.endpoints.SecretManager, url.PathEscape(projectID), url.QueryEscape(name))
-		_, err = p.doJSON(ctx, token, http.MethodPost, createURL, map[string]any{
+		_, err = p.doWaitAPI(ctx, token, http.MethodPost, createURL, map[string]any{
 			"replication": map[string]any{"automatic": map[string]any{}},
 		}, nil)
 		if err != nil {
@@ -716,7 +784,7 @@ func (p *Provisioner) bindIAMWrapped(ctx context.Context, token, getMethod, getU
 		if !addIAMBinding(&pol, role, member) {
 			return nil
 		}
-		_, err := p.doJSON(ctx, token, http.MethodPost, setURL, map[string]any{"policy": pol}, nil)
+		_, err := p.doWaitAPI(ctx, token, http.MethodPost, setURL, map[string]any{"policy": pol}, nil)
 		if err == nil {
 			return nil
 		}
@@ -743,7 +811,7 @@ func (p *Provisioner) bindBucketIAM(ctx context.Context, token, bucket, role, me
 		if !addIAMBinding(&pol, role, member) {
 			return nil
 		}
-		_, err := p.doJSON(ctx, token, http.MethodPut, u, pol, nil)
+		_, err := p.doWaitAPI(ctx, token, http.MethodPut, u, pol, nil)
 		if err == nil {
 			return nil
 		}
@@ -791,6 +859,17 @@ func secretEnv(name, secretName string) runEnvVar {
 	return ev
 }
 
+type runContainerResources struct {
+	Limits  map[string]string `json:"limits"`
+	CPUIdle bool              `json:"cpuIdle"`
+}
+
+type runContainer struct {
+	Image     string                `json:"image"`
+	Env       []runEnvVar           `json:"env,omitempty"`
+	Resources runContainerResources `json:"resources"`
+}
+
 type runService struct {
 	Name     string `json:"name,omitempty"`
 	URI      string `json:"uri,omitempty"`
@@ -799,13 +878,7 @@ type runService struct {
 			MinInstanceCount int `json:"minInstanceCount"`
 			MaxInstanceCount int `json:"maxInstanceCount"`
 		} `json:"scaling"`
-		Containers []struct {
-			Image     string      `json:"image"`
-			Env       []runEnvVar `json:"env,omitempty"`
-			Resources struct {
-				Limits map[string]string `json:"limits"`
-			} `json:"resources"`
-		} `json:"containers"`
+		Containers []runContainer `json:"containers"`
 	} `json:"template"`
 }
 
@@ -813,21 +886,19 @@ func buildRunServiceSpec(imageURI string, envVars []runEnvVar) runService {
 	var svc runService
 	svc.Template.Scaling.MinInstanceCount = 0
 	svc.Template.Scaling.MaxInstanceCount = 3
-	c := struct {
-		Image     string      `json:"image"`
-		Env       []runEnvVar `json:"env,omitempty"`
-		Resources struct {
-			Limits map[string]string `json:"limits"`
-		} `json:"resources"`
-	}{
+	// In Cloud Run v2, specifying resources defaults cpuIdle to false (always-allocated CPU),
+	// which rejects memory < 512Mi and disables request-based CPU throttling.
+	svc.Template.Containers = append(svc.Template.Containers, runContainer{
 		Image: imageURI,
 		Env:   envVars,
-	}
-	c.Resources.Limits = map[string]string{
-		"cpu":    "1",
-		"memory": "256Mi",
-	}
-	svc.Template.Containers = append(svc.Template.Containers, c)
+		Resources: runContainerResources{
+			Limits: map[string]string{
+				"cpu":    "1",
+				"memory": "256Mi",
+			},
+			CPUIdle: true,
+		},
+	})
 	return svc
 }
 
@@ -835,7 +906,7 @@ func (p *Provisioner) getRunService(ctx context.Context, token, projectID, regio
 	u := fmt.Sprintf("%s/v2/projects/%s/locations/%s/services/%s",
 		p.endpoints.CloudRun, url.PathEscape(projectID), url.PathEscape(region), url.PathEscape(serviceName))
 	var svc runService
-	_, err := p.doJSON(ctx, token, http.MethodGet, u, nil, &svc)
+	_, err := p.doWaitAPI(ctx, token, http.MethodGet, u, nil, &svc)
 	if err != nil {
 		return nil, err
 	}
@@ -899,7 +970,7 @@ func (p *Provisioner) ensureSchedulerJob(ctx context.Context, token, projectID, 
 	jobPath := fmt.Sprintf("%s/%s", parent, url.PathEscape(jobName))
 
 	var exists bool
-	if _, err := p.doJSON(ctx, token, http.MethodGet, jobPath, nil, nil); err == nil {
+	if _, err := p.doWaitAPI(ctx, token, http.MethodGet, jobPath, nil, nil); err == nil {
 		exists = true
 	} else {
 		var ae *apiError
