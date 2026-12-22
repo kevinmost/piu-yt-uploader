@@ -28,6 +28,10 @@
   const adminView = document.getElementById("admin-view");
   const adminRefreshBtn = document.getElementById("admin-refresh-btn");
   const adminLastUpdated = document.getElementById("admin-last-updated");
+  const serverVersionMeta = document.getElementById("server-version-meta");
+  const checkUpdatesBtn = document.getElementById("check-updates-btn");
+  const updateServerBtn = document.getElementById("update-server-btn");
+  const serverUpdateStatus = document.getElementById("server-update-status");
   const tokenRevealCard = document.getElementById("token-reveal-card");
   const tokenRevealValue = document.getElementById("token-reveal-value");
   const tokenCopyBtn = document.getElementById("token-copy-btn");
@@ -51,6 +55,11 @@
     adminPollTimer: null,
     adminCabCards: new Map(),
     adminUsersKey: "",
+    serverVersion: "",
+    desiredAgentVersion: "",
+    latestVersion: "",
+    canSelfUpdate: false,
+    versionChecked: false,
   };
 
   function showAlert(msg) {
@@ -719,13 +728,22 @@
 
     entry.healthBarEl.textContent = "";
 
-    // 1. Daemon status badge
+    // 1. Daemon status badge (highlights lockstep version sync if server is tagged and cab differs)
     if (cab.online) {
       const seen = formatSeenAgo(cab.last_seen_at) || "0s ago";
-      const ver = cab.agent_version ? " · " + cab.agent_version : "";
-      entry.healthBarEl.appendChild(
-        createHealthBadge("ok", "Daemon Online (seen " + seen + ver + ")")
-      );
+      const desired = state.desiredAgentVersion || "";
+      const agentVer = cab.agent_version || "";
+      if (desired && agentVer !== desired) {
+        const shownVer = agentVer || "unknown";
+        entry.healthBarEl.appendChild(
+          createHealthBadge("warn", "Agent " + shownVer + " → syncing to " + desired + " (" + seen + ")")
+        );
+      } else {
+        const ver = agentVer ? " · " + agentVer : "";
+        entry.healthBarEl.appendChild(
+          createHealthBadge("ok", "Daemon Online (seen " + seen + ver + ")")
+        );
+      }
     } else {
       const seen = formatSeenAgo(cab.last_seen_at);
       entry.healthBarEl.appendChild(
@@ -1154,6 +1172,15 @@
 
       createCabCard.classList.toggle("hidden", !data.is_global_admin);
 
+      if (typeof data.server_version === "string") state.serverVersion = data.server_version;
+      if (typeof data.desired_agent_version === "string") state.desiredAgentVersion = data.desired_agent_version;
+      state.canSelfUpdate = Boolean(data.can_self_update);
+      renderServerVersionCard();
+      if (!state.versionChecked) {
+        state.versionChecked = true;
+        checkServerVersion(false);
+      }
+
       const cabs = data.cabs || [];
       const seenIDs = new Set();
 
@@ -1206,6 +1233,111 @@
       }
     }
   }
+
+  function setServerUpdateStatus(kind, text) {
+    if (!text) {
+      serverUpdateStatus.className = "admin-test-result hidden";
+      serverUpdateStatus.textContent = "";
+      return;
+    }
+    serverUpdateStatus.className = "admin-test-result test-" + kind;
+    serverUpdateStatus.textContent = text;
+    serverUpdateStatus.classList.remove("hidden");
+  }
+
+  function renderServerVersionCard() {
+    const running = state.serverVersion || "unknown";
+    const latest = state.latestVersion || "";
+    const parts = ["Running " + running];
+    if (latest) {
+      if (latest === running) {
+        parts.push("up to date");
+      } else {
+        parts.push("latest release: " + latest);
+      }
+    }
+    if (state.desiredAgentVersion) {
+      parts.push("agents sync to " + state.desiredAgentVersion);
+    }
+    serverVersionMeta.textContent = parts.join(" · ");
+
+    const showUpdate = Boolean(state.canSelfUpdate && latest && latest !== running);
+    updateServerBtn.classList.toggle("hidden", !showUpdate);
+    if (showUpdate) {
+      updateServerBtn.textContent = "Update Server to " + latest;
+    }
+  }
+
+  async function checkServerVersion(force) {
+    checkUpdatesBtn.disabled = true;
+    checkUpdatesBtn.textContent = "Checking…";
+    if (force) setServerUpdateStatus("", "");
+    try {
+      const url = force ? "/api/admin/version?force=1" : "/api/admin/version";
+      const resp = await fetch(url, { credentials: "same-origin" });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        if (force) setServerUpdateStatus("err", "✗ Could not check updates: " + (data.error || "HTTP " + resp.status));
+        return;
+      }
+      if (typeof data.server_version === "string") state.serverVersion = data.server_version;
+      if (typeof data.desired_agent_version === "string") state.desiredAgentVersion = data.desired_agent_version;
+      if (typeof data.latest_version === "string") state.latestVersion = data.latest_version;
+      state.canSelfUpdate = Boolean(data.can_self_update);
+      renderServerVersionCard();
+      if (data.check_error) {
+        if (force) setServerUpdateStatus("err", "✗ GitHub check failed: " + data.check_error);
+      } else if (force) {
+        if (data.update_available) {
+          setServerUpdateStatus("pending", "Update available: " + data.latest_version + (state.canSelfUpdate ? " — click Update Server to roll out." : " — ask a global admin to update."));
+        } else {
+          setServerUpdateStatus("ok", "✓ Server is up to date (" + (data.server_version || "unknown") + ").");
+        }
+      }
+    } catch (err) {
+      if (force) setServerUpdateStatus("err", "✗ Network error: " + err.message);
+    } finally {
+      checkUpdatesBtn.disabled = false;
+      checkUpdatesBtn.textContent = "Check for Updates";
+    }
+  }
+
+  async function triggerServerUpdate() {
+    const target = state.latestVersion;
+    if (!target) return;
+    if (!window.confirm("Update Cloud Run server from " + (state.serverVersion || "current") + " to " + target + "? Connected cab agents will automatically sync to " + target + " after the new revision is live.")) {
+      return;
+    }
+    updateServerBtn.disabled = true;
+    updateServerBtn.textContent = "Updating…";
+    setServerUpdateStatus("pending", "Rolling Cloud Run to " + target + "…");
+    try {
+      const resp = await fetch("/api/admin/server-update", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tag: target }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        setServerUpdateStatus("err", "✗ Update failed: " + (data.error || "HTTP " + resp.status));
+        return;
+      }
+      if (!data.updated) {
+        setServerUpdateStatus("ok", "✓ Already running " + (data.to_version || target) + ".");
+        return;
+      }
+      setServerUpdateStatus("ok", "✓ Rollout started for " + data.to_version + ". Refresh in ~30 seconds; cab agents will sync automatically once it is live.");
+    } catch (err) {
+      setServerUpdateStatus("err", "✗ Network error: " + err.message);
+    } finally {
+      updateServerBtn.disabled = false;
+      renderServerVersionCard();
+    }
+  }
+
+  checkUpdatesBtn.addEventListener("click", () => checkServerVersion(true));
+  updateServerBtn.addEventListener("click", triggerServerUpdate);
 
   adminRefreshBtn.addEventListener("click", () => {
     showAlert("");

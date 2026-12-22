@@ -19,7 +19,13 @@ import (
 	"github.com/kevinmost/piu-yt-uploader/internal/cloudstore"
 	"github.com/kevinmost/piu-yt-uploader/internal/media"
 	"github.com/kevinmost/piu-yt-uploader/internal/obs"
+	"github.com/kevinmost/piu-yt-uploader/internal/updater"
 	"github.com/kevinmost/piu-yt-uploader/internal/youtube"
+)
+
+const (
+	defaultReleaseRepo         = "kevinmost/piu-yt-uploader"
+	defaultUpdateRetryCooldown = 5 * time.Minute
 )
 
 // OBSController abstracts the local OBS WebSocket client for testing.
@@ -30,12 +36,16 @@ type OBSController interface {
 
 // Config configures the outbound Windows Cab Agent.
 type Config struct {
-	ServerURL      string
-	CabToken       string
-	AgentVersion   string
-	UploadWorkers  int
-	HTTPClient     *http.Client
-	Logger         *slog.Logger
+	ServerURL           string
+	CabToken            string
+	AgentVersion        string
+	ReleaseRepo         string
+	UploadWorkers       int
+	HTTPClient          *http.Client
+	Logger              *slog.Logger
+	ApplyUpdate         func(ctx context.Context, repo, targetTag string) error
+	OnUpdated           func(targetTag string)
+	UpdateRetryCooldown time.Duration
 }
 
 // Agent runs on the Windows OBS PC, communicating exclusively outbound via HTTPS to Cloud Run.
@@ -49,18 +59,26 @@ type Agent struct {
 	http     *http.Client
 	logger   *slog.Logger
 
-	mu           sync.Mutex
-	syncedIDs    map[string]struct{}
-	activeJobs   map[string]struct{}
-	activeCmds   map[string]struct{}
-	uploadSem    chan struct{}
-	syncTrigger  chan struct{}
+	mu                sync.Mutex
+	syncedIDs         map[string]struct{}
+	activeJobs        map[string]struct{}
+	activeCmds        map[string]struct{}
+	updating          bool
+	nextUpdateAttempt time.Time
+	uploadSem         chan struct{}
+	syncTrigger       chan struct{}
 }
 
 // New constructs an outbound Cab Agent.
 func New(cfg Config, obsCtrl OBSController, lib *media.Library, trimmer *media.Trimmer, uploader *youtube.Uploader) *Agent {
 	if cfg.UploadWorkers < 1 {
 		cfg.UploadWorkers = 2
+	}
+	if strings.TrimSpace(cfg.ReleaseRepo) == "" {
+		cfg.ReleaseRepo = defaultReleaseRepo
+	}
+	if cfg.UpdateRetryCooldown <= 0 {
+		cfg.UpdateRetryCooldown = defaultUpdateRetryCooldown
 	}
 	client := cfg.HTTPClient
 	if client == nil {
@@ -280,6 +298,9 @@ type heartbeatResponse struct {
 	CabID           string               `json:"cab_id"`
 	CabName         string               `json:"cab_name"`
 	NextPollSec     int                  `json:"next_poll_sec"`
+	ServerVersion   string               `json:"server_version"`
+	DesiredVersion  string               `json:"desired_version"`
+	ReleaseRepo     string               `json:"release_repo"`
 	PendingJobs     []cloudstore.Job     `json:"pending_jobs"`
 	PendingCommands []cloudstore.Command `json:"pending_commands"`
 }
@@ -319,11 +340,22 @@ func (a *Agent) PollOnce(ctx context.Context) (time.Duration, error) {
 		return 0, err
 	}
 
-	for _, cmd := range hb.PendingCommands {
-		a.dispatchCommand(ctx, cmd)
+	versionMismatch := a.cfg.ApplyUpdate != nil && updater.IsValidTag(hb.DesiredVersion) && hb.DesiredVersion != a.cfg.AgentVersion
+	if versionMismatch {
+		a.maybeStartUpdate(ctx, hb.DesiredVersion, hb.ReleaseRepo)
 	}
-	for _, job := range hb.PendingJobs {
-		a.dispatchJob(ctx, job)
+
+	a.mu.Lock()
+	updating := a.updating
+	a.mu.Unlock()
+
+	if !updating && !versionMismatch {
+		for _, cmd := range hb.PendingCommands {
+			a.dispatchCommand(ctx, cmd)
+		}
+		for _, job := range hb.PendingJobs {
+			a.dispatchJob(ctx, job)
+		}
 	}
 
 	sec := hb.NextPollSec
@@ -331,6 +363,69 @@ func (a *Agent) PollOnce(ctx context.Context) (time.Duration, error) {
 		sec = 10
 	}
 	return time.Duration(sec) * time.Second, nil
+}
+
+func (a *Agent) maybeStartUpdate(ctx context.Context, targetTag, releaseRepo string) {
+	a.mu.Lock()
+	if a.updating {
+		a.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	if !a.nextUpdateAttempt.IsZero() && now.Before(a.nextUpdateAttempt) {
+		a.mu.Unlock()
+		return
+	}
+	if len(a.activeJobs) > 0 || len(a.activeCmds) > 0 {
+		activeJobs := len(a.activeJobs)
+		activeCmds := len(a.activeCmds)
+		a.mu.Unlock()
+		a.logger.Info("Deferring agent version sync until active jobs/commands finish",
+			"current_version", a.cfg.AgentVersion,
+			"target_version", targetTag,
+			"active_jobs", activeJobs,
+			"active_cmds", activeCmds,
+		)
+		return
+	}
+	a.updating = true
+	a.mu.Unlock()
+
+	repo := strings.TrimSpace(releaseRepo)
+	if repo == "" {
+		repo = a.cfg.ReleaseRepo
+	}
+	a.logger.Info("Starting server-directed agent update",
+		"current_version", a.cfg.AgentVersion,
+		"target_version", targetTag,
+		"repo", repo,
+	)
+
+	go func() {
+		updateCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		defer cancel()
+		err := a.cfg.ApplyUpdate(updateCtx, repo, targetTag)
+		if err != nil {
+			a.logger.Warn("Server-directed agent update failed; will retry after cooldown",
+				"current_version", a.cfg.AgentVersion,
+				"target_version", targetTag,
+				"cooldown", a.cfg.UpdateRetryCooldown.String(),
+				"err", err,
+			)
+			a.mu.Lock()
+			a.nextUpdateAttempt = time.Now().Add(a.cfg.UpdateRetryCooldown)
+			a.updating = false
+			a.mu.Unlock()
+			return
+		}
+		a.logger.Info("Updated agent to match Cloud Run server version",
+			"from_version", a.cfg.AgentVersion,
+			"to_version", targetTag,
+		)
+		if a.cfg.OnUpdated != nil {
+			a.cfg.OnUpdated(targetTag)
+		}
+	}()
 }
 
 func (a *Agent) dispatchCommand(ctx context.Context, cmd cloudstore.Command) {

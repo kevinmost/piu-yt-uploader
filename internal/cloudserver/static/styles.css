@@ -310,6 +310,19 @@ html, body {
   color: #fecaca;
 }
 
+.server-version-card { margin-bottom: 14px; }
+.server-version-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.server-version-info { min-width: 0; }
+.server-version-title { font-size: 0.92rem; font-weight: 600; color: var(--text); }
+.server-version-meta { font-size: 0.82rem; color: var(--muted); margin-top: 2px; }
+.server-version-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+
 .admin-cab-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .admin-cab-actions .btn-danger { margin-left: auto; }
 .admin-users-list { display: flex; flex-direction: column; gap: 8px; font-size: 0.84rem; color: var(--muted); }

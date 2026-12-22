@@ -13,7 +13,11 @@ set -euo pipefail
 #   GCP_REGION           - Cloud Run / Firestore / GCS region (default: us-central1)
 #   SERVICE_NAME         - Cloud Run service name (default: piu-yt-uploader)
 #   GCS_BUCKET           - GCS bucket for thumbs & 5-min time-lapses (default: "${GCP_PROJECT_ID}-piu-previews")
-#   TIMEZONE             - IANA timezone for YouTube video titles (default: America/New_York)
+#   GHCR_AR_REPO         - Artifact Registry remote repo mirroring ghcr.io (default: ghcr)
+#   GITHUB_REPO          - GitHub owner/repo for release tags & GHCR images (default: kevinmost/piu-yt-uploader)
+#   RELEASE_TAG          - Optional GitHub tag (e.g. "v0.3.0") to deploy prebuilt GHCR image instead of --source .
+#   AUTO_UPDATE          - Enable nightly 4 AM Cloud Scheduler update to latest GitHub tag (default: true)
+#   TIMEZONE             - IANA timezone for YouTube video titles & cron (default: America/New_York)
 #   CUSTOM_DOMAIN        - Optional custom domain (e.g. "piu-yt.example.com") to map to Cloud Run
 
 : "${GCP_PROJECT_ID:?Set GCP_PROJECT_ID}"
@@ -24,6 +28,10 @@ set -euo pipefail
 GCP_REGION="${GCP_REGION:-us-central1}"
 SERVICE_NAME="${SERVICE_NAME:-piu-yt-uploader}"
 GCS_BUCKET="${GCS_BUCKET:-${GCP_PROJECT_ID}-piu-previews}"
+GHCR_AR_REPO="${GHCR_AR_REPO:-ghcr}"
+GITHUB_REPO="${GITHUB_REPO:-kevinmost/piu-yt-uploader}"
+RELEASE_TAG="${RELEASE_TAG:-}"
+AUTO_UPDATE="$(echo "${AUTO_UPDATE:-true}" | tr '[:upper:]' '[:lower:]')"
 TIMEZONE="${TIMEZONE:-America/New_York}"
 CUSTOM_DOMAIN="${CUSTOM_DOMAIN:-}"
 CUSTOM_DOMAIN="${CUSTOM_DOMAIN#"${CUSTOM_DOMAIN%%[![:space:]]*}"}"
@@ -37,6 +45,7 @@ gcloud services enable \
   run.googleapis.com \
   cloudbuild.googleapis.com \
   artifactregistry.googleapis.com \
+  cloudscheduler.googleapis.com \
   firestore.googleapis.com \
   storage.googleapis.com \
   secretmanager.googleapis.com \
@@ -49,6 +58,18 @@ if ! gcloud firestore databases describe --database="(default)" --project="${GCP
     --database="(default)" \
     --location="${GCP_REGION}" \
     --type=firestore-native \
+    --project="${GCP_PROJECT_ID}"
+fi
+
+echo "=== Ensuring Artifact Registry remote repo '${GHCR_AR_REPO}' -> https://ghcr.io ==="
+if ! gcloud artifacts repositories describe "${GHCR_AR_REPO}" \
+  --location="${GCP_REGION}" \
+  --project="${GCP_PROJECT_ID}" >/dev/null 2>&1; then
+  gcloud artifacts repositories create "${GHCR_AR_REPO}" \
+    --repository-format=docker \
+    --mode=remote-repository \
+    --remote-docker-repo=https://ghcr.io \
+    --location="${GCP_REGION}" \
     --project="${GCP_PROJECT_ID}"
 fi
 
@@ -83,7 +104,7 @@ upsert_secret() {
   printf '%s' "${value}" | gcloud secrets versions add "${name}" --data-file=- --project="${GCP_PROJECT_ID}" >/dev/null
 }
 
-echo "=== Storing OAuth & AES token encryption secrets in Secret Manager ==="
+echo "=== Storing OAuth, encryption & auto-update secrets in Secret Manager ==="
 upsert_secret "piu-google-client-id" "${GOOGLE_CLIENT_ID}"
 upsert_secret "piu-google-client-secret" "${GOOGLE_CLIENT_SECRET}"
 
@@ -92,10 +113,16 @@ if ! gcloud secrets describe "piu-token-encryption-key" --project="${GCP_PROJECT
   upsert_secret "piu-token-encryption-key" "${ENC_KEY}"
 fi
 
-# Grant default Cloud Run compute service account access to secrets, Firestore, and GCS.
+if ! gcloud secrets describe "piu-auto-update-secret" --project="${GCP_PROJECT_ID}" >/dev/null 2>&1; then
+  UPD_SECRET="$(openssl rand -hex 32)"
+  upsert_secret "piu-auto-update-secret" "${UPD_SECRET}"
+fi
+
+# Grant default Cloud Run compute service account access to secrets, Firestore, GCS,
+# Artifact Registry (GHCR mirror), and self-service updates via Cloud Run Admin API.
 PROJECT_NUM="$(gcloud projects describe "${GCP_PROJECT_ID}" --format='value(projectNumber)')"
 RUN_SA="${PROJECT_NUM}-compute@developer.gserviceaccount.com"
-for sec in piu-google-client-id piu-google-client-secret piu-token-encryption-key; do
+for sec in piu-google-client-id piu-google-client-secret piu-token-encryption-key piu-auto-update-secret; do
   gcloud secrets add-iam-policy-binding "${sec}" \
     --member="serviceAccount:${RUN_SA}" \
     --role="roles/secretmanager.secretAccessor" \
@@ -107,18 +134,39 @@ gcloud projects add-iam-policy-binding "${GCP_PROJECT_ID}" \
 gcloud storage buckets add-iam-policy-binding "gs://${GCS_BUCKET}" \
   --member="serviceAccount:${RUN_SA}" \
   --role="roles/storage.objectAdmin" >/dev/null
+gcloud artifacts repositories add-iam-policy-binding "${GHCR_AR_REPO}" \
+  --location="${GCP_REGION}" \
+  --member="serviceAccount:${RUN_SA}" \
+  --role="roles/artifactregistry.reader" \
+  --project="${GCP_PROJECT_ID}" >/dev/null
+gcloud projects add-iam-policy-binding "${GCP_PROJECT_ID}" \
+  --member="serviceAccount:${RUN_SA}" \
+  --role="roles/run.developer" >/dev/null
+gcloud iam service-accounts add-iam-policy-binding "${RUN_SA}" \
+  --member="serviceAccount:${RUN_SA}" \
+  --role="roles/iam.serviceAccountUser" \
+  --project="${GCP_PROJECT_ID}" >/dev/null
 
-echo "=== Deploying ${SERVICE_NAME} to Cloud Run (${GCP_REGION}) ==="
+DEPLOY_SOURCE_ARGS=(--source .)
+if [[ -n "${RELEASE_TAG}" ]]; then
+  GITHUB_REPO_LOWER="$(echo "${GITHUB_REPO}" | tr '[:upper:]' '[:lower:]')"
+  IMAGE_URI="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/${GHCR_AR_REPO}/${GITHUB_REPO_LOWER}:${RELEASE_TAG}"
+  echo "=== Deploying ${SERVICE_NAME} from GHCR image ${IMAGE_URI} ==="
+  DEPLOY_SOURCE_ARGS=(--image "${IMAGE_URI}")
+else
+  echo "=== Deploying ${SERVICE_NAME} from local source to Cloud Run (${GCP_REGION}) ==="
+fi
+
 gcloud run deploy "${SERVICE_NAME}" \
-  --source . \
+  "${DEPLOY_SOURCE_ARGS[@]}" \
   --region="${GCP_REGION}" \
   --project="${GCP_PROJECT_ID}" \
   --allow-unauthenticated \
   --min-instances=0 \
   --max-instances=3 \
   --memory=256Mi \
-  --set-env-vars="STORE_BACKEND=firestore,GCP_PROJECT_ID=${GCP_PROJECT_ID},GCS_BUCKET=${GCS_BUCKET},ADMIN_EMAILS=${ADMIN_EMAILS},TIMEZONE=${TIMEZONE}" \
-  --set-secrets="GOOGLE_CLIENT_ID=piu-google-client-id:latest,GOOGLE_CLIENT_SECRET=piu-google-client-secret:latest,ENCRYPTION_KEY_HEX=piu-token-encryption-key:latest"
+  --set-env-vars="^@^STORE_BACKEND=firestore@GCP_PROJECT_ID=${GCP_PROJECT_ID}@GCP_REGION=${GCP_REGION}@GCS_BUCKET=${GCS_BUCKET}@GHCR_AR_REPO=${GHCR_AR_REPO}@GITHUB_REPO=${GITHUB_REPO}@ADMIN_EMAILS=${ADMIN_EMAILS}@TIMEZONE=${TIMEZONE}" \
+  --set-secrets="GOOGLE_CLIENT_ID=piu-google-client-id:latest,GOOGLE_CLIENT_SECRET=piu-google-client-secret:latest,ENCRYPTION_KEY_HEX=piu-token-encryption-key:latest,AUTO_UPDATE_SECRET=piu-auto-update-secret:latest"
 
 SERVICE_URL="$(gcloud run services describe "${SERVICE_NAME}" --region="${GCP_REGION}" --project="${GCP_PROJECT_ID}" --format='value(status.url)')"
 
@@ -133,6 +181,47 @@ gcloud run services update "${SERVICE_NAME}" \
   --region="${GCP_REGION}" \
   --project="${GCP_PROJECT_ID}" \
   --update-env-vars="PUBLIC_BASE_URL=${PUBLIC_URL}"
+
+SCHED_JOB="${SERVICE_NAME}-auto-update"
+if [[ "${AUTO_UPDATE}" == "true" ]]; then
+  echo "=== Configuring nightly 4:00 AM Cloud Scheduler auto-update (${SCHED_JOB}) ==="
+  AUTO_UPDATE_SECRET_VAL="$(gcloud secrets versions access latest \
+    --secret="piu-auto-update-secret" \
+    --project="${GCP_PROJECT_ID}")"
+  if gcloud scheduler jobs describe "${SCHED_JOB}" \
+    --location="${GCP_REGION}" \
+    --project="${GCP_PROJECT_ID}" >/dev/null 2>&1; then
+    gcloud scheduler jobs update http "${SCHED_JOB}" \
+      --location="${GCP_REGION}" \
+      --schedule="0 4 * * *" \
+      --time-zone="${TIMEZONE}" \
+      --uri="${SERVICE_URL}/internal/auto-update" \
+      --http-method=POST \
+      --update-headers="Authorization=Bearer ${AUTO_UPDATE_SECRET_VAL}" \
+      --project="${GCP_PROJECT_ID}" >/dev/null
+    gcloud scheduler jobs resume "${SCHED_JOB}" \
+      --location="${GCP_REGION}" \
+      --project="${GCP_PROJECT_ID}" >/dev/null || true
+  else
+    gcloud scheduler jobs create http "${SCHED_JOB}" \
+      --location="${GCP_REGION}" \
+      --schedule="0 4 * * *" \
+      --time-zone="${TIMEZONE}" \
+      --uri="${SERVICE_URL}/internal/auto-update" \
+      --http-method=POST \
+      --headers="Authorization=Bearer ${AUTO_UPDATE_SECRET_VAL}" \
+      --project="${GCP_PROJECT_ID}" >/dev/null
+  fi
+else
+  echo "=== AUTO_UPDATE=${AUTO_UPDATE}; ensuring ${SCHED_JOB} is paused if present ==="
+  if gcloud scheduler jobs describe "${SCHED_JOB}" \
+    --location="${GCP_REGION}" \
+    --project="${GCP_PROJECT_ID}" >/dev/null 2>&1; then
+    gcloud scheduler jobs pause "${SCHED_JOB}" \
+      --location="${GCP_REGION}" \
+      --project="${GCP_PROJECT_ID}" >/dev/null || true
+  fi
+fi
 
 if [[ -n "${CUSTOM_DOMAIN}" ]]; then
   ROOT_DOMAIN="$(awk -F. '{if (NF>=2) print $(NF-1)"."$NF; else print $0}' <<< "${CUSTOM_DOMAIN}")"
@@ -192,6 +281,11 @@ else
   echo "  Live URL:     ${SERVICE_URL}"
   echo "  OAuth Callback (add this in Google Cloud Console -> OAuth Web Client):"
   echo "    ${SERVICE_URL}/auth/google/callback"
+fi
+if [[ "${AUTO_UPDATE}" == "true" ]]; then
+  echo "  Auto-update:  Enabled (Cloud Scheduler '${SCHED_JOB}' runs daily at 4:00 AM ${TIMEZONE})"
+else
+  echo "  Auto-update:  Disabled (trigger manually from Admin tab or resume '${SCHED_JOB}')"
 fi
 echo ""
 echo "Next steps:"

@@ -16,6 +16,7 @@ FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/server /server
 
 ENV PORT=8080
+ENV DATA_DIR=/tmp/data-server
 EXPOSE 8080
 USER nonroot:nonroot
 ENTRYPOINT ["/server"]

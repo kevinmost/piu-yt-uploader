@@ -122,6 +122,20 @@
           <button id="admin-refresh-btn" class="btn btn-secondary btn-sm" type="button">Refresh Status</button>
         </div>
 
+        <div id="server-version-card" class="card server-version-card">
+          <div class="server-version-row">
+            <div class="server-version-info">
+              <div class="server-version-title">Server Version</div>
+              <div id="server-version-meta" class="server-version-meta">Checking version…</div>
+            </div>
+            <div class="server-version-actions">
+              <button id="check-updates-btn" class="btn btn-secondary btn-sm" type="button">Check for Updates</button>
+              <button id="update-server-btn" class="btn btn-primary btn-sm hidden" type="button">Update Server</button>
+            </div>
+          </div>
+          <div id="server-update-status" class="admin-test-result hidden" role="status"></div>
+        </div>
+
         <div id="token-reveal-card" class="card token-card hidden">
           <div class="token-title">Cab Agent Token (shown once!)</div>
           <p class="muted" style="margin:4px 0 10px">

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/kevinmost/piu-yt-uploader/internal/auth"
+	"github.com/kevinmost/piu-yt-uploader/internal/cloudrunupdate"
 	"github.com/kevinmost/piu-yt-uploader/internal/cloudserver"
 	"github.com/kevinmost/piu-yt-uploader/internal/cloudstore"
 	"github.com/kevinmost/piu-yt-uploader/internal/crypto"
@@ -124,18 +125,38 @@ func main() {
 		}
 	}
 
+	releaseRepo := envOr("GITHUB_REPO", "kevinmost/piu-yt-uploader")
+	gcpRegion := strings.TrimSpace(os.Getenv("GCP_REGION"))
+	kService := strings.TrimSpace(os.Getenv("K_SERVICE"))
+	var runUpdater cloudserver.CloudRunUpdater
+	if gcpProject != "" && gcpRegion != "" && kService != "" {
+		runUpdater = &cloudrunupdate.Updater{
+			ProjectID:      gcpProject,
+			Region:         gcpRegion,
+			ServiceName:    kService,
+			ARRepo:         envOr("GHCR_AR_REPO", "ghcr"),
+			GitHubRepo:     releaseRepo,
+			CurrentVersion: version,
+			Logger:         logger,
+		}
+	}
+
 	googleClient := auth.NewGoogleClient(googleClientID, googleClientSecret, publicBaseURL+"/auth/google/callback")
 	srv := cloudserver.New(st, blobs, googleClient, cloudserver.Config{
-		GlobalAdmins:   globalAdmins,
-		SessionTTL:     90 * 24 * time.Hour,
-		SecureCookies:  secureCookies,
-		ReplayMaxAge:   time.Duration(envInt("REPLAY_MAX_AGE_HOURS", 48)) * time.Hour,
-		ReplayMaxFiles: envInt("REPLAY_MAX_FILES", 20),
-		TitlePrefix:    envOr("TITLE_PREFIX", "PIU Replay"),
-		Location:       loc,
-		IdlePollSec:    envInt("AGENT_IDLE_POLL_SEC", 15),
-		ActivePollSec:  envInt("AGENT_ACTIVE_POLL_SEC", 2),
-		Logger:         logger,
+		GlobalAdmins:     globalAdmins,
+		SessionTTL:       90 * 24 * time.Hour,
+		SecureCookies:    secureCookies,
+		ReplayMaxAge:     time.Duration(envInt("REPLAY_MAX_AGE_HOURS", 48)) * time.Hour,
+		ReplayMaxFiles:   envInt("REPLAY_MAX_FILES", 20),
+		TitlePrefix:      envOr("TITLE_PREFIX", "PIU Replay"),
+		Location:         loc,
+		IdlePollSec:      envInt("AGENT_IDLE_POLL_SEC", 15),
+		ActivePollSec:    envInt("AGENT_ACTIVE_POLL_SEC", 2),
+		Logger:           logger,
+		ServerVersion:    version,
+		ReleaseRepo:      releaseRepo,
+		AutoUpdateSecret: strings.TrimSpace(os.Getenv("AUTO_UPDATE_SECRET")),
+		CloudRunUpdater:  runUpdater,
 	})
 
 	httpSrv := &http.Server{

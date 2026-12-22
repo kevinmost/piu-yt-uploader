@@ -160,6 +160,12 @@ func main() {
 
 	configPath := flag.String("config", "", "Path to agent.json config file")
 	logFileFlag := flag.String("log-file", "", "Path to rolling log file (defaults to <data_dir>/agent.log; '-' disables file logging)")
+	defaultTaskName := "PIU-YT-Agent"
+	if v, ok := os.LookupEnv("AGENT_TASK_NAME"); ok {
+		defaultTaskName = strings.TrimSpace(v)
+	}
+	taskNameFlag := flag.String("task-name", defaultTaskName, "Windows Scheduled Task name to restart after server-directed update ('' disables auto-restart)")
+	disableAutoSync := flag.Bool("disable-auto-sync", false, "Disable server-directed lockstep binary updates")
 	flag.Parse()
 
 	logLevel := logging.ParseLevel(os.Getenv("LOG_LEVEL"))
@@ -224,13 +230,39 @@ func main() {
 	}
 	ytUploader := youtube.NewUploader()
 
-	ag := agent.New(agent.Config{
+	agentCfg := agent.Config{
 		ServerURL:     cfg.ServerURL,
 		CabToken:      cfg.CabToken,
 		AgentVersion:  version,
+		ReleaseRepo:   cfg.GitHubRepo,
 		UploadWorkers: cfg.UploadWorkers,
 		Logger:        logger,
-	}, obsClient, lib, trimmer, ytUploader)
+	}
+	if !*disableAutoSync {
+		taskName := strings.TrimSpace(*taskNameFlag)
+		agentCfg.ApplyUpdate = func(updateCtx context.Context, repo, targetTag string) error {
+			u := &updater.Updater{
+				Repo:           repo,
+				CurrentVersion: version,
+				AssetPrefix:    "piu-yt-agent",
+				GitHubToken:    os.Getenv("GITHUB_TOKEN"),
+			}
+			res, err := u.UpdateToTag(updateCtx, targetTag)
+			if err != nil {
+				return err
+			}
+			if !res.Updated {
+				return nil
+			}
+			return nil
+		}
+		agentCfg.OnUpdated = func(targetTag string) {
+			scheduleSelfRestart(taskName, logger)
+			stop()
+		}
+	}
+
+	ag := agent.New(agentCfg, obsClient, lib, trimmer, ytUploader)
 
 	obsClient.OnRecordDirectory(func(dir string) {
 		lib.SetDetectedDir(dir)
@@ -254,6 +286,8 @@ func main() {
 		"replay_dir", lib.Dir(),
 		"log_file", logPath,
 		"log_level", logLevel.String(),
+		"auto_sync", !*disableAutoSync,
+		"task_name", *taskNameFlag,
 	)
 
 	ag.Run(ctx)
@@ -324,6 +358,7 @@ func runAgentSetup(args []string) error {
 func runAgentSelfUpdate(args []string) error {
 	fs := flag.NewFlagSet("self-update", flag.ContinueOnError)
 	repo := fs.String("repo", "kevinmost/piu-yt-uploader", "GitHub owner/repo")
+	tag := fs.String("tag", "", "Exact GitHub release tag to install (e.g. v0.3.0; defaults to latest)")
 	restartTask := fs.String("restart-task", "", "Windows Scheduled Task name to restart after updating")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -338,12 +373,20 @@ func runAgentSelfUpdate(args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	res, err := u.CheckAndUpdate(ctx)
+	var (
+		res updater.Result
+		err error
+	)
+	if t := strings.TrimSpace(*tag); t != "" {
+		res, err = u.UpdateToTag(ctx, t)
+	} else {
+		res, err = u.CheckAndUpdate(ctx)
+	}
 	if err != nil {
 		return err
 	}
 	if !res.Updated {
-		fmt.Printf("Already up to date (%s).\n", res.CurrentVersion)
+		fmt.Printf("Already at version %s.\n", res.CurrentVersion)
 		return nil
 	}
 	fmt.Printf("Updated piu-yt-agent: %s -> %s\n", res.CurrentVersion, res.LatestVersion)

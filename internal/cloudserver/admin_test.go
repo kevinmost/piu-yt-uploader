@@ -2,6 +2,7 @@ package cloudserver
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"mime/multipart"
 	"net/http"
@@ -422,5 +423,187 @@ func TestAdminCabEditRotateTokenAndDelete(t *testing.T) {
 	_ = resAgain.Body.Close()
 	if resAgain.StatusCode != http.StatusNotFound {
 		t.Fatalf("second DELETE status = %d, want 404", resAgain.StatusCode)
+	}
+}
+
+type fakeCloudRunUpdater struct {
+	latestTag  string
+	latestErr  error
+	updatedTag string
+	updateErr  error
+	calls      int
+}
+
+func (f *fakeCloudRunUpdater) CheckLatest(_ context.Context, _ bool) (string, error) {
+	if f.latestErr != nil {
+		return "", f.latestErr
+	}
+	return f.latestTag, nil
+}
+
+func (f *fakeCloudRunUpdater) UpdateToTag(_ context.Context, tag string) (string, error) {
+	f.calls++
+	if f.updateErr != nil {
+		return "", f.updateErr
+	}
+	f.updatedTag = tag
+	return "us-central1-docker.pkg.dev/proj/ghcr/kevinmost/piu-yt-uploader:" + tag, nil
+}
+
+func newVersionTestServer(t *testing.T, serverVer string, fake *fakeCloudRunUpdater) *adminTestHarness {
+	t.Helper()
+	h := newAdminTestHarness(t)
+	h.server.Close()
+
+	googleClient := &auth.GoogleClient{
+		ClientID:     "cid",
+		ClientSecret: "csec",
+		RedirectURL:  "http://cloud.local/auth/google/callback",
+		HTTPClient:   h.googleSrv.Client(),
+		AuthURL:      h.googleSrv.URL + "/auth",
+		TokenURL:     h.googleSrv.URL + "/token",
+		UserInfoURL:  h.googleSrv.URL + "/userinfo",
+	}
+	blobs, err := cloudstore.OpenDiskBlobStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = blobs.Close() })
+
+	srv := New(h.store, blobs, googleClient, Config{
+		GlobalAdmins:     []string{"global@example.com"},
+		SessionTTL:       24 * time.Hour,
+		ServerVersion:    serverVer,
+		ReleaseRepo:      "kevinmost/piu-yt-uploader",
+		AutoUpdateSecret: "cron-secret-xyz",
+		CloudRunUpdater:  fake,
+	})
+	h.server = httptest.NewServer(srv)
+	t.Cleanup(h.server.Close)
+	return h
+}
+
+func TestHeartbeatDesiredVersion(t *testing.T) {
+	// Tagged server version -> heartbeat returns desired_version.
+	hTagged := newVersionTestServer(t, "v0.3.0", &fakeCloudRunUpdater{latestTag: "v0.3.0"})
+	globalClient := hTagged.loginAs("global")
+	resp, err := globalClient.Post(hTagged.server.URL+"/api/admin/cabs", "application/json", bytes.NewBufferString(`{"id":"cab-ver","name":"Cab Ver"}`))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create cab failed: status=%v err=%v", resp.StatusCode, err)
+	}
+	var created struct {
+		CabToken string `json:"cab_token"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&created)
+	_ = resp.Body.Close()
+
+	hbResp, hbData := hTagged.agentHeartbeat(created.CabToken, map[string]any{"agent_version": "v0.2.0"})
+	if hbResp.StatusCode != http.StatusOK {
+		t.Fatalf("heartbeat status = %d, want 200", hbResp.StatusCode)
+	}
+	if hbData["desired_version"] != "v0.3.0" || hbData["server_version"] != "v0.3.0" {
+		t.Fatalf("unexpected version fields in tagged heartbeat: %+v", hbData)
+	}
+
+	// Dev server version -> heartbeat leaves desired_version empty.
+	hDev := newVersionTestServer(t, "dev", &fakeCloudRunUpdater{latestTag: "v0.3.0"})
+	globalDev := hDev.loginAs("global")
+	resp2, err := globalDev.Post(hDev.server.URL+"/api/admin/cabs", "application/json", bytes.NewBufferString(`{"id":"cab-dev","name":"Cab Dev"}`))
+	if err != nil || resp2.StatusCode != http.StatusCreated {
+		t.Fatalf("create dev cab failed: status=%v err=%v", resp2.StatusCode, err)
+	}
+	var created2 struct {
+		CabToken string `json:"cab_token"`
+	}
+	_ = json.NewDecoder(resp2.Body).Decode(&created2)
+	_ = resp2.Body.Close()
+
+	_, hbDev := hDev.agentHeartbeat(created2.CabToken, map[string]any{"agent_version": "v0.2.0"})
+	if hbDev["desired_version"] != "" {
+		t.Fatalf("expected empty desired_version on dev server, got %v", hbDev["desired_version"])
+	}
+}
+
+func TestInternalAutoUpdateAndAdminVersionEndpoints(t *testing.T) {
+	fake := &fakeCloudRunUpdater{latestTag: "v0.2.0"}
+	h := newVersionTestServer(t, "v0.2.0", fake)
+	globalClient := h.loginAs("global")
+	cabAdminClient := h.loginAs("cabadmin")
+	playerClient := h.loginAs("player")
+
+	// Create cab so cabadmin@example.com is a cab-only admin.
+	resp, _ := globalClient.Post(h.server.URL+"/api/admin/cabs", "application/json", bytes.NewBufferString(`{"id":"cab-upd","name":"Cab Upd","admin_emails":["cabadmin@example.com"]}`))
+	_ = resp.Body.Close()
+
+	// 1. /internal/auto-update rejects missing/wrong bearer token.
+	unauthResp, _ := http.Post(h.server.URL+"/internal/auto-update", "application/json", nil)
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("missing bearer status = %d, want 401", unauthResp.StatusCode)
+	}
+	badReq, _ := http.NewRequest(http.MethodPost, h.server.URL+"/internal/auto-update", nil)
+	badReq.Header.Set("Authorization", "Bearer wrong")
+	badResp, _ := http.DefaultClient.Do(badReq)
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong bearer status = %d, want 401", badResp.StatusCode)
+	}
+
+	// 2. When already at latest tag -> updated=false, no PATCH call.
+	okReq, _ := http.NewRequest(http.MethodPost, h.server.URL+"/internal/auto-update", nil)
+	okReq.Header.Set("Authorization", "Bearer cron-secret-xyz")
+	okResp, _ := http.DefaultClient.Do(okReq)
+	var cronPayload map[string]any
+	_ = json.NewDecoder(okResp.Body).Decode(&cronPayload)
+	_ = okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK || cronPayload["updated"] != false || fake.calls != 0 {
+		t.Fatalf("expected no-op cron response, status=%d body=%+v calls=%d", okResp.StatusCode, cronPayload, fake.calls)
+	}
+
+	// 3. When a newer tag exists -> updated=true, UpdateToTag("v0.3.0") invoked.
+	fake.latestTag = "v0.3.0"
+	upReq, _ := http.NewRequest(http.MethodPost, h.server.URL+"/internal/auto-update", nil)
+	upReq.Header.Set("Authorization", "Bearer cron-secret-xyz")
+	upResp, _ := http.DefaultClient.Do(upReq)
+	var upPayload map[string]any
+	_ = json.NewDecoder(upResp.Body).Decode(&upPayload)
+	_ = upResp.Body.Close()
+	if upResp.StatusCode != http.StatusOK || upPayload["updated"] != true || fake.updatedTag != "v0.3.0" || fake.calls != 1 {
+		t.Fatalf("expected cron update to v0.3.0, status=%d body=%+v tag=%q calls=%d", upResp.StatusCode, upPayload, fake.updatedTag, fake.calls)
+	}
+
+	// 4. GET /api/admin/version: 403 for player, 200 for cab admin (can_self_update=false), 200 for global admin (can_self_update=true).
+	pVer, _ := playerClient.Get(h.server.URL + "/api/admin/version")
+	_ = pVer.Body.Close()
+	if pVer.StatusCode != http.StatusForbidden {
+		t.Fatalf("player /api/admin/version = %d, want 403", pVer.StatusCode)
+	}
+	cVer, _ := cabAdminClient.Get(h.server.URL + "/api/admin/version")
+	var cVerData map[string]any
+	_ = json.NewDecoder(cVer.Body).Decode(&cVerData)
+	_ = cVer.Body.Close()
+	if cVer.StatusCode != http.StatusOK || cVerData["can_self_update"] != false {
+		t.Fatalf("cab admin /api/admin/version = %d %+v", cVer.StatusCode, cVerData)
+	}
+	gVer, _ := globalClient.Get(h.server.URL + "/api/admin/version?force=1")
+	var gVerData map[string]any
+	_ = json.NewDecoder(gVer.Body).Decode(&gVerData)
+	_ = gVer.Body.Close()
+	if gVer.StatusCode != http.StatusOK || gVerData["can_self_update"] != true || gVerData["update_available"] != true || gVerData["latest_version"] != "v0.3.0" {
+		t.Fatalf("global admin /api/admin/version = %d %+v", gVer.StatusCode, gVerData)
+	}
+
+	// 5. POST /api/admin/server-update: 403 for cab-only admin, 200 for global admin.
+	cUp, _ := cabAdminClient.Post(h.server.URL+"/api/admin/server-update", "application/json", bytes.NewBufferString(`{"tag":"v0.3.1"}`))
+	_ = cUp.Body.Close()
+	if cUp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cab admin server-update = %d, want 403", cUp.StatusCode)
+	}
+	gUp, _ := globalClient.Post(h.server.URL+"/api/admin/server-update", "application/json", bytes.NewBufferString(`{"tag":"v0.3.1"}`))
+	var gUpData map[string]any
+	_ = json.NewDecoder(gUp.Body).Decode(&gUpData)
+	_ = gUp.Body.Close()
+	if gUp.StatusCode != http.StatusOK || gUpData["updated"] != true || fake.updatedTag != "v0.3.1" || fake.calls != 2 {
+		t.Fatalf("global admin server-update = %d %+v tag=%q calls=%d", gUp.StatusCode, gUpData, fake.updatedTag, fake.calls)
 	}
 }

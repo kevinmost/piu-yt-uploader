@@ -9,14 +9,26 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
 )
 
 const defaultAPIBase = "https://api.github.com"
+
+var validTagRe = regexp.MustCompile(`^v[0-9A-Za-z._-]+$`)
+
+// IsValidTag returns true when tag looks like a safe GitHub release tag (e.g. "v0.3.0").
+func IsValidTag(tag string) bool {
+	if !validTagRe.MatchString(tag) {
+		return false
+	}
+	return !strings.Contains(tag, "..")
+}
 
 // Updater checks GitHub Releases, verifies SHA-256 checksums, and swaps the running binary safely on Windows/Unix.
 type Updater struct {
@@ -45,17 +57,70 @@ type githubRelease struct {
 	} `json:"assets"`
 }
 
+// FetchLatestTag returns the tag_name of the repository's latest GitHub Release.
+func (u *Updater) FetchLatestTag(ctx context.Context) (string, error) {
+	if u.Repo == "" {
+		return "", errors.New("github repo is required")
+	}
+	rel, err := u.fetchLatestRelease(ctx)
+	if err != nil {
+		return "", err
+	}
+	return rel.TagName, nil
+}
+
 // CheckAndUpdate fetches the latest GitHub Release and replaces ExecutablePath if a newer tag exists.
 func (u *Updater) CheckAndUpdate(ctx context.Context) (Result, error) {
 	if u.Repo == "" {
 		return Result{}, errors.New("github repo is required")
 	}
+	rel, err := u.fetchLatestRelease(ctx)
+	if err != nil {
+		return Result{}, err
+	}
+	return u.applyRelease(ctx, rel)
+}
+
+// UpdateToTag fetches the exact GitHub Release matching tag and replaces ExecutablePath if different from CurrentVersion.
+func (u *Updater) UpdateToTag(ctx context.Context, tag string) (Result, error) {
+	if u.Repo == "" {
+		return Result{}, errors.New("github repo is required")
+	}
+	if !IsValidTag(tag) {
+		return Result{}, fmt.Errorf("invalid release tag %q", tag)
+	}
+	if tag == u.CurrentVersion {
+		return Result{
+			Updated:        false,
+			CurrentVersion: u.CurrentVersion,
+			LatestVersion:  tag,
+		}, nil
+	}
+	rel, err := u.fetchReleaseByTag(ctx, tag)
+	if err != nil {
+		return Result{}, err
+	}
+	if rel.TagName == "" {
+		rel.TagName = tag
+	}
+	return u.applyRelease(ctx, rel)
+}
+
+func (u *Updater) applyRelease(ctx context.Context, rel githubRelease) (Result, error) {
+	res := Result{
+		CurrentVersion: u.CurrentVersion,
+		LatestVersion:  rel.TagName,
+	}
+	if rel.TagName == "" || rel.TagName == u.CurrentVersion {
+		return res, nil
+	}
+
 	exePath := u.ExecutablePath
 	if exePath == "" {
 		var err error
 		exePath, err = os.Executable()
 		if err != nil {
-			return Result{}, fmt.Errorf("resolve executable path: %w", err)
+			return res, fmt.Errorf("resolve executable path: %w", err)
 		}
 	}
 
@@ -65,20 +130,7 @@ func (u *Updater) CheckAndUpdate(ctx context.Context) (Result, error) {
 	}
 	assetName, err := releaseAssetName(prefix, runtime.GOOS, runtime.GOARCH)
 	if err != nil {
-		return Result{}, err
-	}
-
-	rel, err := u.fetchLatestRelease(ctx)
-	if err != nil {
-		return Result{}, err
-	}
-
-	res := Result{
-		CurrentVersion: u.CurrentVersion,
-		LatestVersion:  rel.TagName,
-	}
-	if rel.TagName == "" || rel.TagName == u.CurrentVersion {
-		return res, nil
+		return res, err
 	}
 
 	var binURL, checksumURL string
@@ -163,8 +215,21 @@ func (u *Updater) fetchLatestRelease(ctx context.Context) (githubRelease, error)
 	if base == "" {
 		base = defaultAPIBase
 	}
-	url := fmt.Sprintf("%s/repos/%s/releases/latest", strings.TrimRight(base, "/"), u.Repo)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	endpoint := fmt.Sprintf("%s/repos/%s/releases/latest", strings.TrimRight(base, "/"), u.Repo)
+	return u.fetchReleaseURL(ctx, endpoint)
+}
+
+func (u *Updater) fetchReleaseByTag(ctx context.Context, tag string) (githubRelease, error) {
+	base := u.APIBaseURL
+	if base == "" {
+		base = defaultAPIBase
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/releases/tags/%s", strings.TrimRight(base, "/"), u.Repo, url.PathEscape(tag))
+	return u.fetchReleaseURL(ctx, endpoint)
+}
+
+func (u *Updater) fetchReleaseURL(ctx context.Context, endpoint string) (githubRelease, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return githubRelease{}, err
 	}
@@ -176,7 +241,7 @@ func (u *Updater) fetchLatestRelease(ctx context.Context) (githubRelease, error)
 
 	resp, err := u.client().Do(req)
 	if err != nil {
-		return githubRelease{}, fmt.Errorf("fetch latest release: %w", err)
+		return githubRelease{}, fmt.Errorf("fetch release: %w", err)
 	}
 	defer resp.Body.Close()
 

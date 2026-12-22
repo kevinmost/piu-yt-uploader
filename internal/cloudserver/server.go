@@ -3,6 +3,7 @@ package cloudserver
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -20,6 +21,7 @@ import (
 	"github.com/kevinmost/piu-yt-uploader/internal/auth"
 	"github.com/kevinmost/piu-yt-uploader/internal/cloudstore"
 	"github.com/kevinmost/piu-yt-uploader/internal/crypto"
+	"github.com/kevinmost/piu-yt-uploader/internal/updater"
 )
 
 //go:embed static/*
@@ -29,23 +31,34 @@ const (
 	sessionCookieName    = "piu_yt_session"
 	oauthStateCookieName = "piu_yt_oauth"
 	maxMultipartBytes    = 25 << 20 // 25 MiB cap for thumb + 5-min time-lapse MP4
+	defaultReleaseRepo   = "kevinmost/piu-yt-uploader"
 )
 
 var validCabIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,48}$`)
 
+// CloudRunUpdater checks GitHub Releases for newer tags and updates the running Cloud Run service.
+type CloudRunUpdater interface {
+	CheckLatest(ctx context.Context, force bool) (string, error)
+	UpdateToTag(ctx context.Context, tag string) (string, error)
+}
+
 // Config holds Cloud Run server runtime configuration.
 type Config struct {
-	GlobalAdmins      []string
-	SessionTTL        time.Duration
-	SecureCookies     bool
-	ReplayMaxAge      time.Duration
-	ReplayMaxFiles    int
-	TitlePrefix       string
-	Location          *time.Location
-	IdlePollSec       int
-	ActivePollSec     int
-	ActiveWindow      time.Duration
-	Logger            *slog.Logger
+	GlobalAdmins     []string
+	SessionTTL       time.Duration
+	SecureCookies    bool
+	ReplayMaxAge     time.Duration
+	ReplayMaxFiles   int
+	TitlePrefix      string
+	Location         *time.Location
+	IdlePollSec      int
+	ActivePollSec    int
+	ActiveWindow     time.Duration
+	Logger           *slog.Logger
+	ServerVersion    string
+	ReleaseRepo      string
+	AutoUpdateSecret string
+	CloudRunUpdater  CloudRunUpdater
 }
 
 // Server is the multi-cab GCP Cloud Run control plane & web UI.
@@ -86,6 +99,9 @@ func New(st cloudstore.Store, blobs cloudstore.BlobStore, g *auth.GoogleClient, 
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
+	if strings.TrimSpace(cfg.ReleaseRepo) == "" {
+		cfg.ReleaseRepo = defaultReleaseRepo
+	}
 	cfg.GlobalAdmins = cloudstore.NormalizeEmails(cfg.GlobalAdmins)
 
 	s := &Server{
@@ -97,6 +113,13 @@ func New(st cloudstore.Store, blobs cloudstore.BlobStore, g *auth.GoogleClient, 
 	}
 	s.registerRoutes()
 	return s
+}
+
+func (s *Server) desiredAgentVersion() string {
+	if updater.IsValidTag(s.cfg.ServerVersion) {
+		return s.cfg.ServerVersion
+	}
+	return ""
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -115,7 +138,7 @@ func (s *Server) registerRoutes() {
 	})
 	s.mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(sub))))
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": s.cfg.ServerVersion})
 	})
 
 	// Google OAuth routes.
@@ -135,10 +158,15 @@ func (s *Server) registerRoutes() {
 
 	// Admin APIs (global admin or cab admin).
 	s.mux.HandleFunc("GET /api/admin/overview", s.handleAdminOverview)
+	s.mux.HandleFunc("GET /api/admin/version", s.handleAdminVersion)
+	s.mux.HandleFunc("POST /api/admin/server-update", s.handleAdminServerUpdate)
 	s.mux.HandleFunc("POST /api/admin/cabs", s.handleAdminCreateCab)
 	s.mux.HandleFunc("PUT /api/admin/cabs/{cabId}", s.handleAdminUpdateCab)
 	s.mux.HandleFunc("DELETE /api/admin/cabs/{cabId}", s.handleAdminDeleteCab)
 	s.mux.HandleFunc("POST /api/admin/cabs/{cabId}/rotate-token", s.handleAdminRotateToken)
+
+	// Internal scheduled auto-update endpoint (Cloud Scheduler bearer secret).
+	s.mux.HandleFunc("POST /internal/auto-update", s.handleInternalAutoUpdate)
 
 	// Outbound Cab Agent APIs (authenticated via per-cab Bearer token).
 	s.mux.HandleFunc("POST /agent/v1/heartbeat", s.handleAgentHeartbeat)
@@ -761,9 +789,195 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"is_global_admin": isGlobal,
-		"cabs":            adminCabs,
-		"recent_users":    recentUsers,
+		"is_global_admin":       isGlobal,
+		"server_version":        s.cfg.ServerVersion,
+		"desired_agent_version": s.desiredAgentVersion(),
+		"release_repo":          s.cfg.ReleaseRepo,
+		"can_self_update":       isGlobal && s.cfg.CloudRunUpdater != nil,
+		"cabs":                  adminCabs,
+		"recent_users":          recentUsers,
+	})
+}
+
+func (s *Server) isAnyAdmin(ctx context.Context, email string) (bool, bool, error) {
+	if s.isGlobalAdmin(email) {
+		return true, true, nil
+	}
+	cabs, err := s.store.ListCabs(ctx)
+	if err != nil {
+		return false, false, err
+	}
+	for _, c := range cabs {
+		if c.CanAdmin(email, s.cfg.GlobalAdmins) {
+			return true, false, nil
+		}
+	}
+	return false, false, nil
+}
+
+func (s *Server) handleAdminVersion(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.currentUser(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
+		return
+	}
+	isAdm, isGlobal, err := s.isAnyAdmin(r.Context(), u.Email)
+	if err != nil {
+		s.cfg.Logger.Error("Failed to check admin role for version check", "user", u.Email, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to check permissions"})
+		return
+	}
+	if !isAdm {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Admin access required"})
+		return
+	}
+
+	force := r.URL.Query().Get("force") == "1" || strings.EqualFold(r.URL.Query().Get("force"), "true")
+	var (
+		latest   string
+		checkErr string
+	)
+	if s.cfg.CloudRunUpdater != nil {
+		tag, err := s.cfg.CloudRunUpdater.CheckLatest(r.Context(), force)
+		if err != nil {
+			checkErr = err.Error()
+			s.cfg.Logger.Warn("Failed to check latest GitHub release tag", "user", u.Email, "err", err)
+		} else {
+			latest = tag
+		}
+	} else {
+		gh := &updater.Updater{Repo: s.cfg.ReleaseRepo}
+		tag, err := gh.FetchLatestTag(r.Context())
+		if err != nil {
+			checkErr = err.Error()
+			s.cfg.Logger.Warn("Failed to check latest GitHub release tag", "user", u.Email, "err", err)
+		} else {
+			latest = tag
+		}
+	}
+
+	updateAvailable := updater.IsValidTag(latest) && latest != s.cfg.ServerVersion
+	writeJSON(w, http.StatusOK, map[string]any{
+		"server_version":        s.cfg.ServerVersion,
+		"desired_agent_version": s.desiredAgentVersion(),
+		"latest_version":        latest,
+		"update_available":      updateAvailable,
+		"can_self_update":       isGlobal && s.cfg.CloudRunUpdater != nil,
+		"release_repo":          s.cfg.ReleaseRepo,
+		"check_error":           checkErr,
+	})
+}
+
+func (s *Server) handleAdminServerUpdate(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.currentUser(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
+		return
+	}
+	if !s.isGlobalAdmin(u.Email) {
+		s.cfg.Logger.Warn("Non-global admin attempted server update", "user", u.Email)
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Global admin access required"})
+		return
+	}
+	if s.cfg.CloudRunUpdater == nil {
+		writeJSON(w, http.StatusNotImplemented, map[string]any{"error": "Cloud Run self-update is not configured in this environment"})
+		return
+	}
+
+	var req struct {
+		Tag string `json:"tag"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body"})
+		return
+	}
+
+	target := strings.TrimSpace(req.Tag)
+	if target == "" {
+		latest, err := s.cfg.CloudRunUpdater.CheckLatest(r.Context(), true)
+		if err != nil {
+			s.cfg.Logger.Error("Failed to fetch latest tag for admin server update", "user", u.Email, "err", err)
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "Failed to fetch latest GitHub release: " + err.Error()})
+			return
+		}
+		target = latest
+	}
+	if !updater.IsValidTag(target) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("Invalid release tag %q", target)})
+		return
+	}
+	if target == s.cfg.ServerVersion {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":           true,
+			"updated":      false,
+			"from_version": s.cfg.ServerVersion,
+			"to_version":   target,
+		})
+		return
+	}
+
+	image, err := s.cfg.CloudRunUpdater.UpdateToTag(r.Context(), target)
+	if err != nil {
+		s.cfg.Logger.Error("Admin server update failed", "user", u.Email, "target_tag", target, "err", err)
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "Failed to update Cloud Run service: " + err.Error()})
+		return
+	}
+	s.cfg.Logger.Info("Admin triggered Cloud Run server update", "user", u.Email, "from_version", s.cfg.ServerVersion, "to_version", target, "image", image)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"updated":      true,
+		"from_version": s.cfg.ServerVersion,
+		"to_version":   target,
+		"image":        image,
+	})
+}
+
+func (s *Server) handleInternalAutoUpdate(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AutoUpdateSecret == "" {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "AUTO_UPDATE_SECRET is not configured"})
+		return
+	}
+	hdr := r.Header.Get("Authorization")
+	tok, ok := strings.CutPrefix(hdr, "Bearer ")
+	tok = strings.TrimSpace(tok)
+	if !ok || subtle.ConstantTimeCompare([]byte(tok), []byte(s.cfg.AutoUpdateSecret)) != 1 {
+		s.cfg.Logger.Warn("Unauthorized /internal/auto-update request")
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
+		return
+	}
+	if s.cfg.CloudRunUpdater == nil {
+		writeJSON(w, http.StatusNotImplemented, map[string]any{"error": "Cloud Run self-update is not configured"})
+		return
+	}
+
+	latest, err := s.cfg.CloudRunUpdater.CheckLatest(r.Context(), true)
+	if err != nil {
+		s.cfg.Logger.Error("Scheduled auto-update failed to check latest release", "err", err)
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "Failed to check latest release: " + err.Error()})
+		return
+	}
+	if !updater.IsValidTag(latest) || latest == s.cfg.ServerVersion {
+		s.cfg.Logger.Info("Scheduled auto-update check: already up to date", "version", s.cfg.ServerVersion, "latest_version", latest)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"updated":        false,
+			"version":        s.cfg.ServerVersion,
+			"latest_version": latest,
+		})
+		return
+	}
+
+	image, err := s.cfg.CloudRunUpdater.UpdateToTag(r.Context(), latest)
+	if err != nil {
+		s.cfg.Logger.Error("Scheduled auto-update failed to patch Cloud Run", "from_version", s.cfg.ServerVersion, "to_version", latest, "err", err)
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "Failed to update Cloud Run: " + err.Error()})
+		return
+	}
+	s.cfg.Logger.Info("Scheduled auto-update rolling Cloud Run to new tag", "from_version", s.cfg.ServerVersion, "to_version", latest, "image", image)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"updated":      true,
+		"from_version": s.cfg.ServerVersion,
+		"to_version":   latest,
+		"image":        image,
 	})
 }
 
@@ -1003,6 +1217,9 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		"cab_id":           cab.ID,
 		"cab_name":         cab.Name,
 		"next_poll_sec":    nextPoll,
+		"server_version":   s.cfg.ServerVersion,
+		"desired_version":  s.desiredAgentVersion(),
+		"release_repo":     s.cfg.ReleaseRepo,
 		"pending_jobs":     pendingJobs,
 		"pending_commands": pendingCmds,
 	})

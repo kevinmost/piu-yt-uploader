@@ -13,6 +13,7 @@ on:
 
 permissions:
   contents: write
+  packages: write
 
 jobs:
   release:
@@ -32,7 +33,9 @@ jobs:
           else
             TAG="${GITHUB_REF_NAME}"
           fi
+          REPO_LOWER="$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${REPO_LOWER}" >> "$GITHUB_OUTPUT"
 
       - name: Vet and test
         run: |
@@ -56,6 +59,24 @@ jobs:
             -o dist/piu-yt-uploader-linux-amd64 ./cmd/piu-yt-uploader
           (cd dist && sha256sum piu-yt-* > checksums.txt)
           cat dist/checksums.txt
+
+      - name: Log in to GitHub Container Registry
+        run: echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Build and push Cloud Run container image to GHCR
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+        run: |
+          docker build \
+            --platform linux/amd64 \
+            --build-arg "VERSION=${TAG}" \
+            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            -t "${IMAGE}:${TAG}" \
+            -t "${IMAGE}:latest" \
+            .
+          docker push "${IMAGE}:${TAG}"
+          docker push "${IMAGE}:latest"
 
       - name: Publish GitHub Release
         env:
