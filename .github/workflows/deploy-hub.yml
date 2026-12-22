@@ -10,6 +10,7 @@ on:
       - "internal/webui/**"
       - "internal/logging/**"
       - "Dockerfile.hub"
+      - ".gcloudignore"
       - "deploy/*.sh"
       - "mise.toml"
       - "fnox.toml"
@@ -59,20 +60,20 @@ jobs:
           PROJECT_ID="$(mise x -- fnox get HUB_GCP_PROJECT_ID 2>/dev/null || true)"
           WIF_PROVIDER="$(mise x -- fnox get HUB_WIF_PROVIDER 2>/dev/null || true)"
           DEPLOYER_SA="$(mise x -- fnox get HUB_DEPLOYER_SA 2>/dev/null || true)"
-          if [ -n "${PROJECT_ID}" ]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-            if [ -n "${WIF_PROVIDER}" ]; then
-              echo "::add-mask::${WIF_PROVIDER}"
-            fi
-            if [ -n "${DEPLOYER_SA}" ]; then
-              echo "::add-mask::${DEPLOYER_SA}"
-            fi
-            echo "wif_provider=${WIF_PROVIDER}" >> "$GITHUB_OUTPUT"
-            echo "deployer_sa=${DEPLOYER_SA}" >> "$GITHUB_OUTPUT"
-          else
+          if [ -z "${PROJECT_ID}" ]; then
             echo "enabled=false" >> "$GITHUB_OUTPUT"
             echo "Skipping Hub deploy: HUB_GCP_PROJECT_ID is not set in fnox.toml yet."
             echo "See docs/hub.md to finish bootstrapping your Hub before enabling automatic deploys."
+          elif [ -z "${WIF_PROVIDER}" ] || [ -z "${DEPLOYER_SA}" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping Hub deploy: HUB_WIF_PROVIDER or HUB_DEPLOYER_SA is not set in fnox.toml yet."
+            echo "Run 'mise run hub:bootstrap-sa' locally and commit/push fnox.toml to enable keyless OIDC deploys."
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "::add-mask::${WIF_PROVIDER}"
+            echo "::add-mask::${DEPLOYER_SA}"
+            echo "wif_provider=${WIF_PROVIDER}" >> "$GITHUB_OUTPUT"
+            echo "deployer_sa=${DEPLOYER_SA}" >> "$GITHUB_OUTPUT"
           fi
 
       - if: steps.check_key.outputs.enabled == 'true' && steps.check_project.outputs.enabled == 'true'

@@ -10,8 +10,14 @@ cd "${REPO_ROOT}"
 
 export CLOUDSDK_CONFIG="${CLOUDSDK_CONFIG:-${REPO_ROOT}/.gcloud}"
 export CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK="true"
+export CLOUDSDK_ACTIVE_CONFIG_NAME="default"
+unset CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE \
+  CLOUDSDK_CORE_ACCOUNT \
+  CLOUDSDK_CORE_PROJECT \
+  CLOUDSDK_CORE_QUOTA_PROJECT \
+  CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT \
+  CLOUDSDK_PYTHON
 
-unset CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE
 USING_SA=false
 ACTIVE_SA_EMAIL=""
 if [ "${CI:-}" = "true" ] && [ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" ] && [ -f "${GOOGLE_APPLICATION_CREDENTIALS}" ]; then
@@ -28,6 +34,8 @@ if [ "${CI:-}" = "true" ] && [ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" ] && [ -
   else
     export CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE="${GOOGLE_APPLICATION_CREDENTIALS}"
   fi
+else
+  unset GOOGLE_APPLICATION_CREDENTIALS
 fi
 
 PROJECT_ID="${HUB_GCP_PROJECT_ID:?Set HUB_GCP_PROJECT_ID in fnox.toml}"
@@ -50,6 +58,11 @@ elif [ -z "${ADMIN_BASE_URL}" ] && [ -n "${USERS_BASE_URL}" ]; then
 fi
 
 ACTIVE_ACCOUNT="$(gcloud auth list --filter=status:ACTIVE --format='value(account)' 2>/dev/null || true)"
+if [ "${USING_SA}" != "true" ] && [ -z "${ACTIVE_ACCOUNT}" ]; then
+  echo "ERROR: No active gcloud account found in ${CLOUDSDK_CONFIG}." >&2
+  echo "       Run 'mise run gcloud:auth' first." >&2
+  exit 1
+fi
 echo "==> Active gcloud account: ${ACTIVE_ACCOUNT:-none}"
 echo "==> Enabling required host APIs on ${PROJECT_ID}..."
 gcloud services enable \

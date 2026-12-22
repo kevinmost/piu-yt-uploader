@@ -12,9 +12,16 @@ cd "${REPO_ROOT}"
 
 export CLOUDSDK_CONFIG="${CLOUDSDK_CONFIG:-${REPO_ROOT}/.gcloud}"
 export CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK="true"
-unset CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE
+export CLOUDSDK_ACTIVE_CONFIG_NAME="default"
+unset GOOGLE_APPLICATION_CREDENTIALS \
+  CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE \
+  CLOUDSDK_CORE_ACCOUNT \
+  CLOUDSDK_CORE_PROJECT \
+  CLOUDSDK_CORE_QUOTA_PROJECT \
+  CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT \
+  CLOUDSDK_PYTHON
 
-# Ensure an age recipient is configured before minting a service account key.
+# Ensure an age recipient is configured before encrypting WIF config into fnox.
 has_recipient=false
 for cfg in fnox.toml fnox.local.toml; do
   if [ -f "${cfg}" ] && python3 -c '

@@ -6,6 +6,10 @@ set -euo pipefail
 # reads either a downloaded client_secret_*.json file or pasted credentials,
 # and encrypts them into fnox via stdin.
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+cd "${REPO_ROOT}"
+
 PROJECT_ID="${HUB_GCP_PROJECT_ID:-}"
 ADMIN_BASE_URL="${HUB_ADMIN_BASE_URL:-}"
 ADMIN_BASE_URL="${ADMIN_BASE_URL%/}"

@@ -9,26 +9,39 @@ python = "3.14"
 gcloud = { version = "latest", components = ["beta"], depends = ["python"] }
 
 [env]
-# Hermetic project-local gcloud configuration, isolated from ~/.config/gcloud.
+# Hermetic project-local gcloud configuration, isolated from ~/.config/gcloud
+# and any host-shell CLOUDSDK_* overrides.
 CLOUDSDK_CONFIG = "{{config_root}}/.gcloud"
+CLOUDSDK_ACTIVE_CONFIG_NAME = "default"
 CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK = "true"
+CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE = false
+CLOUDSDK_CORE_ACCOUNT = false
+CLOUDSDK_CORE_PROJECT = false
+CLOUDSDK_CORE_QUOTA_PROJECT = false
+CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT = false
+CLOUDSDK_PYTHON = false
 
 [tasks."web:install"]
 description = "Install web UI dependencies from lockfile"
+sources = ["web/package.json", "web/pnpm-lock.yaml", "web/pnpm-workspace.yaml"]
+outputs = ["web/node_modules/.modules.yaml"]
 run = "pnpm --dir web install --frozen-lockfile"
 
 [tasks."web:typecheck"]
 description = "Run TypeScript type-check for the web UI"
+depends = ["web:install"]
 run = "pnpm --dir web run typecheck"
 
 [tasks."web:build"]
 description = "Build web UI assets into internal/webui/dist"
-sources = ["web/src/**/*", "web/*.html", "web/public/**/*", "web/package.json", "web/pnpm-lock.yaml", "web/tsconfig.json", "web/vite.config.ts"]
+depends = ["web:install"]
+sources = ["web/src/**/*", "web/*.html", "web/public/**/*", "web/package.json", "web/pnpm-lock.yaml", "web/pnpm-workspace.yaml", "web/tsconfig.json", "web/vite.config.ts"]
 outputs = ["internal/webui/dist/index.html"]
 run = "pnpm --dir web run build"
 
 [tasks."web:dev"]
 description = "Run Vite dev server with HMR for the web UI"
+depends = ["web:install"]
 run = "pnpm --dir web run dev"
 
 [tasks.vet]
@@ -103,13 +116,13 @@ run = "fnox exec -- bash deploy/store-hub-oauth.sh"
 
 [tasks."gcloud:auth"]
 description = "Sign into Google Cloud interactively inside the hermetic .gcloud/ dir"
-run = "gcloud auth login"
+run = "sh -c 'unset GOOGLE_APPLICATION_CREDENTIALS CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE; exec gcloud auth login'"
 
 [tasks."gcloud:info"]
 description = "Show active gcloud auth and config inside the hermetic environment"
 run = """
 fnox exec -- sh -c '
-  unset CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE
+  unset GOOGLE_APPLICATION_CREDENTIALS CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE
   gcloud auth list
   gcloud config list
 '
@@ -124,6 +137,7 @@ description = "Run the Stream Cab Hub locally (in-memory directory) using fnox s
 depends = ["web:build"]
 run = """
 fnox exec -- sh -c '
+  unset HOST_GCP_PROJECT_ID GOOGLE_APPLICATION_CREDENTIALS
   LOCAL_URL="http://localhost:${PORT:-8080}"
   export USERS_BASE_URL="${LOCAL_URL}"
   export ADMIN_BASE_URL="${LOCAL_URL}"
@@ -141,7 +155,7 @@ run = "fnox exec -- bash deploy/deploy-hub.sh"
 description = "Read recent Cloud Run logs for the Stream Cab Hub"
 run = """
 fnox exec -- sh -c '
-  unset CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE
+  unset GOOGLE_APPLICATION_CREDENTIALS CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE
   gcloud run services logs read "${HUB_SERVICE_NAME:-stream-cab-hub}" \
     --region="${HUB_GCP_REGION:-us-central1}" \
     --project="${HUB_GCP_PROJECT_ID:?Set HUB_GCP_PROJECT_ID in fnox.toml}" \
@@ -152,4 +166,4 @@ fnox exec -- sh -c '
 [tasks."server:dev"]
 description = "Run the per-arcade Cloud Run server locally (SQLite fallback)"
 depends = ["web:build"]
-run = "go run ./cmd/server"
+run = "sh -c 'unset GCP_PROJECT_ID GOOGLE_APPLICATION_CREDENTIALS; exec go run ./cmd/server'"
