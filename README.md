@@ -81,7 +81,10 @@ Setting up your arcade has two parts:
 3. Select your Google Cloud project (the wizard flags if billing isn't enabled yet).
 4. Enter your global **Admin Emails** (comma-separated Google emails), choose a region, timezone, optional replay title prefix, and nightly auto-update preference.
 5. Click **Deploy to Google Cloud**. Your Cloud Run service provisions in your GCP project and immediately prints your exact **Authorized JavaScript origin** and **Authorized redirect URI** (`https://<your-backend>.run.app/auth/google/callback`) alongside direct Google Auth Platform links.
-6. Follow the printed links to create an **OAuth 2.0 Web Client** with scopes `openid`, `email`, `profile`, and `https://www.googleapis.com/auth/youtube.upload`. *(YouTube allows `unlisted` uploads from unverified projects within the default quota; publish to **Production** or complete free Sensitive Scope verification to lift the 100-user cap.)*
+6. Follow the printed links to finish Google Auth Platform setup:
+   - Initialize the consent screen (**External** — leave App Logo blank unless you plan to verify), then add scopes `openid`, `email`, `profile`, and `https://www.googleapis.com/auth/youtube.upload` under **Data Access**.
+   - **Important — Publish App:** Open **Audience**, click **Publish App**, and **Confirm**. Ignore/close any prompt asking to "Submit for verification" — your app is already **In production**. Leaving it in **Testing** blocks everyone with `Error 403: access_denied` unless you manually add each player as a Test User in GCP. Unverified production apps support up to 100 lifetime unique users (players click **Advanced → Go to ... (unsafe)** once on first sign-in), and Stream Cab's per-cab allowlist becomes your single source of truth. *(Personal YouTube accounts work; YouTube Brand Accounts require full verification.)*
+   - Create an **OAuth 2.0 Web Client** with the exact **Authorized JavaScript origin** and **Authorized redirect URI** printed by the wizard.
 7. Drag and drop the downloaded `client_secret_*.json` file (or paste Client ID & Secret) into the wizard. It is written straight to **your project's Secret Manager** and never stored by the Hub.
 8. Click **Revoke Installer Access & Sign Out** when finished to immediately revoke the wizard's temporary access token.
 

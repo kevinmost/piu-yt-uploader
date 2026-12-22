@@ -385,6 +385,15 @@ function DeployApp() {
     return list;
   }, [cfg.base_url, deployResult]);
 
+  const scopesURL = deployResult
+    ? deployResult.scopes_url ||
+      `https://console.cloud.google.com/auth/scopes?project=${encodeURIComponent(deployResult.project_id)}`
+    : "";
+  const audienceURL = deployResult
+    ? deployResult.audience_url ||
+      `https://console.cloud.google.com/auth/audience?project=${encodeURIComponent(deployResult.project_id)}`
+    : "";
+
   function handleArcadeNameChange(next: string) {
     setArcadeName(next);
     if (!slugTouched) {
@@ -1026,18 +1035,17 @@ function DeployApp() {
                     Auth Platform to enable sign-in and YouTube uploads:
                   </p>
 
-                  <ol className="list-decimal space-y-4 pl-5 text-sm text-muted">
+                  <ol className="list-decimal space-y-5 pl-5 text-sm text-muted">
                     <li className="space-y-2">
                       <span>
-                        Configure the consent screen (first time only — choose{" "}
-                        <strong className="text-ink">External</strong>, add scopes{" "}
-                        <code className="font-mono text-xs text-ink">openid</code>,{" "}
-                        <code className="font-mono text-xs text-ink">email</code>,{" "}
-                        <code className="font-mono text-xs text-ink">profile</code>,{" "}
-                        <code className="break-all font-mono text-xs text-ink">
-                          https://www.googleapis.com/auth/youtube.upload
-                        </code>
-                        ):
+                        <strong className="text-ink">Initialize Google Auth Platform</strong> (first
+                        time only): Click <strong className="text-ink">Get Started</strong>, enter an
+                        app name &amp; support email, choose{" "}
+                        <strong className="text-ink">External</strong>, and finish.{" "}
+                        <span className="text-xs text-subtle">
+                          (Leave App Logo blank on Branding unless you plan to submit for full
+                          verification.)
+                        </span>
                       </span>
                       <div>
                         <a
@@ -1046,15 +1054,84 @@ function DeployApp() {
                           rel="noopener noreferrer"
                           className="inline-flex items-center justify-center rounded-lg border border-border-strong bg-elevated px-3 py-1.5 text-xs font-medium text-ink transition hover:border-accent/60"
                         >
-                          Open Consent Screen ↗
+                          Open Auth Overview ↗
+                        </a>
+                      </div>
+                    </li>
+
+                    <li className="space-y-2">
+                      <span>
+                        <strong className="text-ink">Add required scopes:</strong> Click{" "}
+                        <strong className="text-ink">Add or remove scopes</strong>, add{" "}
+                        <code className="font-mono text-xs text-ink">openid</code>,{" "}
+                        <code className="font-mono text-xs text-ink">email</code>,{" "}
+                        <code className="font-mono text-xs text-ink">profile</code>, and{" "}
+                        <code className="break-all font-mono text-xs text-ink">
+                          https://www.googleapis.com/auth/youtube.upload
+                        </code>
+                        , then click <strong className="text-ink">Save</strong>.
+                      </span>
+                      <div>
+                        <a
+                          href={scopesURL}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center justify-center rounded-lg border border-border-strong bg-elevated px-3 py-1.5 text-xs font-medium text-ink transition hover:border-accent/60"
+                        >
+                          Open Data Access ↗
                         </a>
                       </div>
                     </li>
 
                     <li className="space-y-2.5">
                       <span>
-                        Create an <strong className="text-ink">OAuth 2.0 Web Client</strong> and
-                        paste these exact URIs:
+                        <strong className="text-ink">Publish App to Production</strong>{" "}
+                        <span className="rounded-full border border-warn/40 bg-warn/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-200">
+                          Important
+                        </span>
+                        : Click <strong className="text-ink">Publish App</strong> and{" "}
+                        <strong className="text-ink">Confirm</strong>.
+                      </span>
+                      <div>
+                        <a
+                          href={audienceURL}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center justify-center rounded-lg border border-warn/45 bg-warn/15 px-3 py-1.5 text-xs font-medium text-amber-100 transition hover:bg-warn/25"
+                        >
+                          Open Audience ↗
+                        </a>
+                      </div>
+                      <div className="space-y-1.5 rounded-xl border border-warn/35 bg-warn/10 px-3.5 py-3 text-xs leading-relaxed text-amber-100/90">
+                        <p>
+                          <strong className="text-amber-100">Skip verification:</strong> Ignore or
+                          close any prompt asking to &ldquo;Submit for verification&rdquo; — your
+                          app is already <strong className="text-amber-100">In production</strong>.
+                        </p>
+                        <p>
+                          <strong className="text-amber-100">Why this matters:</strong> Leaving the
+                          app in <strong className="text-amber-100">Testing</strong> blocks sign-in
+                          with <code className="font-mono">Error 403: access_denied</code> unless
+                          you manually add every player as a Test User in GCP. Publishing once lets
+                          Stream Cab&apos;s own per-cab allowlist be the single place you manage
+                          players.
+                        </p>
+                        <p>
+                          <strong className="text-amber-100">What to expect unverified:</strong> Up
+                          to 100 lifetime unique users; on first sign-in, players click{" "}
+                          <strong className="text-amber-100">Advanced</strong> →{" "}
+                          <strong className="text-amber-100">Go to … (unsafe)</strong> once.
+                          Personal YouTube accounts work (YouTube Brand Accounts require full
+                          verification).
+                        </p>
+                      </div>
+                    </li>
+
+                    <li className="space-y-2.5">
+                      <span>
+                        <strong className="text-ink">Create an OAuth 2.0 Web Client:</strong> Select{" "}
+                        <strong className="text-ink">Web application</strong> and paste these exact
+                        URIs:
                       </span>
                       <div>
                         <a
@@ -1102,8 +1179,10 @@ function DeployApp() {
                     </li>
 
                     <li>
-                      Download the JSON file (or copy Client ID &amp; Secret) below. It is sent
-                      directly to your project&apos;s Secret Manager and never stored here.
+                      <strong className="text-ink">Save credentials below:</strong> Drop the
+                      downloaded <code className="font-mono text-xs text-ink">client_secret_*.json</code>{" "}
+                      file (or paste Client ID &amp; Secret) below — sent directly to your
+                      project&apos;s Secret Manager and never stored by the Hub.
                     </li>
                   </ol>
 

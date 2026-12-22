@@ -140,6 +140,8 @@ type DeployResult struct {
 	OAuthReady     bool   `json:"oauth_ready"`
 	CallbackURL    string `json:"callback_url"`
 	ConsentURL     string `json:"consent_url"`
+	ScopesURL      string `json:"scopes_url,omitempty"`
+	AudienceURL    string `json:"audience_url,omitempty"`
 	CreateOAuthURL string `json:"create_oauth_url"`
 }
 
@@ -1266,6 +1268,8 @@ func (p *Provisioner) Deploy(ctx context.Context, token string, req DeployReques
 		OAuthReady:     oauthReady,
 		CallbackURL:    strings.TrimRight(publicURL, "/") + "/auth/google/callback",
 		ConsentURL:     fmt.Sprintf("https://console.cloud.google.com/auth/overview?project=%s", url.QueryEscape(req.ProjectID)),
+		ScopesURL:      fmt.Sprintf("https://console.cloud.google.com/auth/scopes?project=%s", url.QueryEscape(req.ProjectID)),
+		AudienceURL:    fmt.Sprintf("https://console.cloud.google.com/auth/audience?project=%s", url.QueryEscape(req.ProjectID)),
 		CreateOAuthURL: fmt.Sprintf("https://console.cloud.google.com/auth/clients/create?project=%s", url.QueryEscape(req.ProjectID)),
 	}
 	return result, nil

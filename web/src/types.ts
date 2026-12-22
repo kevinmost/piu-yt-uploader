@@ -257,6 +257,8 @@ export interface DeployResult {
   oauth_ready: boolean;
   callback_url: string;
   consent_url: string;
+  scopes_url?: string;
+  audience_url?: string;
   create_oauth_url: string;
 }
 
