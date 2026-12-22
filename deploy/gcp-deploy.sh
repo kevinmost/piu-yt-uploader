@@ -3,7 +3,10 @@ set -euo pipefail
 
 # Deploy piu-yt-uploader's multi-cab web server to Google Cloud Run + Firestore + GCS.
 #
-# Required environment variables:
+# Run interactively (prompts automatically when run in a terminal with missing vars):
+#   bash deploy/gcp-deploy.sh
+#
+# Or run non-interactively by exporting the required environment variables:
 #   GCP_PROJECT_ID       - Your Google Cloud project ID (same project with YouTube Data API v3)
 #   ADMIN_EMAILS         - Comma-separated global admin Google emails (e.g. "you@gmail.com")
 #   GOOGLE_CLIENT_ID     - OAuth 2.0 Web Client ID
@@ -15,25 +18,191 @@ set -euo pipefail
 #   GCS_BUCKET           - GCS bucket for thumbs & 5-min time-lapses (default: "${GCP_PROJECT_ID}-piu-previews")
 #   GHCR_AR_REPO         - Artifact Registry remote repo mirroring ghcr.io (default: ghcr)
 #   GITHUB_REPO          - GitHub owner/repo for release tags & GHCR images (default: kevinmost/piu-yt-uploader)
-#   RELEASE_TAG          - Optional GitHub tag (e.g. "v0.3.0") to deploy prebuilt GHCR image instead of --source .
+#   RELEASE_TAG          - Specific GitHub tag (e.g. "v0.3.0") to deploy from GHCR (default: auto-detect latest)
+#   DEPLOY_FROM_SOURCE   - Set to "true" to build from local source (--source .) instead of GHCR
 #   AUTO_UPDATE          - Enable nightly 4 AM Cloud Scheduler update to latest GitHub tag (default: true)
 #   TIMEZONE             - IANA timezone for YouTube video titles & cron (default: America/New_York)
 #   CUSTOM_DOMAIN        - Optional custom domain (e.g. "piu-yt.example.com") to map to Cloud Run
+#   INTERACTIVE          - Set to "true" to force interactive prompts even when stdin isn't a TTY
 
-: "${GCP_PROJECT_ID:?Set GCP_PROJECT_ID}"
-: "${ADMIN_EMAILS:?Set ADMIN_EMAILS (comma-separated Google emails)}"
-: "${GOOGLE_CLIENT_ID:?Set GOOGLE_CLIENT_ID}"
-: "${GOOGLE_CLIENT_SECRET:?Set GOOGLE_CLIENT_SECRET}"
+prompt_val() {
+  local var_name="$1"
+  local label="$2"
+  local default_val="${3:-}"
+  local required="${4:-false}"
+  local secret="${5:-false}"
+  local input=""
 
+  while true; do
+    if [[ "${secret}" == "true" ]]; then
+      if [[ -n "${default_val}" ]]; then
+        read -rsp "${label} [Enter to keep existing]: " input
+      else
+        read -rsp "${label}: " input
+      fi
+      echo ""
+    else
+      if [[ -n "${default_val}" ]]; then
+        read -rp "${label} [${default_val}]: " input
+      else
+        read -rp "${label}: " input
+      fi
+    fi
+
+    # Trim leading/trailing whitespace.
+    input="${input#"${input%%[![:space:]]*}"}"
+    input="${input%"${input##*[![:space:]]}"}"
+
+    if [[ -z "${input}" ]]; then
+      input="${default_val}"
+    fi
+    if [[ -n "${input}" || "${required}" != "true" ]]; then
+      printf -v "${var_name}" '%s' "${input}"
+      return 0
+    fi
+    echo "  This value is required."
+  done
+}
+
+detect_gcloud_default() {
+  local val=""
+  if command -v gcloud >/dev/null 2>&1; then
+    val="$(gcloud config get-value "$1" 2>/dev/null || true)"
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+    if [[ "${val}" == "(unset)" ]]; then
+      val=""
+    fi
+  fi
+  printf '%s' "${val}"
+}
+
+GCP_PROJECT_ID="${GCP_PROJECT_ID:-}"
+ADMIN_EMAILS="${ADMIN_EMAILS:-}"
+GOOGLE_CLIENT_ID="${GOOGLE_CLIENT_ID:-}"
+GOOGLE_CLIENT_SECRET="${GOOGLE_CLIENT_SECRET:-}"
 GCP_REGION="${GCP_REGION:-us-central1}"
 SERVICE_NAME="${SERVICE_NAME:-piu-yt-uploader}"
-GCS_BUCKET="${GCS_BUCKET:-${GCP_PROJECT_ID}-piu-previews}"
 GHCR_AR_REPO="${GHCR_AR_REPO:-ghcr}"
 GITHUB_REPO="${GITHUB_REPO:-kevinmost/piu-yt-uploader}"
 RELEASE_TAG="${RELEASE_TAG:-}"
+DEPLOY_FROM_SOURCE="$(echo "${DEPLOY_FROM_SOURCE:-false}" | tr '[:upper:]' '[:lower:]')"
 AUTO_UPDATE="$(echo "${AUTO_UPDATE:-true}" | tr '[:upper:]' '[:lower:]')"
 TIMEZONE="${TIMEZONE:-America/New_York}"
 CUSTOM_DOMAIN="${CUSTOM_DOMAIN:-}"
+INTERACTIVE="$(echo "${INTERACTIVE:-false}" | tr '[:upper:]' '[:lower:]')"
+
+NEEDS_PROMPT=false
+if [[ -z "${GCP_PROJECT_ID}" || -z "${ADMIN_EMAILS}" || -z "${GOOGLE_CLIENT_ID}" || -z "${GOOGLE_CLIENT_SECRET}" ]]; then
+  NEEDS_PROMPT=true
+fi
+
+secret_exists() {
+  local name="$1"
+  command -v gcloud >/dev/null 2>&1 && \
+    gcloud secrets describe "${name}" --project="${GCP_PROJECT_ID}" >/dev/null 2>&1
+}
+
+prompt_secret_keep() {
+  local var_name="$1"
+  local label="$2"
+  local current_val="$3"
+  local has_existing="$4"
+  local secret="$5"
+  local input=""
+
+  while true; do
+    if [[ "${secret}" == "true" ]]; then
+      if [[ -n "${current_val}" ]]; then
+        read -rsp "${label} [Enter to keep existing]: " input
+      elif [[ "${has_existing}" == "true" ]]; then
+        read -rsp "${label} [Enter to keep existing in Secret Manager]: " input
+      else
+        read -rsp "${label}: " input
+      fi
+      echo ""
+    else
+      if [[ -n "${current_val}" ]]; then
+        read -rp "${label} [${current_val}]: " input
+      elif [[ "${has_existing}" == "true" ]]; then
+        read -rp "${label} [Enter to keep existing in Secret Manager]: " input
+      else
+        read -rp "${label}: " input
+      fi
+    fi
+
+    input="${input#"${input%%[![:space:]]*}"}"
+    input="${input%"${input##*[![:space:]]}"}"
+
+    if [[ -z "${input}" ]]; then
+      if [[ -n "${current_val}" ]]; then
+        printf -v "${var_name}" '%s' "${current_val}"
+        return 0
+      fi
+      if [[ "${has_existing}" == "true" ]]; then
+        printf -v "${var_name}" '%s' ""
+        return 0
+      fi
+      echo "  This value is required (not found in Secret Manager yet)."
+      continue
+    fi
+    printf -v "${var_name}" '%s' "${input}"
+    return 0
+  done
+}
+
+HAS_CID_SECRET=false
+HAS_CSEC_SECRET=false
+check_existing_oauth_secrets() {
+  if [[ -n "${GCP_PROJECT_ID}" ]]; then
+    if secret_exists "piu-google-client-id"; then HAS_CID_SECRET=true; fi
+    if secret_exists "piu-google-client-secret"; then HAS_CSEC_SECRET=true; fi
+  fi
+}
+
+if [[ "${INTERACTIVE}" == "true" || ( -t 0 && "${NEEDS_PROMPT}" == "true" ) ]]; then
+  echo "=== PIU Replay Uploader — Google Cloud Deployment Setup ==="
+  echo ""
+
+  if [[ -z "${GCP_PROJECT_ID}" ]]; then
+    DEFAULT_PROJECT="$(detect_gcloud_default project)"
+  else
+    DEFAULT_PROJECT="${GCP_PROJECT_ID}"
+  fi
+  if [[ -z "${ADMIN_EMAILS}" ]]; then
+    DEFAULT_ADMIN="$(detect_gcloud_default account)"
+  else
+    DEFAULT_ADMIN="${ADMIN_EMAILS}"
+  fi
+
+  prompt_val GCP_PROJECT_ID "GCP Project ID" "${DEFAULT_PROJECT}" true false
+  check_existing_oauth_secrets
+  prompt_val ADMIN_EMAILS "Global Admin Google Email(s), comma-separated" "${DEFAULT_ADMIN}" true false
+  prompt_secret_keep GOOGLE_CLIENT_ID "Google OAuth 2.0 Web Client ID" "${GOOGLE_CLIENT_ID}" "${HAS_CID_SECRET}" false
+  prompt_secret_keep GOOGLE_CLIENT_SECRET "Google OAuth 2.0 Web Client Secret" "${GOOGLE_CLIENT_SECRET}" "${HAS_CSEC_SECRET}" true
+  prompt_val GCP_REGION "GCP Region" "${GCP_REGION}" true false
+  prompt_val TIMEZONE "Timezone (IANA, for titles & nightly updates)" "${TIMEZONE}" true false
+  prompt_val CUSTOM_DOMAIN "Custom Domain (optional, blank for default *.run.app)" "${CUSTOM_DOMAIN}" false false
+  prompt_val AUTO_UPDATE "Enable nightly 4 AM auto-updates (true/false)" "${AUTO_UPDATE}" true false
+  AUTO_UPDATE="$(echo "${AUTO_UPDATE}" | tr '[:upper:]' '[:lower:]')"
+  echo ""
+else
+  check_existing_oauth_secrets
+fi
+
+: "${GCP_PROJECT_ID:?Set GCP_PROJECT_ID}"
+: "${ADMIN_EMAILS:?Set ADMIN_EMAILS (comma-separated Google emails)}"
+if [[ -z "${GOOGLE_CLIENT_ID}" && "${HAS_CID_SECRET}" != "true" ]]; then
+  echo "ERROR: Set GOOGLE_CLIENT_ID (piu-google-client-id does not exist in Secret Manager yet)." >&2
+  exit 1
+fi
+if [[ -z "${GOOGLE_CLIENT_SECRET}" && "${HAS_CSEC_SECRET}" != "true" ]]; then
+  echo "ERROR: Set GOOGLE_CLIENT_SECRET (piu-google-client-secret does not exist in Secret Manager yet)." >&2
+  exit 1
+fi
+
+GCS_BUCKET="${GCS_BUCKET:-${GCP_PROJECT_ID}-piu-previews}"
+
 CUSTOM_DOMAIN="${CUSTOM_DOMAIN#"${CUSTOM_DOMAIN%%[![:space:]]*}"}"
 CUSTOM_DOMAIN="${CUSTOM_DOMAIN%"${CUSTOM_DOMAIN##*[![:space:]]}"}"
 CUSTOM_DOMAIN="${CUSTOM_DOMAIN#https://}"
@@ -105,8 +274,16 @@ upsert_secret() {
 }
 
 echo "=== Storing OAuth, encryption & auto-update secrets in Secret Manager ==="
-upsert_secret "piu-google-client-id" "${GOOGLE_CLIENT_ID}"
-upsert_secret "piu-google-client-secret" "${GOOGLE_CLIENT_SECRET}"
+if [[ -n "${GOOGLE_CLIENT_ID}" ]]; then
+  upsert_secret "piu-google-client-id" "${GOOGLE_CLIENT_ID}"
+else
+  echo "Keeping existing piu-google-client-id in Secret Manager."
+fi
+if [[ -n "${GOOGLE_CLIENT_SECRET}" ]]; then
+  upsert_secret "piu-google-client-secret" "${GOOGLE_CLIENT_SECRET}"
+else
+  echo "Keeping existing piu-google-client-secret in Secret Manager."
+fi
 
 if ! gcloud secrets describe "piu-token-encryption-key" --project="${GCP_PROJECT_ID}" >/dev/null 2>&1; then
   ENC_KEY="$(openssl rand -hex 32)"
@@ -147,8 +324,40 @@ gcloud iam service-accounts add-iam-policy-binding "${RUN_SA}" \
   --role="roles/iam.serviceAccountUser" \
   --project="${GCP_PROJECT_ID}" >/dev/null
 
+resolve_latest_tag() {
+  local api_url="https://api.github.com/repos/${GITHUB_REPO}/releases/latest"
+  local body=""
+  body="$(curl -fsSL -H "Accept: application/vnd.github+json" -H "User-Agent: piu-yt-uploader-deploy" "${api_url}" 2>/dev/null || true)"
+  if [[ -z "${body}" ]]; then
+    return 0
+  fi
+  local tag=""
+  if command -v jq >/dev/null 2>&1; then
+    tag="$(printf '%s' "${body}" | jq -r '.tag_name // empty' 2>/dev/null || true)"
+  else
+    tag="$(printf '%s' "${body}" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+  fi
+  if [[ "${tag}" =~ ^v[0-9A-Za-z._-]+$ && "${tag}" != *".."* ]]; then
+    printf '%s' "${tag}"
+  fi
+}
+
+if [[ "${DEPLOY_FROM_SOURCE}" != "true" && -z "${RELEASE_TAG}" ]]; then
+  echo "=== Resolving latest GitHub release tag for ${GITHUB_REPO} ==="
+  RELEASE_TAG="$(resolve_latest_tag || true)"
+  if [[ -n "${RELEASE_TAG}" ]]; then
+    echo "Found latest release tag: ${RELEASE_TAG}"
+  else
+    echo "Could not resolve latest release tag; falling back to building from local source (--source .)."
+  fi
+fi
+
 DEPLOY_SOURCE_ARGS=(--source .)
-if [[ -n "${RELEASE_TAG}" ]]; then
+if [[ "${DEPLOY_FROM_SOURCE}" != "true" && -n "${RELEASE_TAG}" ]]; then
+  if [[ ! "${RELEASE_TAG}" =~ ^v[0-9A-Za-z._-]+$ || "${RELEASE_TAG}" == *".."* ]]; then
+    echo "ERROR: Invalid RELEASE_TAG '${RELEASE_TAG}'." >&2
+    exit 1
+  fi
   GITHUB_REPO_LOWER="$(echo "${GITHUB_REPO}" | tr '[:upper:]' '[:lower:]')"
   IMAGE_URI="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/${GHCR_AR_REPO}/${GITHUB_REPO_LOWER}:${RELEASE_TAG}"
   echo "=== Deploying ${SERVICE_NAME} from GHCR image ${IMAGE_URI} ==="

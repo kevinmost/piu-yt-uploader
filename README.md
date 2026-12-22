@@ -2,7 +2,7 @@
 
 A multi-cab Pump It Up OBS replay uploader for arcade clubs and communities. Players sign in on their phone with Google, preview recent replays as short 30× time-lapses, and send their own run directly to their personal YouTube account as an unlisted video—without storing any Google OAuth credentials on the arcade PC.
 
-[![Run on Google Cloud](https://deploy.cloud.run/button.svg)](https://deploy.cloud.run?git_repo=https://github.com/kevinmost/piu-yt-uploader.git&revision=main)
+[![Open in Cloud Shell](https://gstatic.com/cloudssh/images/open-btn.svg)](https://shell.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https://github.com/kevinmost/piu-yt-uploader.git&cloudshell_git_branch=main&cloudshell_tutorial=docs/cloudshell-tutorial.md)
 
 See [DESIGN.md](DESIGN.md) for the full architecture and design notes.
 
@@ -30,7 +30,7 @@ Windows OBS PC (piu-yt-agent.exe)
 
 ## Features
 
-- **One-click Cloud Run deployment:** Deploy the web app, Firestore database, auto-expiring Cloud Storage bucket, and Secret Manager wiring straight from the **Run on Google Cloud** button above—with an automatic `https://<service>.run.app` URL ready for Google OAuth.
+- **Browser-based Cloud Shell deployment:** Launch Google Cloud Shell directly from the button above and run one interactive script to provision Firestore, the auto-expiring Cloud Storage bucket, Secret Manager, nightly updates, and Cloud Run with an automatic `https://<service>.run.app` URL.
 - **Multi-cab with granular allowlists:** Manage `allowed_emails`, `trigger_emails`, and `admin_emails` per cabinet in the in-app **Admin** tab or directly in **Firestore Studio** (`cabs/<cab-id>`).
 - **Admin live health dashboard:** Inspect daemon online status, agent version, OBS WebSocket connection, Replay Buffer state, and 48-hour replay count in real time—plus run a live **Test Trigger OBS Save** check right from each cab card.
 - **Fast mobile previews:** Each saved replay generates an end-of-clip JPEG thumbnail (results screen / player) and a ~1 MB silent 480p 30× time-lapse of the last 5 minutes so players can find their run quickly on cellular data.
@@ -58,35 +58,34 @@ In the Google Cloud project where you want to host the app:
 
 ### 2. Deploy to Google Cloud Run
 
-#### Option A: One-Click Deploy (Recommended)
+#### Option A: Deploy in Browser with Cloud Shell (Recommended)
 
-Click the button below to launch Google Cloud Shell in your browser—no local `gcloud` or Docker installation required:
+Click the button below to clone this repo into Google Cloud Shell with a guided walkthrough alongside the terminal—no local `gcloud` or Docker installation required:
 
-[![Run on Google Cloud](https://deploy.cloud.run/button.svg)](https://deploy.cloud.run?git_repo=https://github.com/kevinmost/piu-yt-uploader.git&revision=main)
+[![Open in Cloud Shell](https://gstatic.com/cloudssh/images/open-btn.svg)](https://shell.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https://github.com/kevinmost/piu-yt-uploader.git&cloudshell_git_branch=main&cloudshell_tutorial=docs/cloudshell-tutorial.md)
 
-When prompted (defined in [`app.json`](app.json)), enter:
-- `GOOGLE_CLIENT_ID` — your OAuth 2.0 Web Client ID
-- `GOOGLE_CLIENT_SECRET` — your OAuth 2.0 Web Client Secret
-- `ADMIN_EMAILS` — comma-separated Google emails for global admins (e.g. `you@gmail.com`)
-- `TIMEZONE` *(optional)* — IANA timezone for YouTube video titles & nightly updates (default `America/New_York`)
-- `CUSTOM_DOMAIN` *(optional)* — custom domain to map to Cloud Run (e.g. `piu-yt.example.com`)
-- `AUTO_UPDATE` *(optional)* — nightly 4:00 AM automatic update to the latest GitHub release tag (default `true`)
+When prompted, tick **Trust repo** and click **Confirm**, then run:
 
-The deployment hooks automatically enable required GCP APIs, create the Firestore database, 2-day auto-expiring GCS bucket, Artifact Registry remote repo mirroring `ghcr.io`, and Secret Manager wiring, deploy [`cmd/server`](cmd/server) to Cloud Run, schedule nightly updates, and configure `PUBLIC_BASE_URL`.
+```bash
+bash deploy/gcp-deploy.sh
+```
 
-#### Option B: Deploy via CLI
+The interactive script prompts for your GCP Project ID, admin email(s), OAuth Client ID & Secret (masked), region, timezone, optional custom domain, and nightly auto-update toggle. It automatically enables required GCP APIs, creates the Firestore database, 2-day auto-expiring GCS bucket, Artifact Registry remote repo mirroring `ghcr.io`, and Secret Manager wiring, deploys the latest tagged release image from GHCR to Cloud Run, schedules nightly updates, and configures `PUBLIC_BASE_URL`.
 
-With `gcloud` installed and authenticated locally:
+#### Option B: Deploy from Your Machine
+
+With `gcloud` installed and authenticated locally, run `bash deploy/gcp-deploy.sh` interactively—or pass environment variables directly for non-interactive runs:
 
 ```bash
 export GCP_PROJECT_ID="your-gcp-project-id"
 export ADMIN_EMAILS="you@gmail.com"
 export GOOGLE_CLIENT_ID="YOUR_CLIENT_ID.apps.googleusercontent.com"
 export GOOGLE_CLIENT_SECRET="YOUR_CLIENT_SECRET"
-export TIMEZONE="America/New_York"         # optional
+export TIMEZONE="America/New_York"          # optional
 # export CUSTOM_DOMAIN="piu-yt.example.com" # optional
 # export AUTO_UPDATE="false"                # optional: disable nightly updates
-# export RELEASE_TAG="v0.3.0"               # optional: deploy prebuilt GHCR tag instead of local source
+# export RELEASE_TAG="v0.3.0"               # optional: pin a specific GHCR tag (default: latest)
+# export DEPLOY_FROM_SOURCE="true"          # optional: build from local source instead of GHCR
 
 bash deploy/gcp-deploy.sh
 ```
