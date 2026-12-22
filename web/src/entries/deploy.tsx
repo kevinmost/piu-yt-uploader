@@ -65,12 +65,86 @@ type SlugCheckState =
   | { kind: "error"; message: string }
   | { kind: "warn"; message: string };
 
+type TimezoneOption = {
+  value: string;
+  label: string;
+  offsetMinutes: number;
+};
+
+const FALLBACK_TIMEZONES = [
+  "UTC",
+  "Pacific/Honolulu",
+  "America/Anchorage",
+  "America/Los_Angeles",
+  "America/Denver",
+  "America/Chicago",
+  "America/New_York",
+  "Europe/London",
+  "Europe/Berlin",
+  "Asia/Tokyo",
+  "Asia/Seoul",
+  "Australia/Sydney",
+];
+
 function detectTimezone(): string {
   try {
     return Intl.DateTimeFormat().resolvedOptions().timeZone || "America/New_York";
   } catch {
     return "America/New_York";
   }
+}
+
+function parseOffsetMinutes(tz: string, now: Date): number {
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz,
+      timeZoneName: "shortOffset",
+    }).formatToParts(now);
+    const raw = parts.find((p) => p.type === "timeZoneName")?.value ?? "";
+    const normalized = raw.replace(/\u2212/g, "-").trim();
+    if (!normalized || normalized === "GMT" || normalized === "UTC") {
+      return 0;
+    }
+    const match = normalized.match(/^(?:GMT|UTC)([+-])(\d{1,2})(?::(\d{2}))?$/);
+    if (!match) {
+      return 0;
+    }
+    const sign = match[1] === "-" ? -1 : 1;
+    const hours = Number(match[2]);
+    const minutes = match[3] ? Number(match[3]) : 0;
+    return sign * (hours * 60 + minutes);
+  } catch {
+    return 0;
+  }
+}
+
+function formatUTCOffset(offsetMinutes: number): string {
+  const sign = offsetMinutes < 0 ? "-" : "+";
+  const abs = Math.abs(offsetMinutes);
+  const hours = String(Math.floor(abs / 60)).padStart(2, "0");
+  const minutes = String(abs % 60).padStart(2, "0");
+  return `UTC${sign}${hours}:${minutes}`;
+}
+
+function buildTimezoneOptions(detectedTz: string): TimezoneOption[] {
+  const supported = (
+    Intl as unknown as { supportedValuesOf?: (key: string) => string[] }
+  ).supportedValuesOf?.("timeZone");
+  const zoneSet = new Set<string>(supported && supported.length > 0 ? supported : FALLBACK_TIMEZONES);
+  if (detectedTz) {
+    zoneSet.add(detectedTz);
+  }
+  const now = new Date();
+  const options: TimezoneOption[] = Array.from(zoneSet, (tz) => {
+    const offsetMinutes = parseOffsetMinutes(tz, now);
+    return {
+      value: tz,
+      offsetMinutes,
+      label: `(${formatUTCOffset(offsetMinutes)}) ${tz}`,
+    };
+  });
+  options.sort((a, b) => a.offsetMinutes - b.offsetMinutes || a.value.localeCompare(b.value));
+  return options;
 }
 
 function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) {
@@ -120,6 +194,7 @@ function DeployApp() {
     return GCP_REGIONS.some((r) => r.value === initial) ? initial : "us-central1";
   });
   const [timezone, setTimezone] = useState(detectTimezone);
+  const timezoneOptions = useMemo(() => buildTimezoneOptions(timezone), []);
   const [serviceName, setServiceName] = useState("stream-cab-server");
   const [titlePrefix, setTitlePrefix] = useState("Cab Replay");
   const [autoUpdate, setAutoUpdate] = useState(true);
@@ -783,14 +858,17 @@ function DeployApp() {
 
                 <label className="block space-y-1.5">
                   <span className="text-xs font-medium text-muted">Timezone (IANA)</span>
-                  <input
-                    type="text"
-                    required
+                  <select
                     value={timezone}
                     onChange={(e) => setTimezone(e.target.value)}
-                    placeholder="America/New_York"
                     className={inputClass}
-                  />
+                  >
+                    {timezoneOptions.map((tz) => (
+                      <option key={tz.value} value={tz.value}>
+                        {tz.label}
+                      </option>
+                    ))}
+                  </select>
                 </label>
               </div>
 
@@ -810,7 +888,9 @@ function DeployApp() {
                 </label>
 
                 <label className="block space-y-1.5">
-                  <span className="text-xs font-medium text-muted">Service Name</span>
+                  <span className="text-xs font-medium text-muted">
+                    Google Cloud Service Name <span className="text-subtle">(Advanced)</span>
+                  </span>
                   <input
                     type="text"
                     required
