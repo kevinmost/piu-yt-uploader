@@ -16,6 +16,7 @@ export default defineConfig({
         adminHome: resolve(__dirname, "admin-home.html"),
         deploy: resolve(__dirname, "deploy.html"),
         privacy: resolve(__dirname, "privacy.html"),
+        terms: resolve(__dirname, "terms.html"),
       },
     },
   },

@@ -344,6 +344,14 @@ function AdminHomeApp() {
         </a>
         <span aria-hidden="true">·</span>
         <span>Stream Cab Hub{cfg.version ? ` ${cfg.version}` : ""}</span>
+        <span aria-hidden="true">·</span>
+        <a href="/privacy" className="transition hover:text-muted hover:underline">
+          Privacy Policy
+        </a>
+        <span aria-hidden="true">·</span>
+        <a href="/terms" className="transition hover:text-muted hover:underline">
+          Terms of Service
+        </a>
       </footer>
     </main>
   );

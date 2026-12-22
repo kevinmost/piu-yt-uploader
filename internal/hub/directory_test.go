@@ -30,8 +30,8 @@ func TestValidateSlug(t *testing.T) {
 	}
 
 	reserved := []string{
-		"deploy", "api", "auth", "static", "hub-static", "healthz", "privacy",
-		"admin", "login", "logout", "robots.txt", "favicon.ico", "a", "manage",
+		"deploy", "api", "auth", "static", "hub-static", "healthz", "privacy", "terms",
+		"admin", "login", "logout", "robots.txt", "favicon.ico", "favicon.svg", "a", "manage",
 	}
 	for _, r := range reserved {
 		if _, err := ValidateSlug(r); err == nil {

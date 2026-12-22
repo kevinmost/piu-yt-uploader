@@ -228,6 +228,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
 	s.mux.HandleFunc("GET /robots.txt", s.handleRobots)
 	s.mux.HandleFunc("GET /privacy", s.handlePrivacy)
+	s.mux.HandleFunc("GET /terms", s.handleTerms)
+	s.mux.HandleFunc("GET /favicon.svg", s.handleFaviconSVG)
+	s.mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/static/favicon.svg", http.StatusFound)
+	})
 	staticHandler := http.StripPrefix("/static/", http.FileServer(http.FS(s.cloudStatic)))
 	s.mux.Handle("GET /static/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/static/assets/") {
@@ -294,7 +299,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleRobots(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.WriteString(w, "User-agent: *\nDisallow: /\n")
+	_, _ = io.WriteString(w, "User-agent: *\nAllow: /$\nAllow: /privacy\nAllow: /terms\nAllow: /favicon.svg\nDisallow: /\n")
 }
 
 func (s *Server) handlePrivacy(w http.ResponseWriter, _ *http.Request) {
@@ -304,6 +309,29 @@ func (s *Server) handlePrivacy(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (s *Server) handleTerms(w http.ResponseWriter, _ *http.Request) {
+	data, err := fs.ReadFile(s.cloudStatic, "terms.html")
+	if err != nil {
+		s.serveNotFound(w, "Page not found", "The terms of service could not be loaded.")
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (s *Server) handleFaviconSVG(w http.ResponseWriter, r *http.Request) {
+	data, err := fs.ReadFile(s.cloudStatic, "favicon.svg")
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "image/svg+xml")
+	w.Header().Set("Cache-Control", "public, max-age=86400")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
 }

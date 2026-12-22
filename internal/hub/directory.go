@@ -35,11 +35,13 @@ var (
 		"hub-static":  true,
 		"healthz":     true,
 		"privacy":     true,
+		"terms":       true,
 		"admin":       true,
 		"login":       true,
 		"logout":      true,
 		"robots.txt":  true,
 		"favicon.ico": true,
+		"favicon.svg": true,
 		"a":           true,
 		"manage":      true,
 	}

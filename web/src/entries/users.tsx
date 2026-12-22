@@ -152,13 +152,23 @@ function UsersApp() {
         </section>
       ) : null}
 
-      <footer className="mt-auto flex flex-wrap items-center justify-center gap-2 pt-10 text-xs text-subtle">
-        <span>Running an arcade?</span>
-        <a
-          href={adminHubURL}
-          className="font-medium text-indigo-300 transition hover:text-indigo-200 hover:underline"
-        >
-          Admin Hub →
+      <footer className="mt-auto flex flex-wrap items-center justify-center gap-x-3 gap-y-2 pt-10 text-xs text-subtle">
+        <span>
+          Running an arcade?{" "}
+          <a
+            href={adminHubURL}
+            className="font-medium text-indigo-300 transition hover:text-indigo-200 hover:underline"
+          >
+            Admin Hub →
+          </a>
+        </span>
+        <span aria-hidden="true">·</span>
+        <a href="/privacy" className="transition hover:text-muted hover:underline">
+          Privacy Policy
+        </a>
+        <span aria-hidden="true">·</span>
+        <a href="/terms" className="transition hover:text-muted hover:underline">
+          Terms of Service
         </a>
       </footer>
     </main>

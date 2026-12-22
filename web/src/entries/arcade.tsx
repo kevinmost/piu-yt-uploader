@@ -437,9 +437,13 @@ function ArcadeApp() {
         </div>
       )}
 
-      <footer className="mt-10 border-t border-border/60 pt-4 text-center text-xs text-subtle">
-        <a href="/privacy" className="transition hover:text-muted">
+      <footer className="mt-10 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 border-t border-border/60 pt-4 text-center text-xs text-subtle">
+        <a href="/privacy" className="transition hover:text-muted hover:underline">
           Privacy Policy
+        </a>
+        <span aria-hidden="true">·</span>
+        <a href="/terms" className="transition hover:text-muted hover:underline">
+          Terms of Service
         </a>
       </footer>
     </main>

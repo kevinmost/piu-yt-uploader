@@ -832,7 +832,7 @@ func TestSingleHostRoutingAndPrivacy(t *testing.T) {
 	if len(assetPaths) == 0 {
 		t.Fatalf("expected at least one /static/assets/ path in /{slug} HTML")
 	}
-	for _, p := range []string{"/static/notfound.css", "/privacy"} {
+	for _, p := range []string{"/static/notfound.css", "/privacy", "/terms", "/favicon.svg"} {
 		rec = httptest.NewRecorder()
 		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, baseURL+p, nil))
 		if rec.Code != 200 {

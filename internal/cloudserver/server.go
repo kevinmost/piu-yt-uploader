@@ -175,6 +175,16 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /privacy", func(w http.ResponseWriter, r *http.Request) {
 		s.serveEmbedded(w, sub, "privacy.html", "text/html; charset=utf-8")
 	})
+	s.mux.HandleFunc("GET /terms", func(w http.ResponseWriter, r *http.Request) {
+		s.serveEmbedded(w, sub, "terms.html", "text/html; charset=utf-8")
+	})
+	s.mux.HandleFunc("GET /favicon.svg", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		s.serveEmbedded(w, sub, "favicon.svg", "image/svg+xml")
+	})
+	s.mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/static/favicon.svg", http.StatusFound)
+	})
 	staticHandler := http.StripPrefix("/static/", http.FileServer(http.FS(sub)))
 	s.mux.Handle("GET /static/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/static/assets/") {
