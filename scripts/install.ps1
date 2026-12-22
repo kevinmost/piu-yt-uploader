@@ -11,6 +11,8 @@
 #>
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $Repo       = if ($env:PIU_YT_REPO) { $env:PIU_YT_REPO } else { "kevinmost/piu-yt-uploader" }
 $InstallDir = if ($env:PIU_YT_DIR)  { $env:PIU_YT_DIR }  else { "C:\piu-yt-uploader" }
@@ -29,7 +31,7 @@ if ($env:GITHUB_TOKEN) {
 }
 
 Write-Host "Fetching latest release from github.com/$Repo..."
-$Release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers $Headers
+$Release = Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers $Headers
 $BinAsset = $Release.assets | Where-Object { $_.name -eq $AssetName } | Select-Object -First 1
 $SumAsset = $Release.assets | Where-Object { $_.name -eq "checksums.txt" } | Select-Object -First 1
 
@@ -38,6 +40,7 @@ if (-not $BinAsset -or -not $SumAsset) {
 }
 
 $TmpExe = "$ExePath.download"
+$TmpSum = Join-Path $InstallDir "checksums.txt.download"
 $BinUrl = if ($env:GITHUB_TOKEN) { $BinAsset.url } else { $BinAsset.browser_download_url }
 $SumUrl = if ($env:GITHUB_TOKEN) { $SumAsset.url } else { $SumAsset.browser_download_url }
 
@@ -45,11 +48,13 @@ $DlHeaders = $Headers.Clone()
 if ($env:GITHUB_TOKEN) { $DlHeaders["Accept"] = "application/octet-stream" }
 
 Write-Host "Downloading $($Release.tag_name) ($AssetName)..."
-Invoke-WebRequest -Uri $BinUrl -Headers $DlHeaders -OutFile $TmpExe
-$Checksums = (Invoke-WebRequest -Uri $SumUrl -Headers $DlHeaders).Content
+Invoke-WebRequest -UseBasicParsing -Uri $BinUrl -Headers $DlHeaders -OutFile $TmpExe
+Invoke-WebRequest -UseBasicParsing -Uri $SumUrl -Headers $DlHeaders -OutFile $TmpSum
+$Checksums = Get-Content -Raw -Encoding UTF8 -Path $TmpSum
+Remove-Item -Force -ErrorAction SilentlyContinue $TmpSum
 
 # 2. Verify SHA-256 checksum
-$ExpectedLine = ($Checksums -split "`n") | Where-Object { $_ -match [regex]::Escape($AssetName) } | Select-Object -First 1
+$ExpectedLine = ($Checksums -split "`r?`n") | Where-Object { $_ -match [regex]::Escape($AssetName) } | Select-Object -First 1
 if (-not $ExpectedLine) {
     Remove-Item -Force -ErrorAction SilentlyContinue $TmpExe
     throw "checksums.txt did not list $AssetName."
@@ -63,15 +68,23 @@ if ($ActualHash -ne $ExpectedHash) {
 Write-Host "SHA-256 verified ($($Release.tag_name))." -ForegroundColor Green
 
 # Stop existing task before replacing the binary
-schtasks /End /TN $TaskName 2>$null | Out-Null
-Start-Sleep -Milliseconds 800
+if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
+    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 800
+}
 Move-Item -Force -Path $TmpExe -Destination $ExePath
 
 # 3. Best-effort install ffmpeg via winget for 14:55 lossless start-trimming
 if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
     if (Get-Command winget -ErrorAction SilentlyContinue) {
         Write-Host "Installing ffmpeg via winget (for lossless 14:55 start-trimming)..."
-        winget install --id Gyan.FFmpeg --exact --silent --accept-package-agreements --accept-source-agreements 2>$null
+        $prevEAP = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            winget install --id Gyan.FFmpeg --exact --silent --accept-package-agreements --accept-source-agreements
+        } finally {
+            $ErrorActionPreference = $prevEAP
+        }
     } else {
         Write-Host "Note: ffmpeg not found and winget unavailable; install ffmpeg later to enable 14:55 start-trimming." -ForegroundColor Yellow
     }
