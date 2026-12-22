@@ -29,7 +29,7 @@ Additional protections:
 
 1. **`mise`** installed locally ([https://mise.jdx.dev](https://mise.jdx.dev)). Nothing else is required—`mise install` installs pinned `go`, `node`, `pnpm`, `fnox`, `age`, `jq`, `python`, and `gcloud` (including the `beta` component) isolated in `.gcloud/`.
 2. A **Google Cloud project** with billing enabled to host the Hub (`cmd/hub` scales to zero with `min-instances=0`, `max-instances=2`, `memory=128Mi`).
-3. A **domain name** you control DNS for (recommended: separate player and admin hosts such as `users.example.com` + `admin.example.com`, or apex + subdomain `example.com` + `admin.example.com`).
+3. *(Optional)* A **domain name** you control DNS for (recommended for production: separate player and admin hosts such as `users.example.com` + `admin.example.com`, or apex + subdomain `example.com` + `admin.example.com`). If you omit both URL secrets, the Hub automatically deploys in single-host mode directly on its Cloud Run `*.run.app` URL.
 
 ---
 
@@ -63,13 +63,16 @@ This creates `~/.config/fnox/stream-cab-age.txt` (`chmod 600`, failing fast if i
 
 ```bash
 fnox set HUB_GCP_PROJECT_ID        # your host GCP project ID
-fnox set HUB_USERS_BASE_URL        # e.g. https://users.example.com (or https://example.com)
-fnox set HUB_ADMIN_BASE_URL        # e.g. https://admin.example.com
+# Optional custom domains (omit both to run single-host mode on *.run.app):
+# fnox set HUB_USERS_BASE_URL      # e.g. https://users.example.com (or https://example.com)
+# fnox set HUB_ADMIN_BASE_URL      # e.g. https://admin.example.com
 # Optional overrides:
 # fnox set HUB_GCP_REGION          # defaults to us-central1
 # fnox set HUB_SERVICE_NAME        # defaults to stream-cab-hub
 # fnox set HUB_ADMIN_EMAILS        # comma-separated emails allowed to edit/delete any slug
 ```
+
+When both `HUB_USERS_BASE_URL` and `HUB_ADMIN_BASE_URL` are omitted, `mise run hub:deploy` binds both to the service's Cloud Run `*.run.app` URL (`/`, `/<slug>`, `/admin`, `/admin/<slug>`, `/deploy`), and `mise run fnox:store-gcloud-api-credentials` auto-detects that URL once deployed.
 
 Check configured keys anytime with `mise run secrets:list` and `mise run secrets:check`.
 
@@ -244,8 +247,8 @@ In single-host mode (`USERS_BASE_URL == ADMIN_BASE_URL`), all routes live on `ht
 | `HUB_GCP_PROJECT_ID` | Yes | — | Host GCP project ID for deploying `cmd/hub` and storing the Firestore directory. |
 | `HUB_GCP_REGION` | No | `us-central1` | Host GCP region for Cloud Run and Firestore. |
 | `HUB_SERVICE_NAME` | No | `stream-cab-hub` | Cloud Run service name. |
-| `HUB_USERS_BASE_URL` | Yes | — | Player-facing Hub base URL (e.g. `https://users.example.com`). |
-| `HUB_ADMIN_BASE_URL` | Yes | — | Admin & `/deploy` Hub base URL (e.g. `https://admin.example.com`). |
+| `HUB_USERS_BASE_URL` | No | deployed `*.run.app` URL | Optional player-facing Hub base URL (e.g. `https://users.example.com`). Omit both URLs for single-host `*.run.app` mode. |
+| `HUB_ADMIN_BASE_URL` | No | deployed `*.run.app` URL | Optional admin & `/deploy` Hub base URL (e.g. `https://admin.example.com`). Omit both URLs for single-host `*.run.app` mode. |
 | `HUB_GOOGLE_CLIENT_ID` | Yes | — | Encrypted OAuth Client ID synced into Secret Manager. |
 | `HUB_GOOGLE_CLIENT_SECRET` | Yes | — | Encrypted OAuth Client Secret synced into Secret Manager. |
 | `HUB_ADMIN_EMAILS` | No | — | Optional comma-separated global Hub admin override. |

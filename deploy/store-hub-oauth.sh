@@ -10,8 +10,21 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
 
+export CLOUDSDK_CONFIG="${CLOUDSDK_CONFIG:-${REPO_ROOT}/.gcloud}"
+export CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK="true"
+export CLOUDSDK_ACTIVE_CONFIG_NAME="default"
+unset GOOGLE_APPLICATION_CREDENTIALS \
+  CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE \
+  CLOUDSDK_CORE_ACCOUNT \
+  CLOUDSDK_CORE_PROJECT \
+  CLOUDSDK_CORE_QUOTA_PROJECT \
+  CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT \
+  CLOUDSDK_PYTHON
+
 PROJECT_ID="${HUB_GCP_PROJECT_ID:-}"
-ADMIN_BASE_URL="${HUB_ADMIN_BASE_URL:-}"
+REGION="${HUB_GCP_REGION:-us-central1}"
+SERVICE_NAME="${HUB_SERVICE_NAME:-stream-cab-hub}"
+ADMIN_BASE_URL="${HUB_ADMIN_BASE_URL:-${HUB_USERS_BASE_URL:-}}"
 ADMIN_BASE_URL="${ADMIN_BASE_URL%/}"
 
 if [ -z "${PROJECT_ID}" ]; then
@@ -20,9 +33,19 @@ if [ -z "${PROJECT_ID}" ]; then
   exit 1
 fi
 if [ -z "${ADMIN_BASE_URL}" ]; then
-  echo "ERROR: HUB_ADMIN_BASE_URL is not set." >&2
-  echo "       Run: fnox set HUB_ADMIN_BASE_URL" >&2
-  echo "       Example: https://admin.example.com" >&2
+  ADMIN_BASE_URL="$(gcloud run services describe "${SERVICE_NAME}" \
+    --region="${REGION}" \
+    --project="${PROJECT_ID}" \
+    --format='value(status.url)' 2>/dev/null || true)"
+  ADMIN_BASE_URL="${ADMIN_BASE_URL%/}"
+fi
+if [ -z "${ADMIN_BASE_URL}" ]; then
+  echo "ERROR: HUB_ADMIN_BASE_URL is not set and Cloud Run service '${SERVICE_NAME}' is not deployed yet." >&2
+  echo "       Either set a custom domain with:" >&2
+  echo "         fnox set HUB_ADMIN_BASE_URL   (e.g. https://admin.example.com)" >&2
+  echo "       Or deploy first in single-host *.run.app mode with:" >&2
+  echo "         mise run hub:deploy" >&2
+  echo "       Then re-run 'mise run fnox:store-gcloud-api-credentials' and 'mise run hub:deploy'." >&2
   exit 1
 fi
 

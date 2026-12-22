@@ -155,6 +155,17 @@ else
   echo "      Run 'mise run fnox:store-gcloud-api-credentials' and re-run 'mise run hub:deploy'." >&2
 fi
 
+if [ -z "${USERS_BASE_URL}" ] && [ -z "${ADMIN_BASE_URL}" ]; then
+  EXISTING_RUN_URL="$(gcloud run services describe "${SERVICE_NAME}" \
+    --region="${REGION}" \
+    --project="${PROJECT_ID}" \
+    --format='value(status.url)' 2>/dev/null || true)"
+  if [ -n "${EXISTING_RUN_URL}" ]; then
+    USERS_BASE_URL="${EXISTING_RUN_URL%/}"
+    ADMIN_BASE_URL="${EXISTING_RUN_URL%/}"
+  fi
+fi
+
 ENV_PAIRS=(
   "HOST_GCP_PROJECT_ID=${PROJECT_ID}"
   "DEFAULT_REGION=${REGION}"
@@ -213,6 +224,16 @@ RUN_URL="$(gcloud run services describe "${SERVICE_NAME}" \
   --region="${REGION}" \
   --project="${PROJECT_ID}" \
   --format='value(status.url)')"
+if [ -z "${USERS_BASE_URL}" ] && [ -z "${ADMIN_BASE_URL}" ] && [ -n "${RUN_URL}" ]; then
+  USERS_BASE_URL="${RUN_URL%/}"
+  ADMIN_BASE_URL="${RUN_URL%/}"
+  echo "==> No custom domains set; configuring single-host mode on ${ADMIN_BASE_URL}..."
+  gcloud run services update "${SERVICE_NAME}" \
+    --region="${REGION}" \
+    --project="${PROJECT_ID}" \
+    --update-env-vars="^|^USERS_BASE_URL=${USERS_BASE_URL}|ADMIN_BASE_URL=${ADMIN_BASE_URL}" \
+    --quiet
+fi
 echo ""
 echo "==> Deployed: ${RUN_URL}"
 
