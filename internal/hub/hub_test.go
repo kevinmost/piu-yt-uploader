@@ -230,7 +230,11 @@ func (f *fakeGCP) server(t *testing.T) *httptest.Server {
 			f.revokedTok = r.FormValue("token")
 			write(200, map[string]any{})
 		case path == "/v1/projects" && r.Method == http.MethodGet:
-			write(200, map[string]any{"projects": []ProjectSummary{{ProjectID: "my-arcade-1", ProjectNumber: "123456", Name: "Arcade"}}})
+			write(200, map[string]any{
+				"projects": []map[string]any{
+					{"projectId": "my-arcade-1", "projectNumber": "123456", "name": "Arcade"},
+				},
+			})
 		case path == "/v1/projects/my-arcade-1" && r.Method == http.MethodGet:
 			write(200, map[string]any{"projectId": "my-arcade-1", "projectNumber": "123456"})
 		case path == "/v1/projects/my-arcade-1/billingInfo":
@@ -535,7 +539,7 @@ func TestFullHubDeployFlow(t *testing.T) {
 	req.AddCookie(cookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "my-arcade-1") {
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"project_id":"my-arcade-1"`) || !strings.Contains(rec.Body.String(), `"project_number":"123456"`) {
 		t.Fatalf("unexpected /admin/deploy/api/projects: %d %s", rec.Code, rec.Body.String())
 	}
 
@@ -1014,4 +1018,47 @@ func TestEnsureFirestoreRetriesAPIPropagation(t *testing.T) {
 			t.Fatalf("expected 1 GET call (no retry on non-propagation 403), got %d", getCalls)
 		}
 	})
+}
+
+func TestListProjectsCamelCaseMapping(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/projects" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"projects": [
+				{"projectId": "zebra-123", "projectNumber": "300", "name": "Zebra"},
+				{"projectId": "", "projectNumber": "999", "name": "Missing ID"},
+				{"projectId": "beta-456", "projectNumber": "200", "name": ""},
+				{"projectId": "alpha-789", "projectNumber": "100", "name": "alpha"},
+				{"projectId": "alpha-111", "projectNumber": "101", "name": "Alpha"}
+			]
+		}`))
+	}))
+	defer ts.Close()
+
+	ep := DefaultEndpoints()
+	ep.ResourceManager = ts.URL
+	prov := NewProvisioner(ts.Client(), ep)
+
+	got, err := prov.ListProjects(context.Background(), "tok")
+	if err != nil {
+		t.Fatalf("ListProjects failed: %v", err)
+	}
+	want := []ProjectSummary{
+		{ProjectID: "alpha-111", ProjectNumber: "101", Name: "Alpha"},
+		{ProjectID: "alpha-789", ProjectNumber: "100", Name: "alpha"},
+		{ProjectID: "beta-456", ProjectNumber: "200", Name: ""},
+		{ProjectID: "zebra-123", ProjectNumber: "300", Name: "Zebra"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d projects (%+v), want %d (%+v)", len(got), got, len(want), want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("project[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
 }

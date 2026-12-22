@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -434,18 +435,45 @@ func (p *Provisioner) ListProjects(ctx context.Context, token string) ([]Project
 			u += "&pageToken=" + url.QueryEscape(pageToken)
 		}
 		var resp struct {
-			Projects      []ProjectSummary `json:"projects"`
-			NextPageToken string           `json:"nextPageToken"`
+			Projects []struct {
+				ProjectID     string `json:"projectId"`
+				ProjectNumber string `json:"projectNumber"`
+				Name          string `json:"name"`
+			} `json:"projects"`
+			NextPageToken string `json:"nextPageToken"`
 		}
 		if _, err := p.doJSON(ctx, token, http.MethodGet, u, nil, &resp); err != nil {
 			return nil, err
 		}
-		projects = append(projects, resp.Projects...)
+		for _, item := range resp.Projects {
+			if item.ProjectID == "" {
+				continue
+			}
+			projects = append(projects, ProjectSummary{
+				ProjectID:     item.ProjectID,
+				ProjectNumber: item.ProjectNumber,
+				Name:          item.Name,
+			})
+		}
 		if resp.NextPageToken == "" || len(projects) >= 500 {
 			break
 		}
 		pageToken = resp.NextPageToken
 	}
+	sort.Slice(projects, func(i, j int) bool {
+		ni := strings.ToLower(projects[i].Name)
+		if ni == "" {
+			ni = strings.ToLower(projects[i].ProjectID)
+		}
+		nj := strings.ToLower(projects[j].Name)
+		if nj == "" {
+			nj = strings.ToLower(projects[j].ProjectID)
+		}
+		if ni != nj {
+			return ni < nj
+		}
+		return projects[i].ProjectID < projects[j].ProjectID
+	})
 	return projects, nil
 }
 

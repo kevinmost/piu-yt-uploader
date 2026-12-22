@@ -84,8 +84,21 @@ jobs:
             -t "${IMAGE}:${TAG}" \
             -t "${IMAGE}:latest" \
             .
-          docker push "${IMAGE}:${TAG}"
-          docker push "${IMAGE}:latest"
+          push_with_retry() {
+            local img="$1"
+            for attempt in 1 2 3; do
+              if docker push "${img}"; then
+                return 0
+              fi
+              if [ "${attempt}" -lt 3 ]; then
+                echo "Push failed for ${img} (attempt ${attempt}/3), retrying in 5s..."
+                sleep 5
+              fi
+            done
+            return 1
+          }
+          push_with_retry "${IMAGE}:${TAG}"
+          push_with_retry "${IMAGE}:latest"
 
       - name: Publish GitHub Release
         env:
