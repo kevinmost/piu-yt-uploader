@@ -2,7 +2,7 @@
 #
 # Age-encrypted project secrets managed by fnox (https://fnox.jdx.dev).
 # Ciphertext stored by `fnox set` is safe to commit in this public repository;
-# only holders of the matching age private key (1Password / ~/.config/fnox/age.txt
+# only holders of the matching age private key (1Password / ~/.config/fnox/piu-yt-uploader-age.txt
 # / GitHub Actions secret FNOX_AGE_KEY) can decrypt it.
 #
 # Personal unencrypted/local overrides belong in `fnox.local.toml` (gitignored).
@@ -15,6 +15,9 @@ redact_exec = true
 
 [providers.age]
 type = "age"
+# Dedicated identity file so it won't collide with a shared default age key.
+# In CI, the FNOX_AGE_KEY environment variable takes precedence over key_file.
+key_file = "~/.config/fnox/piu-yt-uploader-age.txt"
 # Run `mise run secrets:keygen`, store the private key in 1Password and as
 # GitHub Actions secret `FNOX_AGE_KEY`, then add your public recipient key
 # (`age1...` or `age1pq1...`) below before running `fnox set`.

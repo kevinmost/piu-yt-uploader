@@ -180,7 +180,7 @@ Hosting your own instance uses the hermetic toolchain in [`mise.toml`](mise.toml
 
 ```bash
 mise install
-mise run secrets:keygen                 # save ~/.config/fnox/age.txt to 1Password & GitHub secret FNOX_AGE_KEY, paste public key into fnox.toml
+mise run secrets:keygen                 # save ~/.config/fnox/piu-yt-uploader-age.txt to 1Password & GitHub secret FNOX_AGE_KEY, paste public key into fnox.toml
 fnox set INSTALLER_GCP_PROJECT_ID
 fnox set INSTALLER_PUBLIC_BASE_URL      # e.g. https://piu-yt-installer.example.com
 mise run gcloud:auth

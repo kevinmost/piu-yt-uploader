@@ -43,18 +43,22 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o d
 """
 
 [tasks."secrets:keygen"]
-description = "Generate an age identity at ~/.config/fnox/age.txt if missing and print its public recipient"
+description = "Generate a dedicated age identity at ~/.config/fnox/piu-yt-uploader-age.txt (fails if it already exists)"
 run = """
 set -euo pipefail
-KEY_PATH="${HOME}/.config/fnox/age.txt"
+KEY_PATH="${HOME}/.config/fnox/piu-yt-uploader-age.txt"
 mkdir -p "$(dirname "${KEY_PATH}")"
-if [ -f "${KEY_PATH}" ]; then
-  echo "Existing age identity found at ${KEY_PATH} (not overwriting)."
-else
-  age-keygen -o "${KEY_PATH}"
-  chmod 600 "${KEY_PATH}"
-  echo "Created new age identity at ${KEY_PATH}."
+if [ -e "${KEY_PATH}" ]; then
+  echo "ERROR: Age identity already exists at ${KEY_PATH}." >&2
+  echo "       Refusing to overwrite or silently reuse it." >&2
+  echo "       Inspect its public key with: age-keygen -y \"${KEY_PATH}\"" >&2
+  echo "       Or move/delete it manually if you intend to rotate keys." >&2
+  exit 1
 fi
+umask 077
+age-keygen -o "${KEY_PATH}"
+chmod 600 "${KEY_PATH}"
+echo "Created new age identity at ${KEY_PATH}."
 echo ""
 echo "Public recipient (paste into recipients = [...] in fnox.toml):"
 echo "  $(age-keygen -y "${KEY_PATH}")"

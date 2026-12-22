@@ -39,7 +39,7 @@ This installs pinned `go`, `fnox`, `age`, `jq`, `python` (so macOS `gcloud` work
 mise run secrets:keygen
 ```
 
-1. Save the contents of `~/.config/fnox/age.txt` in **1Password** (or your password manager).
+1. Save the contents of `~/.config/fnox/piu-yt-uploader-age.txt` in **1Password** (or your password manager).
 2. Add that same private key to GitHub Actions as repository secret **`FNOX_AGE_KEY`**.
 3. Paste the printed public recipient (`age1...` or `age1pq1...`) into `[providers.age].recipients` in [`fnox.toml`](../fnox.toml).
 
