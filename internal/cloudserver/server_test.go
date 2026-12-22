@@ -14,26 +14,26 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kevinmost/piu-yt-uploader/internal/agent"
-	"github.com/kevinmost/piu-yt-uploader/internal/auth"
-	"github.com/kevinmost/piu-yt-uploader/internal/cloudstore"
-	"github.com/kevinmost/piu-yt-uploader/internal/crypto"
-	"github.com/kevinmost/piu-yt-uploader/internal/media"
-	"github.com/kevinmost/piu-yt-uploader/internal/obs"
-	"github.com/kevinmost/piu-yt-uploader/internal/youtube"
+	"github.com/kevinmost/stream-cab/internal/auth"
+	"github.com/kevinmost/stream-cab/internal/cloudstore"
+	"github.com/kevinmost/stream-cab/internal/crypto"
+	"github.com/kevinmost/stream-cab/internal/daemon"
+	"github.com/kevinmost/stream-cab/internal/media"
+	"github.com/kevinmost/stream-cab/internal/obs"
+	"github.com/kevinmost/stream-cab/internal/youtube"
 )
 
-type mockAgentOBS struct {
+type mockDaemonOBS struct {
 	mu        sync.Mutex
 	replayDir string
 	savedFile string
 }
 
-func (m *mockAgentOBS) Status() obs.Status {
+func (m *mockDaemonOBS) Status() obs.Status {
 	return obs.Status{Connected: true, ReplayBufferActive: true, OBSVersion: "5.5.0"}
 }
 
-func (m *mockAgentOBS) SaveReplayBuffer(ctx context.Context) (string, error) {
+func (m *mockDaemonOBS) SaveReplayBuffer(ctx context.Context) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p := filepath.Join(m.replayDir, "Replay-triggered.mp4")
@@ -44,7 +44,7 @@ func (m *mockAgentOBS) SaveReplayBuffer(ctx context.Context) (string, error) {
 	return p, nil
 }
 
-func TestMultiCabAllowlistsTriggerAndDirectAgentUpload(t *testing.T) {
+func TestMultiCabAllowlistsTriggerAndDirectDaemonUpload(t *testing.T) {
 	dir := t.TempDir()
 	replayDir := filepath.Join(dir, "obs-replays")
 	_ = os.MkdirAll(replayDir, 0o755)
@@ -155,7 +155,7 @@ func TestMultiCabAllowlistsTriggerAndDirectAgentUpload(t *testing.T) {
 	strangerClient := loginAs("stranger")
 
 	// 1. Global admin creates a cab with separate allowed_emails (alice) and trigger_emails (officer).
-	createBody := `{"id":"club-cab-1","name":"Club PIU #1","allowed_emails":["alice@example.com"],"trigger_emails":["officer@example.com"]}`
+	createBody := `{"id":"club-cab-1","name":"Club Cab #1","allowed_emails":["alice@example.com"],"trigger_emails":["officer@example.com"]}`
 	resp, err := adminClient.Post(httpSrv.URL+"/api/admin/cabs", "application/json", bytes.NewBufferString(createBody))
 	if err != nil || resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create cab failed: status=%v err=%v", resp.StatusCode, err)
@@ -183,23 +183,23 @@ func TestMultiCabAllowlistsTriggerAndDirectAgentUpload(t *testing.T) {
 		t.Fatalf("alice trigger-save = %d, want 403", aTrig.StatusCode)
 	}
 
-	// 4. Bring up outbound Cab Agent and send initial heartbeat so cab is Online.
-	obsMock := &mockAgentOBS{replayDir: replayDir}
+	// 4. Bring up outbound Cab Daemon and send initial heartbeat so cab is Online.
+	obsMock := &mockDaemonOBS{replayDir: replayDir}
 	lib := media.NewLibrary(replayDir, 48*time.Hour, 20, filepath.Join(dir, "thumbs"), filepath.Join(dir, "preview"), "nonexistent-ffmpeg", "nonexistent-ffprobe", nil)
 	ytUploader := &youtube.Uploader{
 		HTTPClient:    mockGoogle.Client(),
 		UploadInitURL: mockGoogle.URL + "/yt-upload",
 		ChunkSize:     1024 * 1024,
 	}
-	cabAgent := agent.New(agent.Config{
-		ServerURL:    httpSrv.URL,
-		CabToken:     created.CabToken,
-		AgentVersion: "v0.2.0-test",
-		HTTPClient:   httpSrv.Client(),
+	cabDaemon := daemon.New(daemon.Config{
+		ServerURL:     httpSrv.URL,
+		CabToken:      created.CabToken,
+		DaemonVersion: "v0.2.0-test",
+		HTTPClient:    httpSrv.Client(),
 	}, obsMock, lib, nil, ytUploader)
 
-	if _, err := cabAgent.PollOnce(context.Background()); err != nil {
-		t.Fatalf("initial agent heartbeat: %v", err)
+	if _, err := cabDaemon.PollOnce(context.Background()); err != nil {
+		t.Fatalf("initial daemon heartbeat: %v", err)
 	}
 
 	// 5. Officer (on trigger_emails) triggers a remote OBS replay save.
@@ -213,9 +213,9 @@ func TestMultiCabAllowlistsTriggerAndDirectAgentUpload(t *testing.T) {
 	_ = json.NewDecoder(oTrig.Body).Decode(&trigRes)
 	_ = oTrig.Body.Close()
 
-	// Agent polls, receives save_replay command, triggers OBS, and syncs replay metadata.
-	if _, err := cabAgent.PollOnce(context.Background()); err != nil {
-		t.Fatalf("agent poll for command: %v", err)
+	// Daemon polls, receives save_replay command, triggers OBS, and syncs replay metadata.
+	if _, err := cabDaemon.PollOnce(context.Background()); err != nil {
+		t.Fatalf("daemon poll for command: %v", err)
 	}
 
 	// Wait for command to finish.
@@ -245,9 +245,9 @@ func TestMultiCabAllowlistsTriggerAndDirectAgentUpload(t *testing.T) {
 	}
 	_ = upResp.Body.Close()
 
-	// Agent polls, claims job (getting short-lived access token), uploads directly to mock YouTube!
-	if _, err := cabAgent.PollOnce(context.Background()); err != nil {
-		t.Fatalf("agent poll for job: %v", err)
+	// Daemon polls, claims job (getting short-lived access token), uploads directly to mock YouTube!
+	if _, err := cabDaemon.PollOnce(context.Background()); err != nil {
+		t.Fatalf("daemon poll for job: %v", err)
 	}
 
 	deadline = time.Now().Add(3 * time.Second)
@@ -267,7 +267,7 @@ func TestMultiCabAllowlistsTriggerAndDirectAgentUpload(t *testing.T) {
 		time.Sleep(40 * time.Millisecond)
 	}
 	if completedJob == nil {
-		t.Fatal("timed out waiting for direct agent upload to complete")
+		t.Fatal("timed out waiting for direct daemon upload to complete")
 	}
 	if completedJob.YouTubeVideoID != "yt_direct_777" {
 		t.Fatalf("youtube_video_id = %q, want yt_direct_777", completedJob.YouTubeVideoID)

@@ -1,4 +1,4 @@
-package agent
+package daemon
 
 import (
 	"bytes"
@@ -16,15 +16,15 @@ import (
 	"sync"
 	"time"
 
-	"github.com/kevinmost/piu-yt-uploader/internal/cloudstore"
-	"github.com/kevinmost/piu-yt-uploader/internal/media"
-	"github.com/kevinmost/piu-yt-uploader/internal/obs"
-	"github.com/kevinmost/piu-yt-uploader/internal/updater"
-	"github.com/kevinmost/piu-yt-uploader/internal/youtube"
+	"github.com/kevinmost/stream-cab/internal/cloudstore"
+	"github.com/kevinmost/stream-cab/internal/media"
+	"github.com/kevinmost/stream-cab/internal/obs"
+	"github.com/kevinmost/stream-cab/internal/updater"
+	"github.com/kevinmost/stream-cab/internal/youtube"
 )
 
 const (
-	defaultReleaseRepo         = "kevinmost/piu-yt-uploader"
+	defaultReleaseRepo         = "kevinmost/stream-cab"
 	defaultUpdateRetryCooldown = 5 * time.Minute
 )
 
@@ -34,11 +34,11 @@ type OBSController interface {
 	SaveReplayBuffer(ctx context.Context) (string, error)
 }
 
-// Config configures the outbound Windows Cab Agent.
+// Config configures the outbound Windows Cab Daemon.
 type Config struct {
 	ServerURL           string
 	CabToken            string
-	AgentVersion        string
+	DaemonVersion       string
 	ReleaseRepo         string
 	UploadWorkers       int
 	HTTPClient          *http.Client
@@ -48,9 +48,9 @@ type Config struct {
 	UpdateRetryCooldown time.Duration
 }
 
-// Agent runs on the Windows OBS PC, communicating exclusively outbound via HTTPS to Cloud Run.
+// Daemon runs on the Windows OBS PC, communicating exclusively outbound via HTTPS to Cloud Run.
 // It holds zero Google OAuth secrets or player refresh tokens.
-type Agent struct {
+type Daemon struct {
 	cfg      Config
 	obs      OBSController
 	library  *media.Library
@@ -69,8 +69,8 @@ type Agent struct {
 	syncTrigger       chan struct{}
 }
 
-// New constructs an outbound Cab Agent.
-func New(cfg Config, obsCtrl OBSController, lib *media.Library, trimmer *media.Trimmer, uploader *youtube.Uploader) *Agent {
+// New constructs an outbound Cab Daemon.
+func New(cfg Config, obsCtrl OBSController, lib *media.Library, trimmer *media.Trimmer, uploader *youtube.Uploader) *Daemon {
 	if cfg.UploadWorkers < 1 {
 		cfg.UploadWorkers = 2
 	}
@@ -90,7 +90,7 @@ func New(cfg Config, obsCtrl OBSController, lib *media.Library, trimmer *media.T
 	}
 	cfg.ServerURL = strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
 
-	return &Agent{
+	return &Daemon{
 		cfg:         cfg,
 		obs:         obsCtrl,
 		library:     lib,
@@ -107,21 +107,21 @@ func New(cfg Config, obsCtrl OBSController, lib *media.Library, trimmer *media.T
 }
 
 // NotifyLocalReplayChanged wakes up the replay sync loop immediately (e.g., when OBS fires ReplayBufferSaved).
-func (a *Agent) NotifyLocalReplayChanged() {
+func (d *Daemon) NotifyLocalReplayChanged() {
 	select {
-	case a.syncTrigger <- struct{}{}:
+	case d.syncTrigger <- struct{}{}:
 	default:
 	}
 }
 
 // Run starts the replay sync loop and adaptive heartbeat/command/upload loop until ctx is canceled.
-func (a *Agent) Run(ctx context.Context) {
-	if a.trimmer != nil {
-		a.trimmer.CleanupStaleTempFiles()
+func (d *Daemon) Run(ctx context.Context) {
+	if d.trimmer != nil {
+		d.trimmer.CleanupStaleTempFiles()
 	}
 
 	// Background replay folder syncer (runs on startup, on OBS save events, and every 60s).
-	go a.syncLoop(ctx)
+	go d.syncLoop(ctx)
 
 	// Periodic cache pruning for local thumbnails/timelapses.
 	go func() {
@@ -132,7 +132,7 @@ func (a *Agent) Run(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				a.library.PruneCaches()
+				d.library.PruneCaches()
 			}
 		}
 	}()
@@ -143,12 +143,12 @@ func (a *Agent) Run(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		next, err := a.PollOnce(ctx)
+		next, err := d.PollOnce(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
-			a.logger.Warn("Heartbeat failed", "err", err)
+			d.logger.Warn("Heartbeat failed", "err", err)
 			pollEvery = 10 * time.Second
 		} else if next > 0 {
 			pollEvery = next
@@ -164,9 +164,9 @@ func (a *Agent) Run(ctx context.Context) {
 	}
 }
 
-func (a *Agent) syncLoop(ctx context.Context) {
+func (d *Daemon) syncLoop(ctx context.Context) {
 	// Initial sync right after startup.
-	a.SyncReplays(ctx)
+	d.SyncReplays(ctx)
 
 	ticker := time.NewTicker(60 * time.Second)
 	defer ticker.Stop()
@@ -174,55 +174,55 @@ func (a *Agent) syncLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-a.syncTrigger:
+		case <-d.syncTrigger:
 			// Brief settle wait so Windows finishes flushing OBS's replay buffer file.
 			select {
 			case <-ctx.Done():
 				return
 			case <-time.After(500 * time.Millisecond):
 			}
-			a.SyncReplays(ctx)
+			d.SyncReplays(ctx)
 		case <-ticker.C:
-			a.SyncReplays(ctx)
+			d.SyncReplays(ctx)
 		}
 	}
 }
 
 // SyncReplays scans the OBS replay directory and uploads metadata + end-of-clip thumbnail +
 // 5-minute time-lapse MP4 for any replays not yet synced to Cloud Run.
-func (a *Agent) SyncReplays(ctx context.Context) {
-	dir := a.library.Dir()
+func (d *Daemon) SyncReplays(ctx context.Context) {
+	dir := d.library.Dir()
 	if dir == "" {
-		a.logger.Debug("Skipping replay sync: replay directory not yet configured or detected from OBS")
+		d.logger.Debug("Skipping replay sync: replay directory not yet configured or detected from OBS")
 		return
 	}
 	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
-		a.logger.Debug("Skipping replay sync: replay directory does not exist yet", "dir", dir)
+		d.logger.Debug("Skipping replay sync: replay directory does not exist yet", "dir", dir)
 		return
 	}
-	replays, err := a.library.List(ctx)
+	replays, err := d.library.List(ctx)
 	if err != nil {
-		a.logger.Warn("Failed to scan replay directory", "dir", dir, "err", err)
+		d.logger.Warn("Failed to scan replay directory", "dir", dir, "err", err)
 		return
 	}
 	for _, r := range replays {
 		if ctx.Err() != nil {
 			return
 		}
-		a.mu.Lock()
-		_, already := a.syncedIDs[r.ID]
-		a.mu.Unlock()
+		d.mu.Lock()
+		_, already := d.syncedIDs[r.ID]
+		d.mu.Unlock()
 		if already {
 			continue
 		}
-		if err := a.syncSingleReplay(ctx, r); err != nil {
-			a.logger.Warn("Failed to sync replay preview to server", "replay_id", r.ID, "file", r.Filename, "err", err)
+		if err := d.syncSingleReplay(ctx, r); err != nil {
+			d.logger.Warn("Failed to sync replay preview to server", "replay_id", r.ID, "file", r.Filename, "err", err)
 			continue
 		}
-		a.mu.Lock()
-		a.syncedIDs[r.ID] = struct{}{}
-		a.mu.Unlock()
-		a.logger.Info("Synced replay metadata & 5-min time-lapse",
+		d.mu.Lock()
+		d.syncedIDs[r.ID] = struct{}{}
+		d.mu.Unlock()
+		d.logger.Info("Synced replay metadata & 5-min time-lapse",
 			"replay_id", r.ID,
 			"file", r.Filename,
 			"size_bytes", r.SizeBytes,
@@ -231,17 +231,17 @@ func (a *Agent) SyncReplays(ctx context.Context) {
 	}
 }
 
-func (a *Agent) syncSingleReplay(ctx context.Context, r media.Replay) error {
+func (d *Daemon) syncSingleReplay(ctx context.Context, r media.Replay) error {
 	var thumbPath, timelapsePath string
-	if p, err := a.library.EnsureThumbnail(ctx, r); err == nil {
+	if p, err := d.library.EnsureThumbnail(ctx, r); err == nil {
 		thumbPath = p
 	} else {
-		a.logger.Warn("Thumbnail generation failed; syncing replay without thumbnail", "replay_id", r.ID, "file", r.Filename, "err", err)
+		d.logger.Warn("Thumbnail generation failed; syncing replay without thumbnail", "replay_id", r.ID, "file", r.Filename, "err", err)
 	}
-	if p, err := a.library.EnsureTimelapse(ctx, r); err == nil {
+	if p, err := d.library.EnsureTimelapse(ctx, r); err == nil {
 		timelapsePath = p
 	} else {
-		a.logger.Warn("5-min time-lapse generation failed; syncing replay without time-lapse", "replay_id", r.ID, "file", r.Filename, "err", err)
+		d.logger.Warn("5-min time-lapse generation failed; syncing replay without time-lapse", "replay_id", r.ID, "file", r.Filename, "err", err)
 	}
 
 	var body bytes.Buffer
@@ -274,14 +274,14 @@ func (a *Agent) syncSingleReplay(ctx context.Context, r media.Replay) error {
 		return err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.ServerURL+"/agent/v1/replays/"+r.ID, &body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.ServerURL+"/daemon/v1/replays/"+r.ID, &body)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+a.cfg.CabToken)
+	req.Header.Set("Authorization", "Bearer "+d.cfg.CabToken)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 
-	resp, err := a.http.Do(req)
+	resp, err := d.http.Do(req)
 	if err != nil {
 		return err
 	}
@@ -306,26 +306,26 @@ type heartbeatResponse struct {
 }
 
 // PollOnce sends one heartbeat to Cloud Run and dispatches any pending commands or upload jobs.
-func (a *Agent) PollOnce(ctx context.Context) (time.Duration, error) {
-	obsSt := a.obs.Status()
+func (d *Daemon) PollOnce(ctx context.Context) (time.Duration, error) {
+	obsSt := d.obs.Status()
 	payload, err := json.Marshal(map[string]any{
 		"obs_connected":        obsSt.Connected,
 		"replay_buffer_active": obsSt.ReplayBufferActive,
 		"obs_version":          obsSt.OBSVersion,
-		"agent_version":        a.cfg.AgentVersion,
+		"daemon_version":       d.cfg.DaemonVersion,
 	})
 	if err != nil {
 		return 0, fmt.Errorf("marshal heartbeat: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.ServerURL+"/agent/v1/heartbeat", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.ServerURL+"/daemon/v1/heartbeat", bytes.NewReader(payload))
 	if err != nil {
 		return 0, err
 	}
-	req.Header.Set("Authorization", "Bearer "+a.cfg.CabToken)
+	req.Header.Set("Authorization", "Bearer "+d.cfg.CabToken)
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := a.http.Do(req)
+	resp, err := d.http.Do(req)
 	if err != nil {
 		return 0, err
 	}
@@ -340,21 +340,21 @@ func (a *Agent) PollOnce(ctx context.Context) (time.Duration, error) {
 		return 0, err
 	}
 
-	versionMismatch := a.cfg.ApplyUpdate != nil && updater.IsValidTag(hb.DesiredVersion) && hb.DesiredVersion != a.cfg.AgentVersion
+	versionMismatch := d.cfg.ApplyUpdate != nil && updater.IsValidTag(hb.DesiredVersion) && hb.DesiredVersion != d.cfg.DaemonVersion
 	if versionMismatch {
-		a.maybeStartUpdate(ctx, hb.DesiredVersion, hb.ReleaseRepo)
+		d.maybeStartUpdate(ctx, hb.DesiredVersion, hb.ReleaseRepo)
 	}
 
-	a.mu.Lock()
-	updating := a.updating
-	a.mu.Unlock()
+	d.mu.Lock()
+	updating := d.updating
+	d.mu.Unlock()
 
 	if !updating && !versionMismatch {
 		for _, cmd := range hb.PendingCommands {
-			a.dispatchCommand(ctx, cmd)
+			d.dispatchCommand(ctx, cmd)
 		}
 		for _, job := range hb.PendingJobs {
-			a.dispatchJob(ctx, job)
+			d.dispatchJob(ctx, job)
 		}
 	}
 
@@ -365,38 +365,38 @@ func (a *Agent) PollOnce(ctx context.Context) (time.Duration, error) {
 	return time.Duration(sec) * time.Second, nil
 }
 
-func (a *Agent) maybeStartUpdate(ctx context.Context, targetTag, releaseRepo string) {
-	a.mu.Lock()
-	if a.updating {
-		a.mu.Unlock()
+func (d *Daemon) maybeStartUpdate(ctx context.Context, targetTag, releaseRepo string) {
+	d.mu.Lock()
+	if d.updating {
+		d.mu.Unlock()
 		return
 	}
 	now := time.Now()
-	if !a.nextUpdateAttempt.IsZero() && now.Before(a.nextUpdateAttempt) {
-		a.mu.Unlock()
+	if !d.nextUpdateAttempt.IsZero() && now.Before(d.nextUpdateAttempt) {
+		d.mu.Unlock()
 		return
 	}
-	if len(a.activeJobs) > 0 || len(a.activeCmds) > 0 {
-		activeJobs := len(a.activeJobs)
-		activeCmds := len(a.activeCmds)
-		a.mu.Unlock()
-		a.logger.Info("Deferring agent version sync until active jobs/commands finish",
-			"current_version", a.cfg.AgentVersion,
+	if len(d.activeJobs) > 0 || len(d.activeCmds) > 0 {
+		activeJobs := len(d.activeJobs)
+		activeCmds := len(d.activeCmds)
+		d.mu.Unlock()
+		d.logger.Info("Deferring daemon version sync until active jobs/commands finish",
+			"current_version", d.cfg.DaemonVersion,
 			"target_version", targetTag,
 			"active_jobs", activeJobs,
 			"active_cmds", activeCmds,
 		)
 		return
 	}
-	a.updating = true
-	a.mu.Unlock()
+	d.updating = true
+	d.mu.Unlock()
 
 	repo := strings.TrimSpace(releaseRepo)
 	if repo == "" {
-		repo = a.cfg.ReleaseRepo
+		repo = d.cfg.ReleaseRepo
 	}
-	a.logger.Info("Starting server-directed agent update",
-		"current_version", a.cfg.AgentVersion,
+	d.logger.Info("Starting server-directed daemon update",
+		"current_version", d.cfg.DaemonVersion,
 		"target_version", targetTag,
 		"repo", repo,
 	)
@@ -404,125 +404,125 @@ func (a *Agent) maybeStartUpdate(ctx context.Context, targetTag, releaseRepo str
 	go func() {
 		updateCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		defer cancel()
-		err := a.cfg.ApplyUpdate(updateCtx, repo, targetTag)
+		err := d.cfg.ApplyUpdate(updateCtx, repo, targetTag)
 		if err != nil {
-			a.logger.Warn("Server-directed agent update failed; will retry after cooldown",
-				"current_version", a.cfg.AgentVersion,
+			d.logger.Warn("Server-directed daemon update failed; will retry after cooldown",
+				"current_version", d.cfg.DaemonVersion,
 				"target_version", targetTag,
-				"cooldown", a.cfg.UpdateRetryCooldown.String(),
+				"cooldown", d.cfg.UpdateRetryCooldown.String(),
 				"err", err,
 			)
-			a.mu.Lock()
-			a.nextUpdateAttempt = time.Now().Add(a.cfg.UpdateRetryCooldown)
-			a.updating = false
-			a.mu.Unlock()
+			d.mu.Lock()
+			d.nextUpdateAttempt = time.Now().Add(d.cfg.UpdateRetryCooldown)
+			d.updating = false
+			d.mu.Unlock()
 			return
 		}
-		a.logger.Info("Updated agent to match Cloud Run server version",
-			"from_version", a.cfg.AgentVersion,
+		d.logger.Info("Updated daemon to match Cloud Run server version",
+			"from_version", d.cfg.DaemonVersion,
 			"to_version", targetTag,
 		)
-		if a.cfg.OnUpdated != nil {
-			a.cfg.OnUpdated(targetTag)
+		if d.cfg.OnUpdated != nil {
+			d.cfg.OnUpdated(targetTag)
 		}
 	}()
 }
 
-func (a *Agent) dispatchCommand(ctx context.Context, cmd cloudstore.Command) {
-	a.mu.Lock()
-	if _, running := a.activeCmds[cmd.ID]; running {
-		a.mu.Unlock()
+func (d *Daemon) dispatchCommand(ctx context.Context, cmd cloudstore.Command) {
+	d.mu.Lock()
+	if _, running := d.activeCmds[cmd.ID]; running {
+		d.mu.Unlock()
 		return
 	}
-	a.activeCmds[cmd.ID] = struct{}{}
-	a.mu.Unlock()
+	d.activeCmds[cmd.ID] = struct{}{}
+	d.mu.Unlock()
 
 	go func() {
 		defer func() {
-			a.mu.Lock()
-			delete(a.activeCmds, cmd.ID)
-			a.mu.Unlock()
+			d.mu.Lock()
+			delete(d.activeCmds, cmd.ID)
+			d.mu.Unlock()
 		}()
-		a.executeCommand(ctx, cmd)
+		d.executeCommand(ctx, cmd)
 	}()
 }
 
-func (a *Agent) executeCommand(ctx context.Context, cmd cloudstore.Command) {
-	_ = a.reportCommand(ctx, cmd.ID, cloudstore.CommandRunning, "", "")
+func (d *Daemon) executeCommand(ctx context.Context, cmd cloudstore.Command) {
+	_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandRunning, "", "")
 	if cmd.Type != "save_replay" {
-		a.logger.Warn("Unsupported command type received", "cmd_id", cmd.ID, "type", cmd.Type, "requested_by", cmd.RequestedBy)
-		_ = a.reportCommand(ctx, cmd.ID, cloudstore.CommandFailed, "", "Unsupported command type: "+cmd.Type)
+		d.logger.Warn("Unsupported command type received", "cmd_id", cmd.ID, "type", cmd.Type, "requested_by", cmd.RequestedBy)
+		_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandFailed, "", "Unsupported command type: "+cmd.Type)
 		return
 	}
 
-	a.logger.Info("Executing authorized save_replay command", "cmd_id", cmd.ID, "requested_by", cmd.RequestedBy)
-	savedPath, err := a.obs.SaveReplayBuffer(ctx)
+	d.logger.Info("Executing authorized save_replay command", "cmd_id", cmd.ID, "requested_by", cmd.RequestedBy)
+	savedPath, err := d.obs.SaveReplayBuffer(ctx)
 	if err != nil {
-		a.logger.Warn("save_replay command failed", "cmd_id", cmd.ID, "err", err)
-		_ = a.reportCommand(ctx, cmd.ID, cloudstore.CommandFailed, "", err.Error())
+		d.logger.Warn("save_replay command failed", "cmd_id", cmd.ID, "err", err)
+		_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandFailed, "", err.Error())
 		return
 	}
 
 	// Ensure directory is known, settle file flush, and sync the newly saved replay immediately.
 	if dir := filepath.Dir(savedPath); dir != "" && dir != "." {
-		a.library.SetDetectedDir(dir)
+		d.library.SetDetectedDir(dir)
 	}
 	time.Sleep(400 * time.Millisecond)
 
 	var matchedID string
-	replays, listErr := a.library.List(ctx)
+	replays, listErr := d.library.List(ctx)
 	if listErr != nil {
-		a.logger.Warn("Failed to scan replay directory after save_replay", "cmd_id", cmd.ID, "saved_path", savedPath, "err", listErr)
+		d.logger.Warn("Failed to scan replay directory after save_replay", "cmd_id", cmd.ID, "saved_path", savedPath, "err", listErr)
 	} else {
 		for _, r := range replays {
 			if strings.EqualFold(filepath.Clean(r.Path), filepath.Clean(savedPath)) {
 				matchedID = r.ID
-				if syncErr := a.syncSingleReplay(ctx, r); syncErr != nil {
-					a.logger.Warn("Failed to sync newly saved replay immediately", "cmd_id", cmd.ID, "replay_id", r.ID, "file", r.Filename, "err", syncErr)
+				if syncErr := d.syncSingleReplay(ctx, r); syncErr != nil {
+					d.logger.Warn("Failed to sync newly saved replay immediately", "cmd_id", cmd.ID, "replay_id", r.ID, "file", r.Filename, "err", syncErr)
 				} else {
-					a.mu.Lock()
-					a.syncedIDs[r.ID] = struct{}{}
-					a.mu.Unlock()
+					d.mu.Lock()
+					d.syncedIDs[r.ID] = struct{}{}
+					d.mu.Unlock()
 				}
 				break
 			}
 		}
 		if matchedID == "" {
-			a.logger.Warn("Saved replay file not found during post-save scan", "cmd_id", cmd.ID, "saved_path", savedPath)
+			d.logger.Warn("Saved replay file not found during post-save scan", "cmd_id", cmd.ID, "saved_path", savedPath)
 		}
 	}
 
-	a.logger.Info("save_replay command completed", "cmd_id", cmd.ID, "replay_id", matchedID, "saved_path", savedPath)
-	_ = a.reportCommand(ctx, cmd.ID, cloudstore.CommandDone, matchedID, "")
+	d.logger.Info("save_replay command completed", "cmd_id", cmd.ID, "replay_id", matchedID, "saved_path", savedPath)
+	_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandDone, matchedID, "")
 }
 
-func (a *Agent) reportCommand(ctx context.Context, cmdID string, status cloudstore.CommandStatus, replayID, errMsg string) error {
+func (d *Daemon) reportCommand(ctx context.Context, cmdID string, status cloudstore.CommandStatus, replayID, errMsg string) error {
 	payload, err := json.Marshal(map[string]any{
 		"status":           status,
 		"result_replay_id": replayID,
 		"error_message":    errMsg,
 	})
 	if err != nil {
-		a.logger.Warn("Failed to marshal command status report", "cmd_id", cmdID, "status", status, "err", err)
+		d.logger.Warn("Failed to marshal command status report", "cmd_id", cmdID, "status", status, "err", err)
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.ServerURL+"/agent/v1/commands/"+cmdID+"/result", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.ServerURL+"/daemon/v1/commands/"+cmdID+"/result", bytes.NewReader(payload))
 	if err != nil {
-		a.logger.Warn("Failed to build command status request", "cmd_id", cmdID, "status", status, "err", err)
+		d.logger.Warn("Failed to build command status request", "cmd_id", cmdID, "status", status, "err", err)
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+a.cfg.CabToken)
+	req.Header.Set("Authorization", "Bearer "+d.cfg.CabToken)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := a.http.Do(req)
+	resp, err := d.http.Do(req)
 	if err != nil {
-		a.logger.Warn("Failed to report command status", "cmd_id", cmdID, "status", status, "err", err)
+		d.logger.Warn("Failed to report command status", "cmd_id", cmdID, "status", status, "err", err)
 		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		bodyStr := strings.TrimSpace(string(msg))
-		a.logger.Warn("Server rejected command status report",
+		d.logger.Warn("Server rejected command status report",
 			"cmd_id", cmdID,
 			"status", status,
 			"http_status", resp.StatusCode,
@@ -534,29 +534,29 @@ func (a *Agent) reportCommand(ctx context.Context, cmdID string, status cloudsto
 	return nil
 }
 
-func (a *Agent) dispatchJob(ctx context.Context, job cloudstore.Job) {
-	a.mu.Lock()
-	if _, running := a.activeJobs[job.ID]; running {
-		a.mu.Unlock()
+func (d *Daemon) dispatchJob(ctx context.Context, job cloudstore.Job) {
+	d.mu.Lock()
+	if _, running := d.activeJobs[job.ID]; running {
+		d.mu.Unlock()
 		return
 	}
-	a.activeJobs[job.ID] = struct{}{}
-	a.mu.Unlock()
+	d.activeJobs[job.ID] = struct{}{}
+	d.mu.Unlock()
 
 	go func() {
 		defer func() {
-			a.mu.Lock()
-			delete(a.activeJobs, job.ID)
-			a.mu.Unlock()
+			d.mu.Lock()
+			delete(d.activeJobs, job.ID)
+			d.mu.Unlock()
 		}()
 
 		select {
-		case a.uploadSem <- struct{}{}:
-			defer func() { <-a.uploadSem }()
+		case d.uploadSem <- struct{}{}:
+			defer func() { <-d.uploadSem }()
 		case <-ctx.Done():
 			return
 		}
-		a.executeJob(ctx, job.ID)
+		d.executeJob(ctx, job.ID)
 	}()
 }
 
@@ -567,17 +567,17 @@ type claimResponse struct {
 	AccessToken string `json:"access_token"`
 }
 
-func (a *Agent) executeJob(ctx context.Context, jobID string) {
-	claim, err := a.claimJob(ctx, jobID)
+func (d *Daemon) executeJob(ctx context.Context, jobID string) {
+	claim, err := d.claimJob(ctx, jobID)
 	if err != nil {
-		a.logger.Warn("Could not claim job", "job_id", jobID, "err", err)
+		d.logger.Warn("Could not claim job", "job_id", jobID, "err", err)
 		return
 	}
-	a.logger.Info("Claimed upload job", "job_id", jobID, "replay_id", claim.ReplayID, "title", claim.Title)
+	d.logger.Info("Claimed upload job", "job_id", jobID, "replay_id", claim.ReplayID, "title", claim.Title)
 
 	fail := func(code, msg string) {
-		a.logger.Warn("Upload job failed on agent", "job_id", jobID, "replay_id", claim.ReplayID, "code", code, "err", msg)
-		_ = a.reportProgress(ctx, jobID, map[string]any{
+		d.logger.Warn("Upload job failed on daemon", "job_id", jobID, "replay_id", claim.ReplayID, "code", code, "err", msg)
+		_ = d.reportProgress(ctx, jobID, map[string]any{
 			"status":        cloudstore.JobStatusFailed,
 			"status_detail": "Upload failed",
 			"error_code":    code,
@@ -585,9 +585,9 @@ func (a *Agent) executeJob(ctx context.Context, jobID string) {
 		})
 	}
 
-	replay, err := a.library.Resolve(ctx, claim.ReplayID)
+	replay, err := d.library.Resolve(ctx, claim.ReplayID)
 	if err != nil {
-		a.logger.Warn("Failed to resolve replay for upload job", "job_id", jobID, "replay_id", claim.ReplayID, "err", err)
+		d.logger.Warn("Failed to resolve replay for upload job", "job_id", jobID, "replay_id", claim.ReplayID, "err", err)
 		fail("missing_file", "The OBS replay file is no longer on the cab PC.")
 		return
 	}
@@ -596,12 +596,12 @@ func (a *Agent) executeJob(ctx context.Context, jobID string) {
 	uploadPath := replay.Path
 	trimmed := false
 	durSec := replay.DurationSec
-	if a.trimmer != nil {
-		_ = a.reportProgress(ctx, jobID, map[string]any{
+	if d.trimmer != nil {
+		_ = d.reportProgress(ctx, jobID, map[string]any{
 			"status":        cloudstore.JobStatusTrimming,
 			"status_detail": "Checking duration & trimming start if needed…",
 		})
-		prep, prepErr := a.trimmer.Prepare(ctx, replay.Path, jobID)
+		prep, prepErr := d.trimmer.Prepare(ctx, replay.Path, jobID)
 		if prepErr != nil {
 			fail("trim_failed", fmt.Sprintf("Failed to trim replay: %v", prepErr))
 			return
@@ -614,7 +614,7 @@ func (a *Agent) executeJob(ctx context.Context, jobID string) {
 		if prep.CleanupPath != "" {
 			defer func() {
 				if rmErr := os.Remove(prep.CleanupPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-					a.logger.Warn("Failed to remove temporary trimmed file", "job_id", jobID, "path", prep.CleanupPath, "err", rmErr)
+					d.logger.Warn("Failed to remove temporary trimmed file", "job_id", jobID, "path", prep.CleanupPath, "err", rmErr)
 				}
 			}()
 		}
@@ -622,7 +622,7 @@ func (a *Agent) executeJob(ctx context.Context, jobID string) {
 
 	info, err := os.Stat(uploadPath)
 	if err != nil {
-		a.logger.Warn("Failed to stat video file before upload", "job_id", jobID, "replay_id", claim.ReplayID, "path", uploadPath, "err", err)
+		d.logger.Warn("Failed to stat video file before upload", "job_id", jobID, "replay_id", claim.ReplayID, "path", uploadPath, "err", err)
 		fail("missing_file", "Could not read video file on cab PC.")
 		return
 	}
@@ -631,7 +631,7 @@ func (a *Agent) executeJob(ctx context.Context, jobID string) {
 	if trimmed {
 		detail = "Trimmed start to fit under 15:00 · uploading directly to YouTube…"
 	}
-	a.logger.Info("Starting direct YouTube upload",
+	d.logger.Info("Starting direct YouTube upload",
 		"job_id", jobID,
 		"replay_id", claim.ReplayID,
 		"file", replay.Filename,
@@ -639,7 +639,7 @@ func (a *Agent) executeJob(ctx context.Context, jobID string) {
 		"trimmed", trimmed,
 		"duration_sec", durSec,
 	)
-	_ = a.reportProgress(ctx, jobID, map[string]any{
+	_ = d.reportProgress(ctx, jobID, map[string]any{
 		"status":         cloudstore.JobStatusUploading,
 		"status_detail":  detail,
 		"bytes_uploaded": 0,
@@ -650,17 +650,17 @@ func (a *Agent) executeJob(ctx context.Context, jobID string) {
 
 	uploadStart := time.Now()
 	lastReport := time.Time{}
-	videoID, err := a.uploader.Upload(ctx, youtube.UploadRequest{
+	videoID, err := d.uploader.Upload(ctx, youtube.UploadRequest{
 		AccessToken: claim.AccessToken,
 		FilePath:    uploadPath,
 		Title:       claim.Title,
-		Description: "Exported from Pump It Up arcade OBS replay buffer.",
+		Description: "Exported from Stream Cab OBS replay buffer.",
 		CategoryID:  "20",
 		Privacy:     "unlisted",
 		OnProgress: func(uploaded, total int64) {
 			if uploaded == total || time.Since(lastReport) >= 1500*time.Millisecond {
 				lastReport = time.Now()
-				_ = a.reportProgress(ctx, jobID, map[string]any{
+				_ = d.reportProgress(ctx, jobID, map[string]any{
 					"status":         cloudstore.JobStatusUploading,
 					"status_detail":  detail,
 					"bytes_uploaded": uploaded,
@@ -685,7 +685,7 @@ func (a *Agent) executeJob(ctx context.Context, jobID string) {
 		return
 	}
 
-	_ = a.reportProgress(ctx, jobID, map[string]any{
+	_ = d.reportProgress(ctx, jobID, map[string]any{
 		"status":           cloudstore.JobStatusDone,
 		"status_detail":    "Uploaded as unlisted",
 		"bytes_uploaded":   info.Size(),
@@ -694,7 +694,7 @@ func (a *Agent) executeJob(ctx context.Context, jobID string) {
 		"duration_sec":     durSec,
 		"youtube_video_id": videoID,
 	})
-	a.logger.Info("Direct YouTube upload completed",
+	d.logger.Info("Direct YouTube upload completed",
 		"job_id", jobID,
 		"replay_id", claim.ReplayID,
 		"video_id", videoID,
@@ -704,13 +704,13 @@ func (a *Agent) executeJob(ctx context.Context, jobID string) {
 	)
 }
 
-func (a *Agent) claimJob(ctx context.Context, jobID string) (claimResponse, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.ServerURL+"/agent/v1/jobs/"+jobID+"/claim", nil)
+func (d *Daemon) claimJob(ctx context.Context, jobID string) (claimResponse, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.ServerURL+"/daemon/v1/jobs/"+jobID+"/claim", nil)
 	if err != nil {
 		return claimResponse{}, err
 	}
-	req.Header.Set("Authorization", "Bearer "+a.cfg.CabToken)
-	resp, err := a.http.Do(req)
+	req.Header.Set("Authorization", "Bearer "+d.cfg.CabToken)
+	resp, err := d.http.Do(req)
 	if err != nil {
 		return claimResponse{}, err
 	}
@@ -726,29 +726,29 @@ func (a *Agent) claimJob(ctx context.Context, jobID string) (claimResponse, erro
 	return out, nil
 }
 
-func (a *Agent) reportProgress(ctx context.Context, jobID string, payload map[string]any) error {
+func (d *Daemon) reportProgress(ctx context.Context, jobID string, payload map[string]any) error {
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		a.logger.Warn("Failed to marshal job progress payload", "job_id", jobID, "err", err)
+		d.logger.Warn("Failed to marshal job progress payload", "job_id", jobID, "err", err)
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.ServerURL+"/agent/v1/jobs/"+jobID+"/progress", bytes.NewReader(raw))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.ServerURL+"/daemon/v1/jobs/"+jobID+"/progress", bytes.NewReader(raw))
 	if err != nil {
-		a.logger.Warn("Failed to build job progress request", "job_id", jobID, "err", err)
+		d.logger.Warn("Failed to build job progress request", "job_id", jobID, "err", err)
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+a.cfg.CabToken)
+	req.Header.Set("Authorization", "Bearer "+d.cfg.CabToken)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := a.http.Do(req)
+	resp, err := d.http.Do(req)
 	if err != nil {
-		a.logger.Warn("Failed to report job progress", "job_id", jobID, "status", payload["status"], "err", err)
+		d.logger.Warn("Failed to report job progress", "job_id", jobID, "status", payload["status"], "err", err)
 		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		bodyStr := strings.TrimSpace(string(msg))
-		a.logger.Warn("Server rejected job progress report",
+		d.logger.Warn("Server rejected job progress report",
 			"job_id", jobID,
 			"status", payload["status"],
 			"http_status", resp.StatusCode,

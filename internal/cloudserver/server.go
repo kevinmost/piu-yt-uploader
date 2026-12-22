@@ -3,6 +3,7 @@ package cloudserver
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
 	"embed"
 	"encoding/json"
@@ -12,26 +13,36 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 
-	"github.com/kevinmost/piu-yt-uploader/internal/auth"
-	"github.com/kevinmost/piu-yt-uploader/internal/cloudstore"
-	"github.com/kevinmost/piu-yt-uploader/internal/crypto"
-	"github.com/kevinmost/piu-yt-uploader/internal/updater"
+	"github.com/kevinmost/stream-cab/internal/auth"
+	"github.com/kevinmost/stream-cab/internal/cloudstore"
+	"github.com/kevinmost/stream-cab/internal/crypto"
+	"github.com/kevinmost/stream-cab/internal/updater"
 )
 
 //go:embed static/*
 var staticFS embed.FS
 
+// StaticFS returns the embedded web UI filesystem (rooted at static/).
+func StaticFS() fs.FS {
+	sub, err := fs.Sub(staticFS, "static")
+	if err != nil {
+		panic(err)
+	}
+	return sub
+}
+
 const (
-	sessionCookieName    = "piu_yt_session"
-	oauthStateCookieName = "piu_yt_oauth"
+	sessionCookieName    = "stream_cab_session"
+	oauthStateCookieName = "stream_cab_oauth"
 	maxMultipartBytes    = 25 << 20 // 25 MiB cap for thumb + 5-min time-lapse MP4
-	defaultReleaseRepo   = "kevinmost/piu-yt-uploader"
+	defaultReleaseRepo   = "kevinmost/stream-cab"
 )
 
 var validCabIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,48}$`)
@@ -44,30 +55,35 @@ type CloudRunUpdater interface {
 
 // Config holds Cloud Run server runtime configuration.
 type Config struct {
-	GlobalAdmins     []string
-	SessionTTL       time.Duration
-	SecureCookies    bool
-	ReplayMaxAge     time.Duration
-	ReplayMaxFiles   int
-	TitlePrefix      string
-	Location         *time.Location
-	IdlePollSec      int
-	ActivePollSec    int
-	ActiveWindow     time.Duration
-	Logger           *slog.Logger
-	ServerVersion    string
-	ReleaseRepo      string
-	AutoUpdateSecret string
-	CloudRunUpdater  CloudRunUpdater
+	GlobalAdmins           []string
+	AllowedFrontendOrigins []string
+	SigningSecret          []byte
+	SessionTTL             time.Duration
+	SecureCookies          bool
+	ReplayMaxAge           time.Duration
+	ReplayMaxFiles         int
+	TitlePrefix            string
+	Location               *time.Location
+	IdlePollSec            int
+	ActivePollSec          int
+	ActiveWindow           time.Duration
+	Logger                 *slog.Logger
+	ServerVersion          string
+	ReleaseRepo            string
+	AutoUpdateSecret       string
+	CloudRunUpdater        CloudRunUpdater
 }
 
 // Server is the multi-cab GCP Cloud Run control plane & web UI.
 type Server struct {
-	store  cloudstore.Store
-	blobs  cloudstore.BlobStore
-	google *auth.GoogleClient
-	cfg    Config
-	mux    *http.ServeMux
+	store          cloudstore.Store
+	blobs          cloudstore.BlobStore
+	google         *auth.GoogleClient
+	cfg            Config
+	mux            *http.ServeMux
+	allowedOrigins map[string]struct{}
+	authCodeBox    *crypto.Box
+	mediaHMACKey   []byte
 }
 
 // New constructs a Cloud Run Server.
@@ -82,7 +98,7 @@ func New(st cloudstore.Store, blobs cloudstore.BlobStore, g *auth.GoogleClient, 
 		cfg.ReplayMaxFiles = 20
 	}
 	if cfg.TitlePrefix == "" {
-		cfg.TitlePrefix = "PIU Replay"
+		cfg.TitlePrefix = "Cab Replay"
 	}
 	if cfg.Location == nil {
 		cfg.Location = time.UTC
@@ -102,20 +118,41 @@ func New(st cloudstore.Store, blobs cloudstore.BlobStore, g *auth.GoogleClient, 
 	if strings.TrimSpace(cfg.ReleaseRepo) == "" {
 		cfg.ReleaseRepo = defaultReleaseRepo
 	}
+	if len(cfg.SigningSecret) == 0 {
+		secret := make([]byte, 32)
+		if _, err := rand.Read(secret); err != nil {
+			panic("generate signing secret: " + err.Error())
+		}
+		cfg.SigningSecret = secret
+	} else {
+		cp := make([]byte, len(cfg.SigningSecret))
+		copy(cp, cfg.SigningSecret)
+		cfg.SigningSecret = cp
+	}
 	cfg.GlobalAdmins = cloudstore.NormalizeEmails(cfg.GlobalAdmins)
+	cfg.AllowedFrontendOrigins = normalizeAllowedOrigins(cfg.AllowedFrontendOrigins)
+
+	allowedMap := make(map[string]struct{}, len(cfg.AllowedFrontendOrigins))
+	for _, o := range cfg.AllowedFrontendOrigins {
+		allowedMap[o] = struct{}{}
+	}
 
 	s := &Server{
-		store:  st,
-		blobs:  blobs,
-		google: g,
-		cfg:    cfg,
-		mux:    http.NewServeMux(),
+		store:          st,
+		blobs:          blobs,
+		google:         g,
+		cfg:            cfg,
+		mux:            http.NewServeMux(),
+		allowedOrigins: allowedMap,
+	}
+	if err := s.initFederationKeys(); err != nil {
+		panic("init federation keys: " + err.Error())
 	}
 	s.registerRoutes()
 	return s
 }
 
-func (s *Server) desiredAgentVersion() string {
+func (s *Server) desiredDaemonVersion() string {
 	if updater.IsValidTag(s.cfg.ServerVersion) {
 		return s.cfg.ServerVersion
 	}
@@ -129,6 +166,9 @@ func (s *Server) oauthConfigured() bool {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.applyCORS(w, r) {
+		return
+	}
 	s.mux.ServeHTTP(w, r)
 }
 
@@ -155,6 +195,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /auth/google/login", s.handleGoogleLogin)
 	s.mux.HandleFunc("GET /auth/google/callback", s.handleGoogleCallback)
 	s.mux.HandleFunc("POST /auth/logout", s.handleLogout)
+	s.mux.HandleFunc("POST /api/auth/exchange", s.handleAuthExchange)
 
 	// Player APIs (session authenticated + per-cab allowlist enforced).
 	s.mux.HandleFunc("GET /api/me", s.handleMe)
@@ -178,12 +219,12 @@ func (s *Server) registerRoutes() {
 	// Internal scheduled auto-update endpoint (Cloud Scheduler bearer secret).
 	s.mux.HandleFunc("POST /internal/auto-update", s.handleInternalAutoUpdate)
 
-	// Outbound Cab Agent APIs (authenticated via per-cab Bearer token).
-	s.mux.HandleFunc("POST /agent/v1/heartbeat", s.handleAgentHeartbeat)
-	s.mux.HandleFunc("POST /agent/v1/replays/{replayId}", s.handleAgentUploadReplayMeta)
-	s.mux.HandleFunc("POST /agent/v1/jobs/{jobId}/claim", s.handleAgentClaimJob)
-	s.mux.HandleFunc("POST /agent/v1/jobs/{jobId}/progress", s.handleAgentJobProgress)
-	s.mux.HandleFunc("POST /agent/v1/commands/{cmdId}/result", s.handleAgentCommandResult)
+	// Outbound Cab Daemon APIs (authenticated via per-cab Bearer token).
+	s.mux.HandleFunc("POST /daemon/v1/heartbeat", s.handleDaemonHeartbeat)
+	s.mux.HandleFunc("POST /daemon/v1/replays/{replayId}", s.handleDaemonUploadReplayMeta)
+	s.mux.HandleFunc("POST /daemon/v1/jobs/{jobId}/claim", s.handleDaemonClaimJob)
+	s.mux.HandleFunc("POST /daemon/v1/jobs/{jobId}/progress", s.handleDaemonJobProgress)
+	s.mux.HandleFunc("POST /daemon/v1/commands/{cmdId}/result", s.handleDaemonCommandResult)
 }
 
 func (s *Server) serveEmbedded(w http.ResponseWriter, fsys fs.FS, name, ct string) {
@@ -228,9 +269,20 @@ func (s *Server) handleGoogleLogin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed to start login", http.StatusInternalServerError)
 		return
 	}
+	returnTo := s.validateReturnTo(r.URL.Query().Get("return_to"))
+	cookieVal, err := encodeOAuthCookie(oauthCookiePayload{
+		State:    state,
+		Verifier: verifier,
+		ReturnTo: returnTo,
+	})
+	if err != nil {
+		s.cfg.Logger.Error("Failed to encode OAuth state cookie", "err", err)
+		http.Error(w, "failed to start login", http.StatusInternalServerError)
+		return
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     oauthStateCookieName,
-		Value:    state + "." + verifier,
+		Value:    cookieVal,
 		Path:     "/auth/google",
 		HttpOnly: true,
 		Secure:   s.cfg.SecureCookies,
@@ -247,54 +299,64 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+
+	var (
+		saved    oauthCookiePayload
+		hasState bool
+	)
+	if cookie, err := r.Cookie(oauthStateCookieName); err == nil {
+		http.SetCookie(w, &http.Cookie{
+			Name:     oauthStateCookieName,
+			Value:    "",
+			Path:     "/auth/google",
+			HttpOnly: true,
+			Secure:   s.cfg.SecureCookies,
+			SameSite: http.SameSiteLaxMode,
+			MaxAge:   -1,
+		})
+		if decoded, decErr := decodeOAuthCookie(cookie.Value); decErr == nil {
+			saved = decoded
+			hasState = true
+		}
+	}
+	returnTo := s.validateReturnTo(saved.ReturnTo)
+
 	if errParam := r.URL.Query().Get("error"); errParam != "" {
 		s.cfg.Logger.Warn("OAuth callback returned error", "oauth_error", errParam)
-		http.Redirect(w, r, "/?auth_error="+errParam, http.StatusFound)
+		s.redirectAuthError(w, r, returnTo, errParam)
 		return
 	}
 	code := r.URL.Query().Get("code")
 	state := r.URL.Query().Get("state")
 	if code == "" || state == "" {
 		s.cfg.Logger.Warn("OAuth callback missing code or state")
-		http.Redirect(w, r, "/?auth_error=missing_code", http.StatusFound)
+		s.redirectAuthError(w, r, returnTo, "missing_code")
 		return
 	}
-	cookie, err := r.Cookie(oauthStateCookieName)
-	if err != nil {
-		s.cfg.Logger.Warn("OAuth callback missing state cookie", "err", err)
-		http.Redirect(w, r, "/?auth_error=expired_state", http.StatusFound)
+	if !hasState {
+		s.cfg.Logger.Warn("OAuth callback missing or unreadable state cookie")
+		s.redirectAuthError(w, r, returnTo, "expired_state")
 		return
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     oauthStateCookieName,
-		Value:    "",
-		Path:     "/auth/google",
-		HttpOnly: true,
-		Secure:   s.cfg.SecureCookies,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   -1,
-	})
-
-	savedState, verifier, ok := strings.Cut(cookie.Value, ".")
-	if !ok || savedState != state || verifier == "" {
+	if saved.State == "" || saved.State != state || saved.Verifier == "" {
 		s.cfg.Logger.Warn("OAuth callback state mismatch")
-		http.Redirect(w, r, "/?auth_error=invalid_state", http.StatusFound)
+		s.redirectAuthError(w, r, returnTo, "invalid_state")
 		return
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 
-	tokens, err := s.google.Exchange(ctx, code, verifier)
+	tokens, err := s.google.Exchange(ctx, code, saved.Verifier)
 	if err != nil {
 		s.cfg.Logger.Warn("OAuth token exchange failed", "err", err)
-		http.Redirect(w, r, "/?auth_error=exchange_failed", http.StatusFound)
+		s.redirectAuthError(w, r, returnTo, "exchange_failed")
 		return
 	}
 	info, err := s.google.FetchUserInfo(ctx, tokens.AccessToken)
 	if err != nil {
 		s.cfg.Logger.Warn("OAuth userinfo failed", "err", err)
-		http.Redirect(w, r, "/?auth_error=userinfo_failed", http.StatusFound)
+		s.redirectAuthError(w, r, returnTo, "userinfo_failed")
 		return
 	}
 
@@ -311,14 +373,14 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		s.cfg.Logger.Error("Failed to upsert user", "user", userEmail, "err", err)
-		http.Redirect(w, r, "/?auth_error=store_failed", http.StatusFound)
+		s.redirectAuthError(w, r, returnTo, "store_failed")
 		return
 	}
 
 	rawSession, err := s.store.CreateSession(ctx, info.Sub, s.cfg.SessionTTL)
 	if err != nil {
 		s.cfg.Logger.Error("Failed to create session", "user", userEmail, "err", err)
-		http.Redirect(w, r, "/?auth_error=session_failed", http.StatusFound)
+		s.redirectAuthError(w, r, returnTo, "session_failed")
 		return
 	}
 
@@ -331,12 +393,40 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   int(s.cfg.SessionTTL.Seconds()),
 	})
+	if returnTo != "" {
+		authCode, err := s.encryptAuthCode(rawSession, normalizeOrigin(returnTo), time.Now())
+		if err != nil {
+			s.cfg.Logger.Error("Failed to encrypt auth code", "user", userEmail, "err", err)
+			s.redirectAuthError(w, r, returnTo, "session_failed")
+			return
+		}
+		target, err := url.Parse(returnTo)
+		if err == nil {
+			target.Fragment = "auth_code=" + authCode
+			http.Redirect(w, r, target.String(), http.StatusFound)
+			return
+		}
+	}
 	http.Redirect(w, r, "/", http.StatusFound)
 }
 
+func sessionTokenFromRequest(r *http.Request) string {
+	if hdr := r.Header.Get("Authorization"); hdr != "" {
+		if tok, ok := strings.CutPrefix(hdr, "Bearer "); ok {
+			if tok = strings.TrimSpace(tok); tok != "" {
+				return tok
+			}
+		}
+	}
+	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
+		return c.Value
+	}
+	return ""
+}
+
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	if c, err := r.Cookie(sessionCookieName); err == nil {
-		if delErr := s.store.DeleteSession(r.Context(), c.Value); delErr != nil {
+	if tok := sessionTokenFromRequest(r); tok != "" {
+		if delErr := s.store.DeleteSession(r.Context(), tok); delErr != nil {
 			s.cfg.Logger.Warn("DeleteSession failed", "err", delErr)
 		}
 	}
@@ -353,11 +443,11 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) currentUser(r *http.Request) (cloudstore.User, bool) {
-	c, err := r.Cookie(sessionCookieName)
-	if err != nil || c.Value == "" {
+	tok := sessionTokenFromRequest(r)
+	if tok == "" {
 		return cloudstore.User{}, false
 	}
-	u, err := s.store.GetUserBySession(r.Context(), c.Value, s.cfg.SessionTTL)
+	u, err := s.store.GetUserBySession(r.Context(), tok, s.cfg.SessionTTL)
 	if err != nil {
 		return cloudstore.User{}, false
 	}
@@ -485,11 +575,20 @@ func (s *Server) handleCabReplays(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load replays"})
 		return
 	}
-	if replays == nil {
-		replays = []cloudstore.ReplayMeta{}
-	}
 
 	now := time.Now().UTC()
+	views := make([]replayView, 0, len(replays))
+	for _, m := range replays {
+		v := replayView{ReplayMeta: m}
+		if m.HasThumb {
+			v.ThumbURL = s.signMediaURL("thumb", cab.ID, m.ID, now)
+		}
+		if m.HasTimelapse {
+			v.TimelapseURL = s.signMediaURL("timelapse", cab.ID, m.ID, now)
+		}
+		views = append(views, v)
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"cab": cabView{
 			ID:                 cab.ID,
@@ -501,17 +600,31 @@ func (s *Server) handleCabReplays(w http.ResponseWriter, r *http.Request) {
 			CanTrigger:         cab.CanTrigger(u.Email, s.cfg.GlobalAdmins),
 			CanAdmin:           cab.CanAdmin(u.Email, s.cfg.GlobalAdmins),
 		},
-		"replays": replays,
+		"replays": views,
 	})
 }
 
-func (s *Server) handleReplayThumb(w http.ResponseWriter, r *http.Request) {
+func (s *Server) authorizeMedia(r *http.Request, kind string) (string, int, string) {
+	cabID := r.PathValue("cabId")
+	replayID := r.PathValue("replayId")
+	q := r.URL.Query()
+	if s.verifyMediaSignature(kind, cabID, replayID, q.Get("exp"), q.Get("sig"), time.Now()) {
+		return cabID, http.StatusOK, ""
+	}
 	_, cab, code, msg := s.authorizeCab(r, false)
+	if code != http.StatusOK {
+		return "", code, msg
+	}
+	return cab.ID, http.StatusOK, ""
+}
+
+func (s *Server) handleReplayThumb(w http.ResponseWriter, r *http.Request) {
+	cabID, code, msg := s.authorizeMedia(r, "thumb")
 	if code != http.StatusOK {
 		http.Error(w, msg, code)
 		return
 	}
-	meta, err := s.store.GetReplay(r.Context(), cab.ID, r.PathValue("replayId"))
+	meta, err := s.store.GetReplay(r.Context(), cabID, r.PathValue("replayId"))
 	if err != nil || !meta.HasThumb || meta.ThumbBlobKey == "" {
 		http.NotFound(w, r)
 		return
@@ -520,12 +633,12 @@ func (s *Server) handleReplayThumb(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleReplayTimelapse(w http.ResponseWriter, r *http.Request) {
-	_, cab, code, msg := s.authorizeCab(r, false)
+	cabID, code, msg := s.authorizeMedia(r, "timelapse")
 	if code != http.StatusOK {
 		http.Error(w, msg, code)
 		return
 	}
-	meta, err := s.store.GetReplay(r.Context(), cab.ID, r.PathValue("replayId"))
+	meta, err := s.store.GetReplay(r.Context(), cabID, r.PathValue("replayId"))
 	if err != nil || !meta.HasTimelapse || meta.PreviewBlobKey == "" {
 		http.NotFound(w, r)
 		return
@@ -611,7 +724,7 @@ func (s *Server) handleUploadReplay(w http.ResponseWriter, r *http.Request) {
 		UserEmail:    u.Email,
 		Title:        title,
 		Status:       cloudstore.JobStatusQueued,
-		StatusDetail: "Waiting for cab agent to start upload…",
+		StatusDetail: "Waiting for cab daemon to start upload…",
 		BytesTotal:   meta.SizeBytes,
 		DurationSec:  meta.DurationSec,
 		CreatedAt:    now,
@@ -638,7 +751,7 @@ func (s *Server) handleTriggerSave(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	if !cab.Online(now) {
 		s.cfg.Logger.Warn("Trigger save rejected: cab offline", "cab_id", cab.ID, "user", u.Email)
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Cab agent is offline."})
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Cab daemon is offline."})
 		return
 	}
 	if !cab.OBSConnected || !cab.ReplayBufferActive {
@@ -748,7 +861,7 @@ type adminCabView struct {
 	OBSConnected       bool      `json:"obs_connected"`
 	ReplayBufferActive bool      `json:"replay_buffer_active"`
 	OBSVersion         string    `json:"obs_version,omitempty"`
-	AgentVersion       string    `json:"agent_version,omitempty"`
+	DaemonVersion      string    `json:"daemon_version,omitempty"`
 	LastSeenAt         time.Time `json:"last_seen_at"`
 	RecentReplaysCount int       `json:"recent_replays_count"`
 	CanDelete          bool      `json:"can_delete"`
@@ -800,7 +913,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 			OBSConnected:       c.OBSConnected,
 			ReplayBufferActive: c.ReplayBufferActive,
 			OBSVersion:         c.OBSVersion,
-			AgentVersion:       c.AgentVersion,
+			DaemonVersion:      c.DaemonVersion,
 			LastSeenAt:         c.LastSeenAt,
 			RecentReplaysCount: len(replays),
 			CanDelete:          isGlobal,
@@ -823,13 +936,13 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"is_global_admin":       isGlobal,
-		"server_version":        s.cfg.ServerVersion,
-		"desired_agent_version": s.desiredAgentVersion(),
-		"release_repo":          s.cfg.ReleaseRepo,
-		"can_self_update":       isGlobal && s.cfg.CloudRunUpdater != nil,
-		"cabs":                  adminCabs,
-		"recent_users":          recentUsers,
+		"is_global_admin":        isGlobal,
+		"server_version":         s.cfg.ServerVersion,
+		"desired_daemon_version": s.desiredDaemonVersion(),
+		"release_repo":           s.cfg.ReleaseRepo,
+		"can_self_update":        isGlobal && s.cfg.CloudRunUpdater != nil,
+		"cabs":                   adminCabs,
+		"recent_users":           recentUsers,
 	})
 }
 
@@ -892,8 +1005,8 @@ func (s *Server) handleAdminVersion(w http.ResponseWriter, r *http.Request) {
 
 	updateAvailable := updater.IsValidTag(latest) && latest != s.cfg.ServerVersion
 	writeJSON(w, http.StatusOK, map[string]any{
-		"server_version":        s.cfg.ServerVersion,
-		"desired_agent_version": s.desiredAgentVersion(),
+		"server_version":         s.cfg.ServerVersion,
+		"desired_daemon_version": s.desiredDaemonVersion(),
 		"latest_version":        latest,
 		"update_available":      updateAvailable,
 		"can_self_update":       isGlobal && s.cfg.CloudRunUpdater != nil,
@@ -1058,10 +1171,10 @@ func (s *Server) handleAdminCreateCab(w http.ResponseWriter, r *http.Request) {
 	cab := cloudstore.Cab{
 		ID:             req.ID,
 		Name:           req.Name,
-		AgentTokenHash: crypto.HashToken(rawToken),
-		AllowedEmails:  cloudstore.NormalizeEmails(req.AllowedEmails),
-		TriggerEmails:  cloudstore.NormalizeEmails(req.TriggerEmails),
-		AdminEmails:    cloudstore.NormalizeEmails(append(req.AdminEmails, u.Email)),
+		DaemonTokenHash: crypto.HashToken(rawToken),
+		AllowedEmails:   cloudstore.NormalizeEmails(req.AllowedEmails),
+		TriggerEmails:   cloudstore.NormalizeEmails(req.TriggerEmails),
+		AdminEmails:     cloudstore.NormalizeEmails(append(req.AdminEmails, u.Email)),
 	}
 	if err := s.store.UpsertCab(r.Context(), cab); err != nil {
 		s.cfg.Logger.Error("UpsertCab failed on create", "cab_id", cab.ID, "user", u.Email, "err", err)
@@ -1179,7 +1292,7 @@ func (s *Server) handleAdminRotateToken(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to generate token"})
 		return
 	}
-	cab.AgentTokenHash = crypto.HashToken(rawToken)
+	cab.DaemonTokenHash = crypto.HashToken(rawToken)
 	if err := s.store.UpsertCab(r.Context(), cab); err != nil {
 		s.cfg.Logger.Error("UpsertCab failed on rotate token", "cab_id", cabID, "user", u.Email, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to rotate token"})
@@ -1188,13 +1301,13 @@ func (s *Server) handleAdminRotateToken(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]any{"cab_token": rawToken})
 }
 
-// --- Outbound Cab Agent APIs ---
+// --- Outbound Cab Daemon APIs ---
 
-func (s *Server) authenticateAgent(r *http.Request) (cloudstore.Cab, bool) {
+func (s *Server) authenticateDaemon(r *http.Request) (cloudstore.Cab, bool) {
 	hdr := r.Header.Get("Authorization")
 	token, ok := strings.CutPrefix(hdr, "Bearer ")
 	if !ok || strings.TrimSpace(token) == "" {
-		s.cfg.Logger.Warn("Agent request missing Bearer token", "path", r.URL.Path)
+		s.cfg.Logger.Warn("Daemon request missing Bearer token", "path", r.URL.Path)
 		return cloudstore.Cab{}, false
 	}
 	cab, err := s.store.GetCabByTokenHash(r.Context(), crypto.HashToken(strings.TrimSpace(token)))
@@ -1202,15 +1315,15 @@ func (s *Server) authenticateAgent(r *http.Request) (cloudstore.Cab, bool) {
 		if !errors.Is(err, cloudstore.ErrNotFound) {
 			s.cfg.Logger.Error("GetCabByTokenHash failed", "path", r.URL.Path, "err", err)
 		} else {
-			s.cfg.Logger.Warn("Agent authentication failed: unknown cab token", "path", r.URL.Path)
+			s.cfg.Logger.Warn("Daemon authentication failed: unknown cab token", "path", r.URL.Path)
 		}
 		return cloudstore.Cab{}, false
 	}
 	return cab, true
 }
 
-func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
-	cab, ok := s.authenticateAgent(r)
+func (s *Server) handleDaemonHeartbeat(w http.ResponseWriter, r *http.Request) {
+	cab, ok := s.authenticateDaemon(r)
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token"})
 		return
@@ -1220,14 +1333,14 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		OBSConnected       bool   `json:"obs_connected"`
 		ReplayBufferActive bool   `json:"replay_buffer_active"`
 		OBSVersion         string `json:"obs_version"`
-		AgentVersion       string `json:"agent_version"`
+		DaemonVersion      string `json:"daemon_version"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-		s.cfg.Logger.Warn("Failed to decode agent heartbeat body", "cab_id", cab.ID, "err", err)
+		s.cfg.Logger.Warn("Failed to decode daemon heartbeat body", "cab_id", cab.ID, "err", err)
 	}
 
 	now := time.Now().UTC()
-	if err := s.store.UpdateCabHeartbeat(r.Context(), cab.ID, req.OBSConnected, req.ReplayBufferActive, req.OBSVersion, req.AgentVersion, now); err != nil {
+	if err := s.store.UpdateCabHeartbeat(r.Context(), cab.ID, req.OBSConnected, req.ReplayBufferActive, req.OBSVersion, req.DaemonVersion, now); err != nil {
 		s.cfg.Logger.Warn("UpdateCabHeartbeat failed", "cab_id", cab.ID, "err", err)
 	}
 
@@ -1252,22 +1365,22 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		"cab_name":         cab.Name,
 		"next_poll_sec":    nextPoll,
 		"server_version":   s.cfg.ServerVersion,
-		"desired_version":  s.desiredAgentVersion(),
+		"desired_version":  s.desiredDaemonVersion(),
 		"release_repo":     s.cfg.ReleaseRepo,
 		"pending_jobs":     pendingJobs,
 		"pending_commands": pendingCmds,
 	})
 }
 
-func (s *Server) handleAgentUploadReplayMeta(w http.ResponseWriter, r *http.Request) {
-	cab, ok := s.authenticateAgent(r)
+func (s *Server) handleDaemonUploadReplayMeta(w http.ResponseWriter, r *http.Request) {
+	cab, ok := s.authenticateDaemon(r)
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token"})
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxMultipartBytes)
 	if err := r.ParseMultipartForm(4 << 20); err != nil {
-		s.cfg.Logger.Warn("Agent replay upload invalid multipart form", "cab_id", cab.ID, "err", err)
+		s.cfg.Logger.Warn("Daemon replay upload invalid multipart form", "cab_id", cab.ID, "err", err)
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid multipart form: " + err.Error()})
 		return
 	}
@@ -1285,7 +1398,7 @@ func (s *Server) handleAgentUploadReplayMeta(w http.ResponseWriter, r *http.Requ
 
 	var meta cloudstore.ReplayMeta
 	if err := json.Unmarshal([]byte(r.FormValue("meta")), &meta); err != nil {
-		s.cfg.Logger.Warn("Agent replay upload invalid metadata JSON", "cab_id", cab.ID, "replay_id", replayID, "err", err)
+		s.cfg.Logger.Warn("Daemon replay upload invalid metadata JSON", "cab_id", cab.ID, "replay_id", replayID, "err", err)
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid replay metadata JSON"})
 		return
 	}
@@ -1327,8 +1440,8 @@ func (s *Server) handleAgentUploadReplayMeta(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusOK, map[string]any{"replay": meta})
 }
 
-func (s *Server) handleAgentClaimJob(w http.ResponseWriter, r *http.Request) {
-	cab, ok := s.authenticateAgent(r)
+func (s *Server) handleDaemonClaimJob(w http.ResponseWriter, r *http.Request) {
+	cab, ok := s.authenticateDaemon(r)
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token"})
 		return
@@ -1338,7 +1451,7 @@ func (s *Server) handleAgentClaimJob(w http.ResponseWriter, r *http.Request) {
 	job, err := s.store.GetJob(r.Context(), jobID)
 	if err != nil || job.CabID != cab.ID {
 		if err != nil && !errors.Is(err, cloudstore.ErrNotFound) {
-			s.cfg.Logger.Error("GetJob failed during agent claim", "cab_id", cab.ID, "job_id", jobID, "err", err)
+			s.cfg.Logger.Error("GetJob failed during daemon claim", "cab_id", cab.ID, "job_id", jobID, "err", err)
 		}
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Job not found"})
 		return
@@ -1355,7 +1468,7 @@ func (s *Server) handleAgentClaimJob(w http.ResponseWriter, r *http.Request) {
 	}
 	accessToken, err := s.google.ValidAccessTokenCloud(r.Context(), s.store, job.UserSub)
 	if err != nil {
-		s.cfg.Logger.Warn("Failed to mint YouTube access token for agent claim", "cab_id", cab.ID, "job_id", job.ID, "user", job.UserEmail, "err", err)
+		s.cfg.Logger.Warn("Failed to mint YouTube access token for daemon claim", "cab_id", cab.ID, "job_id", job.ID, "user", job.UserEmail, "err", err)
 		job.Status = cloudstore.JobStatusFailed
 		if errors.Is(err, auth.ErrReauthRequired) {
 			job.ErrorCode = "reauth_required"
@@ -1372,9 +1485,9 @@ func (s *Server) handleAgentClaimJob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	job.Status = cloudstore.JobStatusTrimming
-	job.StatusDetail = "Claimed by cab agent · preparing replay…"
+	job.StatusDetail = "Claimed by cab daemon · preparing replay…"
 	if err := s.store.UpdateJob(r.Context(), job); err != nil {
-		s.cfg.Logger.Error("UpdateJob failed during agent claim", "cab_id", cab.ID, "job_id", job.ID, "user", job.UserEmail, "err", err)
+		s.cfg.Logger.Error("UpdateJob failed during daemon claim", "cab_id", cab.ID, "job_id", job.ID, "user", job.UserEmail, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to claim job"})
 		return
 	}
@@ -1387,8 +1500,8 @@ func (s *Server) handleAgentClaimJob(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleAgentJobProgress(w http.ResponseWriter, r *http.Request) {
-	cab, ok := s.authenticateAgent(r)
+func (s *Server) handleDaemonJobProgress(w http.ResponseWriter, r *http.Request) {
+	cab, ok := s.authenticateDaemon(r)
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token"})
 		return
@@ -1397,7 +1510,7 @@ func (s *Server) handleAgentJobProgress(w http.ResponseWriter, r *http.Request) 
 	job, err := s.store.GetJob(r.Context(), jobID)
 	if err != nil || job.CabID != cab.ID {
 		if err != nil && !errors.Is(err, cloudstore.ErrNotFound) {
-			s.cfg.Logger.Error("GetJob failed during agent progress", "cab_id", cab.ID, "job_id", jobID, "err", err)
+			s.cfg.Logger.Error("GetJob failed during daemon progress", "cab_id", cab.ID, "job_id", jobID, "err", err)
 		}
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Job not found"})
 		return
@@ -1415,7 +1528,7 @@ func (s *Server) handleAgentJobProgress(w http.ResponseWriter, r *http.Request) 
 		ErrorMessage   string               `json:"error_message"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
-		s.cfg.Logger.Warn("Invalid JSON in agent job progress", "cab_id", cab.ID, "job_id", job.ID, "user", job.UserEmail, "err", err)
+		s.cfg.Logger.Warn("Invalid JSON in daemon job progress", "cab_id", cab.ID, "job_id", job.ID, "user", job.UserEmail, "err", err)
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON"})
 		return
 	}
@@ -1441,19 +1554,19 @@ func (s *Server) handleAgentJobProgress(w http.ResponseWriter, r *http.Request) 
 	job.ErrorMessage = req.ErrorMessage
 
 	if job.Status == cloudstore.JobStatusFailed {
-		s.cfg.Logger.Warn("Upload job reported failed by cab agent", "cab_id", cab.ID, "job_id", job.ID, "user", job.UserEmail, "error_code", job.ErrorCode, "error_message", job.ErrorMessage)
+		s.cfg.Logger.Warn("Upload job reported failed by cab daemon", "cab_id", cab.ID, "job_id", job.ID, "user", job.UserEmail, "error_code", job.ErrorCode, "error_message", job.ErrorMessage)
 	}
 
 	if err := s.store.UpdateJob(r.Context(), job); err != nil {
-		s.cfg.Logger.Error("UpdateJob failed during agent progress", "cab_id", cab.ID, "job_id", job.ID, "user", job.UserEmail, "err", err)
+		s.cfg.Logger.Error("UpdateJob failed during daemon progress", "cab_id", cab.ID, "job_id", job.ID, "user", job.UserEmail, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to update job"})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) handleAgentCommandResult(w http.ResponseWriter, r *http.Request) {
-	cab, ok := s.authenticateAgent(r)
+func (s *Server) handleDaemonCommandResult(w http.ResponseWriter, r *http.Request) {
+	cab, ok := s.authenticateDaemon(r)
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token"})
 		return
@@ -1462,7 +1575,7 @@ func (s *Server) handleAgentCommandResult(w http.ResponseWriter, r *http.Request
 	cmd, err := s.store.GetCommand(r.Context(), cmdID)
 	if err != nil || cmd.CabID != cab.ID {
 		if err != nil && !errors.Is(err, cloudstore.ErrNotFound) {
-			s.cfg.Logger.Error("GetCommand failed during agent command result", "cab_id", cab.ID, "cmd_id", cmdID, "err", err)
+			s.cfg.Logger.Error("GetCommand failed during daemon command result", "cab_id", cab.ID, "cmd_id", cmdID, "err", err)
 		}
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Command not found"})
 		return
@@ -1473,7 +1586,7 @@ func (s *Server) handleAgentCommandResult(w http.ResponseWriter, r *http.Request
 		ErrorMessage   string                   `json:"error_message"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
-		s.cfg.Logger.Warn("Invalid JSON in agent command result", "cab_id", cab.ID, "cmd_id", cmd.ID, "user", cmd.RequestedBy, "err", err)
+		s.cfg.Logger.Warn("Invalid JSON in daemon command result", "cab_id", cab.ID, "cmd_id", cmd.ID, "user", cmd.RequestedBy, "err", err)
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON"})
 		return
 	}
@@ -1484,7 +1597,7 @@ func (s *Server) handleAgentCommandResult(w http.ResponseWriter, r *http.Request
 		s.cfg.Logger.Warn("Cab command reported failed", "cab_id", cab.ID, "cmd_id", cmd.ID, "user", cmd.RequestedBy, "error_message", cmd.ErrorMessage)
 	}
 	if err := s.store.UpdateCommand(r.Context(), cmd); err != nil {
-		s.cfg.Logger.Error("UpdateCommand failed during agent command result", "cab_id", cab.ID, "cmd_id", cmd.ID, "user", cmd.RequestedBy, "err", err)
+		s.cfg.Logger.Error("UpdateCommand failed during daemon command result", "cab_id", cab.ID, "cmd_id", cmd.ID, "user", cmd.RequestedBy, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to update command"})
 		return
 	}

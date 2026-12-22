@@ -1,19 +1,28 @@
-# Pump It Up YouTube Uploader (`piu-yt-uploader`) — Design Doc
+# Stream Cab — Design Doc
 
 ## Goal
 
-Let allowlisted Pump It Up club regulars preview recent 15-minute OBS replays (via an end-of-clip thumbnail + 10-second 30× time-lapse of the last 5 minutes) and upload their chosen clip directly to their **personal YouTube account** as an **unlisted** video—with **zero Cloudflare dependency**, **zero custom domain requirement**, **single Google OAuth login**, **multi-cab allowlist management in GCP Firestore**, and **zero Google OAuth secrets on the arcade PC**.
+Give any arcade or rhythm-game community clean, memorable player and admin URLs (`<USERS_BASE_URL>/<slug>` and `<ADMIN_BASE_URL>/<slug>`) for previewing recent OBS replays (end-of-clip thumbnail + 10-second 30× time-lapse of the last 5 minutes) and uploading chosen runs directly to players' **personal YouTube accounts** as **unlisted** videos—while keeping **every arcade's backend, data, OAuth secrets, and YouTube quota completely isolated in its own Google Cloud project**, and keeping **zero Google OAuth secrets on arcade PCs**.
 
-## Architecture: GCP Control Plane + Outbound Windows Cab Agent
+## Architecture: Federated Hub + Per-Arcade Cloud Run + Outbound Windows Cab Daemon
 
 ```text
-Player's Phone ──HTTPS──▶ GCP Cloud Run (cmd/server, free *.run.app HTTPS URL)
-                            │  • Single Google OAuth login (PKCE + minimal youtube.upload scope)
+Player's Phone ──HTTPS──▶ Stream Cab Hub (cmd/hub, e.g. users.example.com / admin.example.com)
+                            │  • Unlisted-only slug directory in host Firestore (arcades/{slug})
+                            │  • NO public browse/list endpoint (single-slug lookup only)
+                            │  • Serves embedded cloudserver UI with <meta name="stream-cab-hub">
+                            │  • Sets per-arcade CSP (connect-src, img-src, media-src) to api_url origin
+                            │  • /deploy wizard (ONLY route requesting cloud-platform scope) provisions
+                            │    each arcade's own Cloud Run service, Firestore DB, GCS bucket & secrets
+                            ▼ (cross-origin HTTPS + Bearer token + HMAC-signed media URLs)
+Arcade Cloud Run Backend (cmd/server, free *.run.app URL in arcade's own GCP project)
+                            │  • Isolated per-arcade YouTube Data API quota & Secret Manager credentials
+                            │  • Cross-origin OAuth (no 3rd-party cookies): #auth_code → POST /api/auth/exchange
                             │  • Multi-cab configs & separate allowlists in Firestore:
                             │      - allowed_emails (view & upload saved replays)
                             │      - trigger_emails (remotely trigger OBS SaveReplayBuffer)
-                            │      - admin_emails   (manage allowlists & rotate cab tokens)
-                            │  • Holds ALL OAuth secrets & encrypted player refresh tokens (AES-256-GCM)
+                            │      - admin_emails   (manage allowlists, inspect health & rotate tokens)
+                            │  • Holds ALL arcade OAuth secrets & encrypted player refresh tokens (AES-256-GCM)
                             │  • Scales to zero when idle
                             ▼
                         Firestore + Cloud Storage (2-day auto-expiry lifecycle on preview bucket)
@@ -21,8 +30,8 @@ Player's Phone ──HTTPS──▶ GCP Cloud Run (cmd/server, free *.run.app HT
                             │ Outbound HTTPS only (adaptive 15s idle / 2s active heartbeat)
                             │ Authenticated with one revocable per-cab Bearer token
                             │
-Windows OBS PC (cmd/agent -> piu-yt-agent.exe)
-   ├── Windows DPAPI Vault (data-agent/agent-secrets.dpapi: cab_token + obs_ws_password ONLY)
+Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
+   ├── Windows DPAPI Vault (data-daemon/daemon-secrets.dpapi: cab_token + obs_ws_password ONLY)
    ├── OBS WebSocket v5 client (ws://127.0.0.1:4455)
    │     ├── Auto-detects GetRecordDirectory & watches physical-button ReplayBufferSaved
    │     └── Executes serialized SaveReplayBuffer ONLY on authorized server commands
@@ -32,45 +41,78 @@ Windows OBS PC (cmd/agent -> piu-yt-agent.exe)
    │     └── Lossless start-trim to 14:55 (-ss before -i -c copy) so ending stays intact &
    │         unverified YouTube channels never hit the 15:00 videoTooLong limit
    └── Direct YouTube Resumable Uploader (16 MiB chunks, 308 resume, 5xx backoff)
-         └── Streams 2 GB video DIRECTLY OBS PC -> YouTube using a 1-hour access token per job
+         └── Streams multi-GB video DIRECTLY OBS PC -> YouTube using a 1-hour access token per job
 ```
 
 ## Key Design Decisions
 
-1. **Zero Cloudflare & Zero Custom Domain:** Cloud Run provides a free `https://<service>.run.app` HTTPS URL accepted by Google OAuth out of the box (custom domains remain optional).
-2. **Single Authentication & Multi-Cab Allowlists:** Players sign in once with Google. Each cab document in Firestore (`cabs/{cabId}`) holds plain readable arrays (`allowed_emails`, `trigger_emails`, `admin_emails`) editable both in **GCP Firestore Console** and the in-app **Admin** tab.
-3. **No OAuth Secrets on Club PCs:** `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and every player's encrypted `refresh_token` stay exclusively in GCP Secret Manager + Firestore. The Windows Cab Agent only holds a single revocable `cab_token` (+ local OBS password), sealed with Windows DPAPI (`CryptProtectData`). When a player uploads, Cloud Run mints a 1-hour `access_token` for that single job.
-4. **Zero Multi-GB Traffic Through GCP:** Only ~30 KB thumbnails and ~1 MB 5-minute time-lapses go to GCS (auto-deleted after 2 days). Full 1–3 GB replay uploads stream directly from the Windows OBS PC to YouTube's resumable upload endpoint.
-5. **Zero Custom Firestore Composite Indexes & Free-Tier Friendly:** Pending jobs/commands use a single indexed `cab_status_key` (`"<cabId>:<status>"`) field so queries work out of the box on a fresh Firestore DB. Adaptive polling (`15s` idle / `2s` while a user is viewing or uploading) keeps Cloud Run and Firestore well within free tiers.
-6. **Hermetic Local Dev & Testing:** `internal/cloudstore` implements both `Firestore + GCS` (production) and `SQLite + Disk` (local dev & race-enabled integration tests).
+1. **Federated Hub + Per-Arcade Cloud Run:**
+   - Each arcade owns its own GCP project, `*.run.app` Cloud Run service, Firestore database, GCS bucket, OAuth Web Client, and YouTube Data API quota. A busy arcade can never exhaust another arcade's quota or access another arcade's data.
+   - Arcade owners never have to configure custom domains for their backend; the Hub routes `<USERS_BASE_URL>/<slug>` (player mode) and `<ADMIN_BASE_URL>/<slug>` (admin mode) to the arcade's `*.run.app` origin.
+2. **Unlisted-Only Slug Directory:**
+   - The Hub stores `{slug, name, api_url, owner_emails, project_id, region, service_name}` in Firestore (`arcades/{slug}`), enforcing strict slug syntax (`^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$`) and rejecting reserved route names.
+   - There is **no public list-all or browse endpoint**. Public lookup `GET /api/directory/{slug}` returns only `{slug, name, api_url}`—never `owner_emails` or GCP metadata.
+   - Ownership checks run inside Firestore transactions when updating or claiming slugs unless the caller is in `HUB_ADMIN_EMAILS`.
+3. **Host Separation & Scoped OAuth:**
+   - Splitting the player host (`USERS_BASE_URL`) from the admin/deploy host (`ADMIN_BASE_URL`) isolates cookies and origin context.
+   - **Only `<ADMIN_BASE_URL>/deploy`** ever requests the `https://www.googleapis.com/auth/cloud-platform` OAuth scope, and it provides a one-click revoke button upon completion.
+   - Player views (`<USERS_BASE_URL>/<slug>`) and arcade management views (`<ADMIN_BASE_URL>/<slug>`) load the arcade's `cloudserver` static assets with `<meta name="stream-cab-hub" content="...">` and a per-response CSP permitting `connect-src`, `img-src`, and `media-src` solely for that arcade's `api_url` origin.
+4. **Cross-Origin Auth Without Third-Party Cookies:**
+   - Browsers restrict third-party cookies between `<USERS_BASE_URL>` and `https://<arcade>.run.app`.
+   - When the Hub serves the federated UI, `app.js` initiates OAuth against `<api_base>/auth/google/login?return_to=<origin+path>`.
+   - `cmd/server` validates `return_to` strictly against `ALLOWED_FRONTEND_ORIGINS` (CORS also echoes only exact allowlisted origins—never `*`).
+   - On callback, `cmd/server` redirects to `<return_to>#auth_code=<encrypted_token>`, where the code is AES-256-GCM encrypted using a key derived from `SigningSecret` and binds `{session, exp (+60s), origin}`.
+   - The frontend immediately strips the fragment via `history.replaceState`, calls `POST <api_base>/api/auth/exchange` (which enforces `Origin == payload.origin`), stores the session token under `localStorage["stream_cab_token::<api_base>"]`, and authenticates subsequent API requests with `Authorization: Bearer <token>`.
+   - Direct (non-federated) access to `https://<arcade>.run.app` continues working seamlessly with standard same-origin cookies.
+5. **HMAC-Signed Short-Lived Media URLs:**
+   - `<img>` and `<video>` tags cannot send `Authorization: Bearer` headers.
+   - `GET /api/cabs/{cabId}/replays` mints 2-hour HMAC-SHA256 signed `thumb_url` and `timelapse_url` fields (`?exp=<unix>&sig=<hex>`) scoped to `(kind, cabID, replayID)`.
+   - The media endpoints authorize either a standard authenticated session/cookie or a valid, unexpired signature.
+6. **No OAuth Secrets on Arcade PCs & Zero Multi-GB Traffic Through GCP:**
+   - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and encrypted player `refresh_token`s stay exclusively in each arcade's GCP Secret Manager + Firestore.
+   - The Windows Cab Daemon holds only a revocable `cab_token` and local OBS WebSocket password sealed with Windows DPAPI (`CryptProtectData`).
+   - Only ~30 KB thumbnails and ~1 MB time-lapses pass through GCS (auto-deleted after 48 hours). Full video uploads stream directly from the arcade PC to YouTube's resumable upload endpoint.
+7. **Zero Custom Firestore Composite Indexes & Free-Tier Friendly:**
+   - Pending jobs/commands use a single indexed `cab_status_key` (`"<cabId>:<status>"`) field so queries work out of the box on a fresh Firestore DB.
+   - Adaptive polling (`15s` idle / `2s` while viewed or uploading) keeps Cloud Run and Firestore well within free tiers.
+8. **Hermetic Hub Ops (`mise` + `fnox` + `age`):**
+   - Self-hosting the Hub requires only `mise`. All tools (`go`, `fnox`, `age`, `jq`, `python`, `gcloud` with `beta` component isolated in `.gcloud/`) and encrypted secrets live in `mise.toml` and `fnox.toml`.
+   - `cmd/hub` uses Firestore when `HOST_GCP_PROJECT_ID` is set and falls back to an in-memory directory for local development and tests.
+   - `cmd/server` supports both Firestore + GCS (production) and SQLite + Disk (local development and tests).
 
 ## Repo Layout
 
 ```text
-piu-yt-uploader/
+stream-cab/
 ├── cmd/
-│   ├── server/           # GCP Cloud Run server (Firestore+GCS or SQLite+disk)
-│   ├── installer/        # Stateless hosted web installer (cmd/installer)
-│   └── agent/            # Outbound Windows Cab Agent (piu-yt-agent.exe)
+│   ├── server/             # Per-arcade Cloud Run server (Firestore+GCS or SQLite+disk)
+│   ├── hub/                # Federated host-routed Hub (slug directory + /deploy wizard)
+│   └── daemon/             # Outbound Windows Cab Daemon (stream-cab-daemon.exe)
 ├── internal/
-│   ├── cloudstore/       # Firestore + GCS and SQLite + Disk multi-cab stores
-│   ├── cloudserver/      # Multi-cab HTTP/OAuth/Admin/Agent API + embedded mobile UI
-│   ├── cloudrunupdate/   # Cloud Run self-updater (GHCR tag-locked revisions)
-│   ├── installer/        # Web installer OAuth, GCP REST API provisioning & SSE UI
-│   ├── agent/            # Outbound agent sync, command runner, and direct YT upload worker
-│   ├── auth/             # Google OAuth2 (PKCE, state, token refresh)
-│   ├── crypto/           # AES-256-GCM encryption & token hashing
-│   ├── logging/          # Structured JSON Cloud Logging & rolling file logs
-│   ├── media/            # Replay scanner, end-of-clip thumb, 5-min time-lapse, 14:55 start-trimmer
-│   ├── obs/              # OBS WebSocket v5 client (discovery + gated SaveReplayBuffer)
-│   ├── secrets/          # Windows DPAPI vault (zero plaintext secrets on disk)
-│   ├── updater/          # SHA-256 verified GitHub Releases tag-pinned updater
-│   └── youtube/          # YouTube Data API v3 resumable chunked uploader
-├── Dockerfile            # Minimal distroless Cloud Run container for cmd/server
-├── Dockerfile.installer  # Minimal distroless Cloud Run container for cmd/installer
+│   ├── cloudstore/         # Firestore + GCS and SQLite + Disk multi-cab stores
+│   ├── cloudserver/        # Multi-cab HTTP/OAuth/CORS/Bearer/HMAC/Admin/Daemon API + embedded UI
+│   ├── cloudrunupdate/     # Cloud Run self-updater (GHCR tag-locked revisions)
+│   ├── hub/                # Slug directory (Firestore/memory), host routing, CSP injection & GCP provisioner
+│   ├── daemon/             # Outbound daemon sync, command runner, and direct YT upload worker
+│   ├── auth/               # Google OAuth2 (PKCE, state, token refresh)
+│   ├── crypto/             # AES-256-GCM encryption & token hashing
+│   ├── logging/            # Structured JSON Cloud Logging & rolling file logs
+│   ├── media/              # Replay scanner, end-of-clip thumb, 5-min time-lapse, 14:55 start-trimmer
+│   ├── obs/                # OBS WebSocket v5 client (discovery + gated SaveReplayBuffer)
+│   ├── secrets/            # Windows DPAPI vault (zero plaintext secrets on disk)
+│   ├── updater/            # SHA-256 verified GitHub Releases tag-pinned updater
+│   └── youtube/            # YouTube Data API v3 resumable chunked uploader
+├── Dockerfile              # Minimal distroless Cloud Run container for cmd/server
+├── Dockerfile.hub          # Minimal distroless Cloud Run container for cmd/hub
+├── mise.toml               # Hermetic toolchain & task runner
+├── fnox.toml               # age-encrypted Hub configuration & secret declarations
 ├── deploy/
-│   ├── deploy-installer.sh # Deploy hosted web installer (mise + fnox + age)
-│   └── gcp-deploy.sh       # One-command local GCP provisioning + Cloud Run deploy script
-├── scripts/install-agent.ps1 # One-liner Windows Cab Agent installer (headless Task Scheduler)
-└── .github/workflows/    # CI + multi-binary GitHub Releases + installer deploy
+│   ├── bootstrap-hub-sa.sh # Enable APIs, ensure Firestore, create deployer SA & encrypt key
+│   ├── store-hub-oauth.sh  # Guided Hub OAuth setup encrypted into fnox.toml
+│   └── deploy-hub.sh       # Build Dockerfile.hub, deploy Cloud Run, sync secrets & DNS hints
+├── docs/
+│   └── hub.md              # Full self-hosted Hub guide (DNS, security boundary, env vars)
+├── scripts/
+│   └── install-daemon.ps1  # One-liner Windows Cab Daemon installer (headless Task Scheduler)
+└── .github/workflows/      # CI, multi-binary/GHCR Releases, and automated Hub deploy
 ```

@@ -13,9 +13,9 @@ import (
 )
 
 const (
-	// DefaultMaxBytes is the default maximum size of an active agent log file before rotation (10 MiB).
+	// DefaultMaxBytes is the default maximum size of an active daemon log file before rotation (10 MiB).
 	DefaultMaxBytes int64 = 10 * 1024 * 1024
-	// DefaultMaxBackups is the default number of rotated backup log files retained (e.g. agent.log.1..3).
+	// DefaultMaxBackups is the default number of rotated backup log files retained (e.g. daemon.log.1..3).
 	DefaultMaxBackups = 3
 )
 
@@ -166,11 +166,11 @@ func (w *RollingWriter) backupPath(index int) string {
 	return w.path + "." + strconv.Itoa(index)
 }
 
-// NewAgentLogger returns a structured text logger for the Windows Cab Agent.
+// NewDaemonLogger returns a structured text logger for the Windows Cab Daemon.
 // When logPath is non-empty, log entries are teed to both os.Stdout and a RollingWriter (10 MiB, 3 backups)
 // so headless runs under conhost.exe --headless persist logs to disk while interactive runs also see stdout.
 // The returned io.Closer is always non-nil when err is nil.
-func NewAgentLogger(logPath string, level slog.Level) (*slog.Logger, io.Closer, error) {
+func NewDaemonLogger(logPath string, level slog.Level) (*slog.Logger, io.Closer, error) {
 	logPath = strings.TrimSpace(logPath)
 	opts := &slog.HandlerOptions{Level: level}
 	if logPath == "" {
@@ -181,21 +181,21 @@ func NewAgentLogger(logPath string, level slog.Level) (*slog.Logger, io.Closer, 
 	if err != nil {
 		return nil, nil, err
 	}
-	tw := &agentTeeWriter{
+	tw := &daemonTeeWriter{
 		stdout: os.Stdout,
 		file:   rw,
 	}
 	return slog.New(slog.NewTextHandler(tw, opts)), rw, nil
 }
 
-// agentTeeWriter writes to both stdout and the rolling file independently so a closed or broken
+// daemonTeeWriter writes to both stdout and the rolling file independently so a closed or broken
 // stdout handle under headless Windows (conhost.exe --headless) never drops file logs.
-type agentTeeWriter struct {
+type daemonTeeWriter struct {
 	stdout io.Writer
 	file   io.Writer
 }
 
-func (t *agentTeeWriter) Write(p []byte) (int, error) {
+func (t *daemonTeeWriter) Write(p []byte) (int, error) {
 	if t.stdout != nil {
 		_, _ = t.stdout.Write(p)
 	}

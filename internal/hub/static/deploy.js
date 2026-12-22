@@ -1,6 +1,8 @@
 (() => {
   "use strict";
 
+  const RECENT_ADMIN_KEY = "stream_cab_recent_admin";
+
   const STEP_LABELS = {
     release: "Release Tag",
     apis: "Enable GCP APIs",
@@ -11,16 +13,28 @@
     iam: "IAM Permissions",
     cloudrun: "Cloud Run Service",
     scheduler: "Nightly Auto-Update",
-    domain: "Custom Domain",
+    directory: "Hub Directory Entry",
   };
 
   const state = {
     manualProject: false,
     oauthJSONRaw: "",
     deployResult: null,
+    slugTouched: false,
+    cfg: {},
   };
 
   const el = (id) => document.getElementById(id);
+
+  function loadConfig() {
+    const meta = document.querySelector('meta[name="stream-cab-hub-config"]');
+    if (!meta) return {};
+    try {
+      return JSON.parse(meta.getAttribute("content") || "{}");
+    } catch (_) {
+      return {};
+    }
+  }
 
   function showError(msg) {
     const banner = el("error-banner");
@@ -44,6 +58,92 @@
       btn.textContent = "Copied!";
       setTimeout(() => { btn.textContent = orig; }, 1400);
     }).catch(() => {});
+  }
+
+  function saveRecentAdmin(entry) {
+    if (!entry || !entry.slug) return;
+    try {
+      const raw = localStorage.getItem(RECENT_ADMIN_KEY);
+      const prev = raw ? JSON.parse(raw) : [];
+      const list = Array.isArray(prev) ? prev.filter((item) => item && item.slug !== entry.slug) : [];
+      list.unshift({
+        slug: entry.slug,
+        name: entry.name || entry.slug,
+        api_url: entry.api_url || "",
+      });
+      localStorage.setItem(RECENT_ADMIN_KEY, JSON.stringify(list.slice(0, 20)));
+    } catch (_) {}
+  }
+
+  function slugify(input) {
+    return input
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 40);
+  }
+
+  function previewURLs(slug) {
+    const usersBase = state.cfg.users_base_url || window.location.origin;
+    const adminBase = state.cfg.admin_base_url || window.location.origin;
+    const player = `${usersBase}/${slug}`;
+    const admin = state.cfg.single_host ? `${adminBase}/admin/${slug}` : `${adminBase}/${slug}`;
+    return { player, admin };
+  }
+
+  function renderSlugPreview(slug) {
+    const preview = el("slug-preview");
+    if (!slug) {
+      preview.classList.add("hidden");
+      return;
+    }
+    const { player, admin } = previewURLs(slug);
+    el("preview-player-url").textContent = player;
+    el("preview-admin-url").textContent = admin;
+    preview.classList.remove("hidden");
+  }
+
+  function renderSlugPill(kind, text) {
+    const pill = el("slug-status-pill");
+    if (!text) {
+      pill.textContent = "";
+      pill.className = "pill hidden";
+      return;
+    }
+    pill.textContent = text;
+    pill.className = `pill ${kind}`;
+  }
+
+  let slugTimer = null;
+  function scheduleSlugCheck() {
+    clearTimeout(slugTimer);
+    const slug = el("slug").value.trim().toLowerCase();
+    renderSlugPreview(slug);
+    if (!slug) {
+      renderSlugPill("", "");
+      return;
+    }
+    renderSlugPill("", "Checking…");
+    slugTimer = setTimeout(async () => {
+      try {
+        const res = await fetch(`/api/directory/check?slug=${encodeURIComponent(slug)}`);
+        if (!res.ok) {
+          renderSlugPill("warn", "Could not verify availability");
+          return;
+        }
+        const data = await res.json();
+        if (el("slug").value.trim().toLowerCase() !== slug) return;
+        if (data.available) {
+          renderSlugPill("ok", "Available");
+        } else if (data.owned_by_you) {
+          renderSlugPill("warn", "Owned by you (will update)");
+        } else {
+          renderSlugPill("err", data.error || "Already taken");
+        }
+      } catch (_) {
+        renderSlugPill("warn", "Could not verify availability");
+      }
+    }, 250);
   }
 
   function selectedProjectID() {
@@ -170,45 +270,75 @@
     if (msgEl) msgEl.textContent = ev.message || "";
   }
 
+  function renderOriginsList(result) {
+    const grid = el("origins-grid");
+    grid.replaceChildren();
+    const seen = new Set();
+    const origins = [];
+    for (const candidate of [state.cfg.users_base_url, state.cfg.admin_base_url, result.service_url || result.public_url]) {
+      if (!candidate) continue;
+      try {
+        const origin = new URL(candidate).origin;
+        if (!seen.has(origin)) {
+          seen.add(origin);
+          origins.push(origin);
+        }
+      } catch (_) {}
+    }
+    origins.forEach((origin, idx) => {
+      const item = document.createElement("div");
+      item.className = "uri-item";
+      const label = document.createElement("span");
+      label.className = "url-label";
+      label.textContent = origins.length > 1
+        ? `Authorized JavaScript origin ${idx + 1}`
+        : "Authorized JavaScript origin";
+      const row = document.createElement("div");
+      row.className = "copy-row";
+      const code = document.createElement("code");
+      code.className = "mono";
+      code.textContent = origin;
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "btn btn-secondary btn-sm";
+      copyBtn.textContent = "Copy";
+      copyBtn.addEventListener("click", () => copyText(origin, copyBtn));
+      row.append(code, copyBtn);
+      item.append(label, row);
+      grid.appendChild(item);
+    });
+  }
+
   function renderComplete(result) {
     state.deployResult = result;
     show("step-complete", true);
 
-    const liveLink = el("live-url-link");
-    liveLink.href = result.public_url;
-    liveLink.textContent = result.public_url;
-
-    const sub = el("cloudrun-url-sub");
-    if (result.custom_domain && result.service_url !== result.public_url) {
-      sub.textContent = `Cloud Run URL: ${result.service_url}`;
-      sub.classList.remove("hidden");
-    } else {
-      sub.classList.add("hidden");
-    }
-
-    const domNotice = el("domain-notice");
-    domNotice.replaceChildren();
-    if (result.domain_warning) {
-      domNotice.textContent = result.domain_warning;
-      domNotice.classList.remove("hidden");
-    } else if (result.custom_domain && result.dns_record_name) {
-      domNotice.textContent = `DNS step: add CNAME ${result.dns_record_name} → ${result.dns_record_value} (on Cloudflare, keep Proxy Status set to DNS Only / Gray Cloud until TLS provisions).`;
-      domNotice.classList.remove("hidden");
-    } else {
-      domNotice.classList.add("hidden");
-    }
+    const playerURL = result.player_url || result.public_url;
+    const adminURL = result.admin_url || result.public_url;
+    const playerLink = el("player-url-link");
+    playerLink.href = playerURL;
+    playerLink.textContent = playerURL;
+    el("backend-url-sub").textContent = `Cloud Run backend: ${result.service_url || result.public_url}`;
 
     el("consent-link").href = result.consent_url;
     el("create-oauth-link").href = result.create_oauth_url;
-    el("origin-uri").textContent = result.public_url;
     el("callback-uri").textContent = result.callback_url;
-    el("open-app-btn").href = result.public_url;
+    renderOriginsList(result);
+    el("manage-arcade-btn").href = adminURL;
+
+    if (result.slug) {
+      saveRecentAdmin({
+        slug: result.slug,
+        name: result.arcade_name || result.slug,
+        api_url: result.service_url || result.public_url,
+      });
+    }
 
     const badge = el("complete-badge");
     if (result.oauth_ready) {
       badge.textContent = "Complete";
       badge.classList.add("done");
-      el("complete-title").textContent = "Your uploader is live!";
+      el("complete-title").textContent = "Your arcade is live!";
       show("oauth-setup-panel", false);
       show("all-done-panel", true);
     } else {
@@ -229,14 +359,22 @@
       showError("Please select or enter a GCP Project ID.");
       return;
     }
+    const slug = el("slug").value.trim().toLowerCase();
+    const arcadeName = el("arcade-name").value.trim();
+    if (!slug || !arcadeName) {
+      showError("Please enter both an Arcade Name and a URL Slug.");
+      return;
+    }
 
     const payload = {
+      arcade_name: arcadeName,
+      slug,
       project_id: projectID,
       region: el("region").value,
       service_name: el("service-name").value.trim(),
       admin_emails: el("admin-emails").value.trim(),
       timezone: el("timezone").value.trim(),
-      custom_domain: el("custom-domain").value.trim(),
+      title_prefix: el("title-prefix").value.trim(),
       auto_update: el("auto-update").checked,
     };
 
@@ -358,14 +496,25 @@
 
   async function logout() {
     await fetch("/api/logout", { method: "POST" }).catch(() => {});
-    window.location.href = "/";
+    window.location.href = "/deploy";
   }
 
   async function init() {
+    state.cfg = loadConfig();
+    const adminHome = state.cfg.single_host ? "/admin" : "/";
+    el("home-link").href = adminHome;
+    el("back-admin-btn").href = adminHome;
+    el("footer-admin-home").href = adminHome;
+
+    if (state.cfg.github_repo) {
+      el("footer-repo").href = `https://github.com/${state.cfg.github_repo}`;
+      el("daemon-cmd").textContent = `irm https://raw.githubusercontent.com/${state.cfg.github_repo}/main/scripts/install-daemon.ps1 | iex`;
+    }
+
     const params = new URLSearchParams(window.location.search);
     if (params.get("auth_error")) {
       showError(`Google Sign-In failed (${params.get("auth_error")}). Please try again.`);
-      window.history.replaceState({}, "", "/");
+      window.history.replaceState({}, "", "/deploy");
     }
 
     try {
@@ -374,6 +523,17 @@
     } catch (_) {
       el("timezone").value = "America/New_York";
     }
+
+    el("arcade-name").addEventListener("input", () => {
+      if (!state.slugTouched) {
+        el("slug").value = slugify(el("arcade-name").value);
+        scheduleSlugCheck();
+      }
+    });
+    el("slug").addEventListener("input", () => {
+      state.slugTouched = el("slug").value.trim() !== "";
+      scheduleSlugCheck();
+    });
 
     el("refresh-projects-btn").addEventListener("click", loadProjects);
     el("toggle-manual-btn").addEventListener("click", () => setManualMode(!state.manualProject));
@@ -384,10 +544,9 @@
     el("logout-btn").addEventListener("click", logout);
     el("done-revoke-btn").addEventListener("click", logout);
 
-    el("copy-live-url").addEventListener("click", (e) => copyText(el("live-url-link").textContent, e.currentTarget));
-    el("copy-origin").addEventListener("click", (e) => copyText(el("origin-uri").textContent, e.currentTarget));
+    el("copy-player-url").addEventListener("click", (e) => copyText(el("player-url-link").textContent, e.currentTarget));
     el("copy-callback").addEventListener("click", (e) => copyText(el("callback-uri").textContent, e.currentTarget));
-    el("copy-agent-cmd").addEventListener("click", (e) => copyText(el("agent-cmd").textContent, e.currentTarget));
+    el("copy-daemon-cmd").addEventListener("click", (e) => copyText(el("daemon-cmd").textContent, e.currentTarget));
 
     const dropzone = el("dropzone");
     const fileInput = el("json-file-input");
@@ -415,11 +574,12 @@
     const res = await fetch("/api/me");
     const me = await res.json();
 
+    state.cfg.users_base_url = me.users_base_url || state.cfg.users_base_url;
+    state.cfg.admin_base_url = me.admin_base_url || state.cfg.admin_base_url;
+    if (typeof me.single_host === "boolean") state.cfg.single_host = me.single_host;
+
     if (me.version) {
-      el("footer-version").textContent = `piu-yt-uploader installer ${me.version}`;
-    }
-    if (me.github_repo) {
-      el("footer-repo").href = `https://github.com/${me.github_repo}`;
+      el("footer-version").textContent = `Stream Cab Hub ${me.version}`;
     }
     if (me.default_region) {
       const regionSel = el("region");
@@ -429,7 +589,7 @@
     }
 
     if (!me.oauth_configured) {
-      show("installer-oauth-pending", true);
+      show("hub-oauth-pending", true);
       show("signin-btn", false);
     }
 
@@ -458,5 +618,5 @@
     }
   }
 
-  init().catch((err) => showError(`Failed to initialize installer: ${err.message}`));
+  init().catch((err) => showError(`Failed to initialize deploy wizard: ${err.message}`));
 })();

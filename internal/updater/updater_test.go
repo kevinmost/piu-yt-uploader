@@ -14,13 +14,13 @@ import (
 )
 
 func TestCheckAndUpdateVerifiesChecksumAndSwapsBinary(t *testing.T) {
-	asset, err := releaseAssetName("piu-yt-agent", runtime.GOOS, runtime.GOARCH)
+	asset, err := releaseAssetName("stream-cab-daemon", runtime.GOOS, runtime.GOARCH)
 	if err != nil {
 		t.Skip(err.Error())
 	}
 
 	dir := t.TempDir()
-	exePath := filepath.Join(dir, "piu-yt-agent")
+	exePath := filepath.Join(dir, "stream-cab-daemon")
 	if err := os.WriteFile(exePath, []byte("old-binary-v0.1.0"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -32,7 +32,7 @@ func TestCheckAndUpdateVerifiesChecksumAndSwapsBinary(t *testing.T) {
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/repos/kevinmost/piu-yt-uploader/releases/latest":
+		case "/repos/kevinmost/stream-cab/releases/latest":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"tag_name": "v0.2.0",
 				"assets": []map[string]any{
@@ -51,7 +51,7 @@ func TestCheckAndUpdateVerifiesChecksumAndSwapsBinary(t *testing.T) {
 	defer srv.Close()
 
 	u := &Updater{
-		Repo:           "kevinmost/piu-yt-uploader",
+		Repo:           "kevinmost/stream-cab",
 		CurrentVersion: "v0.1.0",
 		ExecutablePath: exePath,
 		APIBaseURL:     srv.URL,
@@ -76,13 +76,13 @@ func TestCheckAndUpdateVerifiesChecksumAndSwapsBinary(t *testing.T) {
 }
 
 func TestCheckAndUpdateRejectsBadChecksum(t *testing.T) {
-	asset, err := releaseAssetName("piu-yt-agent", runtime.GOOS, runtime.GOARCH)
+	asset, err := releaseAssetName("stream-cab-daemon", runtime.GOOS, runtime.GOARCH)
 	if err != nil {
 		t.Skip(err.Error())
 	}
 
 	dir := t.TempDir()
-	exePath := filepath.Join(dir, "piu-yt-agent")
+	exePath := filepath.Join(dir, "stream-cab-daemon")
 	if err := os.WriteFile(exePath, []byte("orig"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +90,7 @@ func TestCheckAndUpdateRejectsBadChecksum(t *testing.T) {
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/repos/kevinmost/piu-yt-uploader/releases/latest":
+		case "/repos/kevinmost/stream-cab/releases/latest":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"tag_name": "v0.2.0",
 				"assets": []map[string]any{
@@ -107,7 +107,7 @@ func TestCheckAndUpdateRejectsBadChecksum(t *testing.T) {
 	defer srv.Close()
 
 	u := &Updater{
-		Repo:           "kevinmost/piu-yt-uploader",
+		Repo:           "kevinmost/stream-cab",
 		CurrentVersion: "v0.1.0",
 		ExecutablePath: exePath,
 		APIBaseURL:     srv.URL,
@@ -139,13 +139,13 @@ func TestIsValidTag(t *testing.T) {
 }
 
 func TestUpdateToTagUpgradeRollbackNoopAndInvalid(t *testing.T) {
-	asset, err := releaseAssetName("piu-yt-agent", runtime.GOOS, runtime.GOARCH)
+	asset, err := releaseAssetName("stream-cab-daemon", runtime.GOOS, runtime.GOARCH)
 	if err != nil {
 		t.Skip(err.Error())
 	}
 
 	dir := t.TempDir()
-	exePath := filepath.Join(dir, "piu-yt-agent")
+	exePath := filepath.Join(dir, "stream-cab-daemon")
 	if err := os.WriteFile(exePath, []byte("bin-v0.2.0"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -163,9 +163,9 @@ func TestUpdateToTagUpgradeRollbackNoopAndInvalid(t *testing.T) {
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits++
 		switch r.URL.Path {
-		case "/repos/kevinmost/piu-yt-uploader/releases/latest":
+		case "/repos/kevinmost/stream-cab/releases/latest":
 			_ = json.NewEncoder(w).Encode(map[string]any{"tag_name": "v0.3.0"})
-		case "/repos/kevinmost/piu-yt-uploader/releases/tags/v0.3.0":
+		case "/repos/kevinmost/stream-cab/releases/tags/v0.3.0":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"tag_name": "v0.3.0",
 				"assets": []map[string]any{
@@ -173,7 +173,7 @@ func TestUpdateToTagUpgradeRollbackNoopAndInvalid(t *testing.T) {
 					{"name": "checksums.txt", "browser_download_url": srv.URL + "/dl/v3/checksums.txt"},
 				},
 			})
-		case "/repos/kevinmost/piu-yt-uploader/releases/tags/v0.2.0":
+		case "/repos/kevinmost/stream-cab/releases/tags/v0.2.0":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"tag_name": "v0.2.0",
 				"assets": []map[string]any{
@@ -196,9 +196,9 @@ func TestUpdateToTagUpgradeRollbackNoopAndInvalid(t *testing.T) {
 	defer srv.Close()
 
 	u := &Updater{
-		Repo:           "kevinmost/piu-yt-uploader",
+		Repo:           "kevinmost/stream-cab",
 		CurrentVersion: "v0.2.0",
-		AssetPrefix:    "piu-yt-agent",
+		AssetPrefix:    "stream-cab-daemon",
 		ExecutablePath: exePath,
 		APIBaseURL:     srv.URL,
 		HTTPClient:     srv.Client(),

@@ -1,4 +1,7 @@
 (() => {
+  const brandTitle = document.getElementById("brand-title");
+  const brandSubtitle = document.getElementById("brand-subtitle");
+  const hubNavLink = document.getElementById("hub-nav-link");
   const alertBanner = document.getElementById("alert-banner");
   const signedOutView = document.getElementById("signed-out-view");
   const oauthPendingNotice = document.getElementById("oauth-pending-notice");
@@ -7,11 +10,16 @@
   const userAvatar = document.getElementById("user-avatar");
   const userName = document.getElementById("user-name");
   const userEmail = document.getElementById("user-email");
+  const manageCabsLink = document.getElementById("manage-cabs-link");
   const adminToggleBtn = document.getElementById("admin-toggle-btn");
   const logoutBtn = document.getElementById("logout-btn");
   const reconnectCard = document.getElementById("reconnect-card");
+  const reconnectBtn = document.getElementById("reconnect-btn");
   const noAccessView = document.getElementById("no-access-view");
   const noAccessEmail = document.getElementById("no-access-email");
+  const adminDeniedCard = document.getElementById("admin-denied-card");
+  const adminDeniedEmail = document.getElementById("admin-denied-email");
+  const adminDeniedPlayerLink = document.getElementById("admin-denied-player-link");
   const playerView = document.getElementById("player-view");
   const cabSelect = document.getElementById("cab-select");
   const cabStatusPill = document.getElementById("cab-status-pill");
@@ -30,6 +38,10 @@
   const adminView = document.getElementById("admin-view");
   const adminRefreshBtn = document.getElementById("admin-refresh-btn");
   const adminLastUpdated = document.getElementById("admin-last-updated");
+  const playerLinkCard = document.getElementById("player-link-card");
+  const playerLinkCopyBtn = document.getElementById("player-link-copy-btn");
+  const playerLinkURL = document.getElementById("player-link-url");
+  const playerLinkFallback = document.getElementById("player-link-fallback");
   const serverVersionMeta = document.getElementById("server-version-meta");
   const checkUpdatesBtn = document.getElementById("check-updates-btn");
   const updateServerBtn = document.getElementById("update-server-btn");
@@ -43,6 +55,184 @@
   const createCabBtn = document.getElementById("create-cab-btn");
   const adminCabsList = document.getElementById("admin-cabs-list");
   const adminUsersList = document.getElementById("admin-users-list");
+
+  function trimTrailingSlash(url) {
+    return String(url || "").trim().replace(/\/+$/, "");
+  }
+
+  function parseHubConfig() {
+    const meta = document.querySelector('meta[name="stream-cab-hub"]');
+    if (!meta) return null;
+    const raw = meta.getAttribute("content") || "";
+    if (!raw.trim()) return null;
+    try {
+      const cfg = JSON.parse(raw);
+      const apiBase = trimTrailingSlash(cfg.api_base);
+      if (!apiBase) return null;
+      return {
+        apiBase,
+        arcadeSlug: String(cfg.arcade_slug || "").trim(),
+        arcadeName: String(cfg.arcade_name || "").trim(),
+        mode: cfg.mode === "admin" ? "admin" : "player",
+        usersBaseURL: trimTrailingSlash(cfg.users_base_url),
+        adminBaseURL: trimTrailingSlash(cfg.admin_base_url),
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  const hub = parseHubConfig();
+  const isFederated = Boolean(hub && hub.apiBase);
+  const apiBase = isFederated ? hub.apiBase : "";
+  const tokenStorageKey = isFederated ? "stream_cab_token::" + apiBase : "";
+  const selectedCabStorageKey = isFederated ? "stream_cab_selected_cab::" + apiBase : "stream_cab_selected_cab";
+
+  function getStoredToken() {
+    if (!isFederated) return "";
+    try { return window.localStorage.getItem(tokenStorageKey) || ""; } catch (_) { return ""; }
+  }
+
+  function setStoredToken(tok) {
+    if (!isFederated) return;
+    try {
+      if (tok) window.localStorage.setItem(tokenStorageKey, tok);
+      else window.localStorage.removeItem(tokenStorageKey);
+    } catch (_) {}
+  }
+
+  function loginURL() {
+    if (!isFederated) return "/auth/google/login";
+    const returnTo = window.location.origin + window.location.pathname;
+    return apiBase + "/auth/google/login?return_to=" + encodeURIComponent(returnTo);
+  }
+
+  function playerArcadeURL() {
+    if (!isFederated || !hub.usersBaseURL || !hub.arcadeSlug) return "";
+    return hub.usersBaseURL + "/" + encodeURIComponent(hub.arcadeSlug);
+  }
+
+  function adminArcadeURL() {
+    if (!isFederated || !hub.adminBaseURL || !hub.arcadeSlug) return "";
+    if (hub.usersBaseURL && hub.adminBaseURL === hub.usersBaseURL) {
+      return hub.adminBaseURL + "/admin/" + encodeURIComponent(hub.arcadeSlug);
+    }
+    return hub.adminBaseURL + "/" + encodeURIComponent(hub.arcadeSlug);
+  }
+
+  function mediaURL(signedOrRelative, fallbackPath) {
+    const target = signedOrRelative || fallbackPath || "";
+    if (!target) return "";
+    if (/^https?:\/\//i.test(target)) return target;
+    return apiBase + target;
+  }
+
+  function apiFetch(path, opts = {}) {
+    const url = /^https?:\/\//i.test(path) ? path : apiBase + path;
+    const headers = new Headers(opts.headers || {});
+    if (isFederated) {
+      const tok = getStoredToken();
+      if (tok && !headers.has("Authorization")) {
+        headers.set("Authorization", "Bearer " + tok);
+      }
+      return fetch(url, { ...opts, headers, credentials: "omit" });
+    }
+    return fetch(url, { ...opts, headers, credentials: "same-origin" });
+  }
+
+  function persistRecentArcade() {
+    if (!isFederated) return;
+    const key = hub.mode === "admin" ? "stream_cab_recent_admin" : "stream_cab_recent_player";
+    try {
+      const raw = window.localStorage.getItem(key);
+      const list = raw ? JSON.parse(raw) : [];
+      const arr = Array.isArray(list) ? list : [];
+      const entry = {
+        slug: hub.arcadeSlug,
+        name: hub.arcadeName || hub.arcadeSlug || "Arcade",
+        api_base: apiBase,
+        lastVisited: new Date().toISOString(),
+      };
+      const filtered = arr.filter((item) => {
+        if (!item || typeof item !== "object") return false;
+        if (entry.slug && item.slug === entry.slug) return false;
+        if (!entry.slug && item.api_base === entry.api_base) return false;
+        return true;
+      });
+      filtered.unshift(entry);
+      window.localStorage.setItem(key, JSON.stringify(filtered.slice(0, 12)));
+    } catch (_) {}
+  }
+
+  function applyHubChrome() {
+    const authHref = loginURL();
+    googleSigninBtn.href = authHref;
+    if (reconnectBtn) reconnectBtn.href = authHref;
+
+    if (!isFederated) return;
+
+    const displayName = hub.arcadeName || hub.arcadeSlug || "Stream Cab";
+    if (brandTitle) brandTitle.textContent = displayName;
+    if (brandSubtitle) {
+      brandSubtitle.textContent =
+        hub.mode === "admin" ? "Stream Cab · Admin Console" : "Stream Cab · Preview & upload replays";
+    }
+    document.title = displayName + (hub.mode === "admin" ? " Admin — Stream Cab" : " — Stream Cab");
+
+    if (hubNavLink) {
+      hubNavLink.href = "/";
+      hubNavLink.textContent = hub.mode === "admin" ? "← All Arcades" : "Switch Arcade";
+      hubNavLink.classList.remove("hidden");
+    }
+
+    if (hub.mode === "player" && manageCabsLink) {
+      const admURL = adminArcadeURL();
+      if (admURL) manageCabsLink.href = admURL;
+    }
+
+    if (hub.mode === "admin") {
+      const pURL = playerArcadeURL();
+      if (adminDeniedPlayerLink) adminDeniedPlayerLink.href = pURL || apiBase || "/";
+      if (playerLinkCard) {
+        const shownURL = pURL || apiBase;
+        playerLinkURL.href = shownURL;
+        playerLinkURL.textContent = shownURL;
+        playerLinkFallback.textContent = pURL ? "Direct backend fallback: " + apiBase : "";
+        playerLinkCard.classList.remove("hidden");
+      }
+    }
+
+    persistRecentArcade();
+  }
+
+  async function consumeAuthCodeHash() {
+    if (!isFederated) return;
+    const hash = window.location.hash || "";
+    if (!hash || !hash.includes("auth_code=")) return;
+    const params = new URLSearchParams(hash.slice(1));
+    const code = params.get("auth_code");
+    if (!code) return;
+
+    // Immediately strip auth_code from URL bar / history before exchanging.
+    window.history.replaceState({}, "", window.location.pathname + window.location.search);
+
+    try {
+      const resp = await fetch(apiBase + "/api/auth/exchange", {
+        method: "POST",
+        credentials: "omit",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.session_token) {
+        showAlert(data.error || "Could not complete sign-in. Please try again.");
+        return;
+      }
+      setStoredToken(data.session_token);
+    } catch (err) {
+      showAlert("Network error completing sign-in: " + err.message);
+    }
+  }
 
   const state = {
     user: null,
@@ -58,7 +248,7 @@
     adminCabCards: new Map(),
     adminUsersKey: "",
     serverVersion: "",
-    desiredAgentVersion: "",
+    desiredDaemonVersion: "",
     latestVersion: "",
     canSelfUpdate: false,
     versionChecked: false,
@@ -85,7 +275,9 @@
       exchange_failed: "Could not complete Google sign-in. Check the server OAuth config.",
     };
     showAlert(messages[err] || "Sign-in failed (" + err + "). Please try again.");
-    window.history.replaceState({}, "", "/");
+    params.delete("auth_error");
+    const qs = params.toString();
+    window.history.replaceState({}, "", window.location.pathname + (qs ? "?" + qs : "") + window.location.hash);
   }
 
   function formatBytes(n) {
@@ -156,7 +348,7 @@
         triggerSub.textContent = "Waiting for OBS + 5-min time-lapse generation";
       } else if (!cab.online || !cab.obs_connected || !cab.replay_buffer_active) {
         triggerLabel.textContent = "Save Replay Now";
-        triggerSub.textContent = "Waiting for cab agent & OBS Replay Buffer";
+        triggerSub.textContent = "Waiting for cab daemon & OBS Replay Buffer";
       } else {
         triggerLabel.textContent = "Save Replay Now";
         triggerSub.textContent = "Triggers OBS Replay Buffer on " + cab.name;
@@ -192,9 +384,15 @@
     video.autoplay = true;
     video.preload = "auto";
     if (replay.has_thumb) {
-      video.poster = "/api/cabs/" + encodeURIComponent(cabID) + "/replays/" + encodeURIComponent(replay.id) + "/thumb";
+      video.poster = mediaURL(
+        replay.thumb_url,
+        "/api/cabs/" + encodeURIComponent(cabID) + "/replays/" + encodeURIComponent(replay.id) + "/thumb"
+      );
     }
-    video.src = "/api/cabs/" + encodeURIComponent(cabID) + "/replays/" + encodeURIComponent(replay.id) + "/timelapse";
+    video.src = mediaURL(
+      replay.timelapse_url,
+      "/api/cabs/" + encodeURIComponent(cabID) + "/replays/" + encodeURIComponent(replay.id) + "/timelapse"
+    );
     mediaWrap.appendChild(video);
   }
 
@@ -223,7 +421,10 @@
         img.className = "replay-thumb";
         img.loading = "lazy";
         img.alt = "Replay thumbnail";
-        img.src = "/api/cabs/" + encodeURIComponent(cab.id) + "/replays/" + encodeURIComponent(replay.id) + "/thumb";
+        img.src = mediaURL(
+          replay.thumb_url,
+          "/api/cabs/" + encodeURIComponent(cab.id) + "/replays/" + encodeURIComponent(replay.id) + "/thumb"
+        );
         mediaWrap.appendChild(img);
       } else {
         const ph = document.createElement("div");
@@ -416,7 +617,7 @@
         if (job.error_code === "reauth_required" || job.error_code === "authError" || job.error_code === "forbidden") {
           const reconnect = document.createElement("a");
           reconnect.className = "btn btn-primary";
-          reconnect.href = "/auth/google/login";
+          reconnect.href = loginURL();
           reconnect.textContent = "Reconnect Google";
           actions.appendChild(reconnect);
         }
@@ -452,7 +653,7 @@
 
   async function refreshMeQuietly() {
     try {
-      const resp = await fetch("/api/me", { credentials: "same-origin" });
+      const resp = await apiFetch("/api/me");
       if (!resp.ok) return;
       const data = await resp.json();
       if (!data.authenticated) return;
@@ -487,7 +688,7 @@
     if (!cab) return;
     refreshBtn.disabled = true;
     try {
-      const resp = await fetch("/api/cabs/" + encodeURIComponent(cab.id) + "/replays", { credentials: "same-origin" });
+      const resp = await apiFetch("/api/cabs/" + encodeURIComponent(cab.id) + "/replays");
       if (!resp.ok) return;
       const data = await resp.json();
       if (data.cab) {
@@ -504,11 +705,14 @@
 
   async function loadInitialState() {
     try {
-      const resp = await fetch("/api/me", { credentials: "same-origin" });
+      const resp = await apiFetch("/api/me");
       if (!resp.ok) throw new Error("HTTP " + resp.status);
       const data = await resp.json();
 
       if (!data.authenticated) {
+        if (isFederated && getStoredToken()) {
+          setStoredToken("");
+        }
         signedInView.classList.add("hidden");
         signedOutView.classList.remove("hidden");
         const configured = data.oauth_configured !== false;
@@ -530,17 +734,42 @@
         userAvatar.classList.add("hidden");
       }
       reconnectCard.classList.toggle("hidden", !state.user.needs_reconnect);
-      adminToggleBtn.classList.toggle("hidden", !state.user.is_admin);
+
+      if (isFederated) {
+        adminToggleBtn.classList.add("hidden");
+        if (hub.mode === "player" && manageCabsLink) {
+          manageCabsLink.classList.toggle("hidden", !state.user.is_admin || !adminArcadeURL());
+        }
+      } else {
+        adminToggleBtn.classList.toggle("hidden", !state.user.is_admin);
+        if (manageCabsLink) manageCabsLink.classList.add("hidden");
+      }
 
       state.cabs = data.cabs || [];
       state.jobs.clear();
       for (const j of data.jobs || []) state.jobs.set(j.id, j);
 
+      if (isFederated && hub.mode === "admin") {
+        playerView.classList.add("hidden");
+        noAccessView.classList.add("hidden");
+        if (state.user.is_admin) {
+          if (adminDeniedCard) adminDeniedCard.classList.add("hidden");
+          setAdminMode(true);
+        } else {
+          adminView.classList.add("hidden");
+          if (adminDeniedEmail) adminDeniedEmail.textContent = state.user.email || "";
+          if (adminDeniedCard) adminDeniedCard.classList.remove("hidden");
+        }
+        return;
+      }
+
+      if (adminDeniedCard) adminDeniedCard.classList.add("hidden");
+
       if (state.cabs.length === 0) {
         playerView.classList.add("hidden");
         noAccessEmail.textContent = state.user.email || "";
         noAccessView.classList.remove("hidden");
-        if (state.user.is_admin) {
+        if (!isFederated && state.user.is_admin) {
           setAdminMode(true);
         }
         return;
@@ -549,7 +778,7 @@
       noAccessView.classList.add("hidden");
       playerView.classList.remove("hidden");
 
-      const savedCab = window.localStorage.getItem("piu_selected_cab");
+      const savedCab = window.localStorage.getItem(selectedCabStorageKey);
       if (savedCab && state.cabs.some((c) => c.id === savedCab)) {
         state.selectedCabID = savedCab;
       } else {
@@ -579,9 +808,9 @@
     state.uploadingReplayIDs.add(replayID);
     renderReplays();
     try {
-      const resp = await fetch(
+      const resp = await apiFetch(
         "/api/cabs/" + encodeURIComponent(cabID) + "/replays/" + encodeURIComponent(replayID) + "/upload",
-        { method: "POST", credentials: "same-origin" }
+        { method: "POST" }
       );
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
@@ -609,9 +838,8 @@
     state.triggerBusy = true;
     updateCabBarUI();
     try {
-      const resp = await fetch("/api/cabs/" + encodeURIComponent(cab.id) + "/trigger-save", {
+      const resp = await apiFetch("/api/cabs/" + encodeURIComponent(cab.id) + "/trigger-save", {
         method: "POST",
-        credentials: "same-origin",
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
@@ -630,7 +858,7 @@
       const deadline = Date.now() + 65000;
       while (Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 2000));
-        const cResp = await fetch("/api/commands/" + encodeURIComponent(cmdID), { credentials: "same-origin" });
+        const cResp = await apiFetch("/api/commands/" + encodeURIComponent(cmdID));
         if (!cResp.ok) break;
         const cData = await cResp.json();
         const st = cData.command && cData.command.status;
@@ -656,9 +884,8 @@
     btn.disabled = true;
     btn.textContent = "Retrying…";
     try {
-      const resp = await fetch("/api/jobs/" + encodeURIComponent(jobID) + "/retry", {
+      const resp = await apiFetch("/api/jobs/" + encodeURIComponent(jobID) + "/retry", {
         method: "POST",
-        credentials: "same-origin",
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
@@ -736,15 +963,15 @@
     // 1. Daemon status badge (highlights lockstep version sync if server is tagged and cab differs)
     if (cab.online) {
       const seen = formatSeenAgo(cab.last_seen_at) || "0s ago";
-      const desired = state.desiredAgentVersion || "";
-      const agentVer = cab.agent_version || "";
-      if (desired && agentVer !== desired) {
-        const shownVer = agentVer || "unknown";
+      const desired = state.desiredDaemonVersion || "";
+      const daemonVer = cab.daemon_version || "";
+      if (desired && daemonVer !== desired) {
+        const shownVer = daemonVer || "unknown";
         entry.healthBarEl.appendChild(
-          createHealthBadge("warn", "Agent " + shownVer + " → syncing to " + desired + " (" + seen + ")")
+          createHealthBadge("warn", "Daemon " + shownVer + " → syncing to " + desired + " (" + seen + ")")
         );
       } else {
-        const ver = agentVer ? " · " + agentVer : "";
+        const ver = daemonVer ? " · " + daemonVer : "";
         entry.healthBarEl.appendChild(
           createHealthBadge("ok", "Daemon Online (seen " + seen + ver + ")")
         );
@@ -810,9 +1037,8 @@
     setAdminTestResult(entry, "pending", "Sending save_replay to daemon…");
 
     try {
-      const resp = await fetch("/api/cabs/" + encodeURIComponent(entry.cab.id) + "/trigger-save", {
+      const resp = await apiFetch("/api/cabs/" + encodeURIComponent(entry.cab.id) + "/trigger-save", {
         method: "POST",
-        credentials: "same-origin",
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
@@ -829,7 +1055,7 @@
       let finished = false;
       while (Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 1500));
-        const cResp = await fetch("/api/commands/" + encodeURIComponent(cmdID), { credentials: "same-origin" });
+        const cResp = await apiFetch("/api/commands/" + encodeURIComponent(cmdID));
         if (!cResp.ok) {
           setAdminTestResult(entry, "err", "✗ Failed: Could not check command status (HTTP " + cResp.status + ")");
           finished = true;
@@ -962,9 +1188,8 @@
       saveBtn.textContent = "Saving…";
       const parseLines = (s) => s.split(/[\r\n,]+/).map((x) => x.trim()).filter(Boolean);
       try {
-        const uResp = await fetch("/api/admin/cabs/" + encodeURIComponent(cab.id), {
+        const uResp = await apiFetch("/api/admin/cabs/" + encodeURIComponent(cab.id), {
           method: "PUT",
-          credentials: "same-origin",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             name: nameInput.value,
@@ -1003,10 +1228,9 @@
     rotBtn.className = "btn btn-secondary btn-sm";
     rotBtn.textContent = "Rotate Cab Token";
     rotBtn.addEventListener("click", async () => {
-      if (!window.confirm("Rotate agent token for " + cab.id + "? The existing cab PC will disconnect until updated.")) return;
-      const rResp = await fetch("/api/admin/cabs/" + encodeURIComponent(cab.id) + "/rotate-token", {
+      if (!window.confirm("Rotate daemon token for " + cab.id + "? The existing cab PC will disconnect until updated.")) return;
+      const rResp = await apiFetch("/api/admin/cabs/" + encodeURIComponent(cab.id) + "/rotate-token", {
         method: "POST",
-        credentials: "same-origin",
       });
       const rData = await rResp.json().catch(() => ({}));
       if (rResp.ok && rData.cab_token) {
@@ -1026,16 +1250,15 @@
       delBtn.textContent = "Delete Cab";
       delBtn.addEventListener("click", async () => {
         const displayName = entry.cab.name || cab.id;
-        if (!window.confirm("Permanently delete cab \"" + displayName + "\" (" + cab.id + ")? Its synced replay metadata will be removed and its agent token will stop working.")) {
+        if (!window.confirm("Permanently delete cab \"" + displayName + "\" (" + cab.id + ")? Its synced replay metadata will be removed and its daemon token will stop working.")) {
           return;
         }
         showAlert("");
         delBtn.disabled = true;
         delBtn.textContent = "Deleting…";
         try {
-          const dResp = await fetch("/api/admin/cabs/" + encodeURIComponent(cab.id), {
+          const dResp = await apiFetch("/api/admin/cabs/" + encodeURIComponent(cab.id), {
             method: "DELETE",
-            credentials: "same-origin",
           });
           const dData = await dResp.json().catch(() => ({}));
           if (!dResp.ok) {
@@ -1171,14 +1394,14 @@
       adminRefreshBtn.textContent = "Refreshing…";
     }
     try {
-      const resp = await fetch("/api/admin/overview", { credentials: "same-origin" });
+      const resp = await apiFetch("/api/admin/overview");
       if (!resp.ok) throw new Error("HTTP " + resp.status);
       const data = await resp.json();
 
       createCabCard.classList.toggle("hidden", !data.is_global_admin);
 
       if (typeof data.server_version === "string") state.serverVersion = data.server_version;
-      if (typeof data.desired_agent_version === "string") state.desiredAgentVersion = data.desired_agent_version;
+      if (typeof data.desired_daemon_version === "string") state.desiredDaemonVersion = data.desired_daemon_version;
       state.canSelfUpdate = Boolean(data.can_self_update);
       renderServerVersionCard();
       if (!state.versionChecked) {
@@ -1219,7 +1442,7 @@
       if (cabs.length === 0 && !adminCabsList.querySelector(".admin-cabs-empty")) {
         const empty = document.createElement("div");
         empty.className = "card empty-card admin-cabs-empty";
-        empty.textContent = "No cabs configured yet. Create your first cab above to generate an agent token.";
+        empty.textContent = "No cabs configured yet. Create your first cab above to generate a daemon token.";
         adminCabsList.appendChild(empty);
       }
 
@@ -1261,8 +1484,8 @@
         parts.push("latest release: " + latest);
       }
     }
-    if (state.desiredAgentVersion) {
-      parts.push("agents sync to " + state.desiredAgentVersion);
+    if (state.desiredDaemonVersion) {
+      parts.push("daemons sync to " + state.desiredDaemonVersion);
     }
     serverVersionMeta.textContent = parts.join(" · ");
 
@@ -1279,14 +1502,14 @@
     if (force) setServerUpdateStatus("", "");
     try {
       const url = force ? "/api/admin/version?force=1" : "/api/admin/version";
-      const resp = await fetch(url, { credentials: "same-origin" });
+      const resp = await apiFetch(url);
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
         if (force) setServerUpdateStatus("err", "✗ Could not check updates: " + (data.error || "HTTP " + resp.status));
         return;
       }
       if (typeof data.server_version === "string") state.serverVersion = data.server_version;
-      if (typeof data.desired_agent_version === "string") state.desiredAgentVersion = data.desired_agent_version;
+      if (typeof data.desired_daemon_version === "string") state.desiredDaemonVersion = data.desired_daemon_version;
       if (typeof data.latest_version === "string") state.latestVersion = data.latest_version;
       state.canSelfUpdate = Boolean(data.can_self_update);
       renderServerVersionCard();
@@ -1310,16 +1533,15 @@
   async function triggerServerUpdate() {
     const target = state.latestVersion;
     if (!target) return;
-    if (!window.confirm("Update Cloud Run server from " + (state.serverVersion || "current") + " to " + target + "? Connected cab agents will automatically sync to " + target + " after the new revision is live.")) {
+    if (!window.confirm("Update Cloud Run server from " + (state.serverVersion || "current") + " to " + target + "? Connected cab daemons will automatically sync to " + target + " after the new revision is live.")) {
       return;
     }
     updateServerBtn.disabled = true;
     updateServerBtn.textContent = "Updating…";
     setServerUpdateStatus("pending", "Rolling Cloud Run to " + target + "…");
     try {
-      const resp = await fetch("/api/admin/server-update", {
+      const resp = await apiFetch("/api/admin/server-update", {
         method: "POST",
-        credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ tag: target }),
       });
@@ -1332,7 +1554,7 @@
         setServerUpdateStatus("ok", "✓ Already running " + (data.to_version || target) + ".");
         return;
       }
-      setServerUpdateStatus("ok", "✓ Rollout started for " + data.to_version + ". Refresh in ~30 seconds; cab agents will sync automatically once it is live.");
+      setServerUpdateStatus("ok", "✓ Rollout started for " + data.to_version + ". Refresh in ~30 seconds; cab daemons will sync automatically once it is live.");
     } catch (err) {
       setServerUpdateStatus("err", "✗ Network error: " + err.message);
     } finally {
@@ -1354,14 +1576,13 @@
     const id = newCabID.value.trim().toLowerCase();
     const name = newCabName.value.trim();
     if (!id) {
-      showAlert("Enter a Cab ID (e.g. club-cab-1).");
+      showAlert("Enter a Cab ID (e.g. main-cab-1).");
       return;
     }
     createCabBtn.disabled = true;
     try {
-      const resp = await fetch("/api/admin/cabs", {
+      const resp = await apiFetch("/api/admin/cabs", {
         method: "POST",
-        credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id, name }),
       });
@@ -1386,9 +1607,17 @@
     setTimeout(() => { tokenCopyBtn.textContent = "Copy Token"; }, 1500);
   });
 
+  if (playerLinkCopyBtn && playerLinkURL) {
+    playerLinkCopyBtn.addEventListener("click", async () => {
+      await copyText(playerLinkURL.textContent || "");
+      playerLinkCopyBtn.textContent = "Copied ✓";
+      setTimeout(() => { playerLinkCopyBtn.textContent = "Copy Link"; }, 1500);
+    });
+  }
+
   cabSelect.addEventListener("change", () => {
     state.selectedCabID = cabSelect.value;
-    window.localStorage.setItem("piu_selected_cab", state.selectedCabID);
+    window.localStorage.setItem(selectedCabStorageKey, state.selectedCabID);
     updateCabBarUI();
     loadReplaysForSelectedCab();
   });
@@ -1398,10 +1627,17 @@
   triggerBtn.addEventListener("click", triggerSaveReplay);
   logoutBtn.addEventListener("click", async () => {
     stopAdminPolling();
-    try { await fetch("/auth/logout", { method: "POST", credentials: "same-origin" }); }
-    finally { window.location.reload(); }
+    try { await apiFetch("/auth/logout", { method: "POST" }); }
+    finally {
+      setStoredToken("");
+      window.location.reload();
+    }
   });
 
-  checkQueryAuthError();
-  loadInitialState();
+  (async () => {
+    applyHubChrome();
+    checkQueryAuthError();
+    await consumeAuthCodeHash();
+    await loadInitialState();
+  })();
 })();

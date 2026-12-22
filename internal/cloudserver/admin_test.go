@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kevinmost/piu-yt-uploader/internal/auth"
-	"github.com/kevinmost/piu-yt-uploader/internal/cloudstore"
-	"github.com/kevinmost/piu-yt-uploader/internal/crypto"
+	"github.com/kevinmost/stream-cab/internal/auth"
+	"github.com/kevinmost/stream-cab/internal/cloudstore"
+	"github.com/kevinmost/stream-cab/internal/crypto"
 )
 
 type adminTestHarness struct {
@@ -131,10 +131,10 @@ func (h *adminTestHarness) loginAs(code string) *http.Client {
 	return cl
 }
 
-func (h *adminTestHarness) agentHeartbeat(token string, body map[string]any) (*http.Response, map[string]any) {
+func (h *adminTestHarness) daemonHeartbeat(token string, body map[string]any) (*http.Response, map[string]any) {
 	h.t.Helper()
 	raw, _ := json.Marshal(body)
-	req, _ := http.NewRequest(http.MethodPost, h.server.URL+"/agent/v1/heartbeat", bytes.NewReader(raw))
+	req, _ := http.NewRequest(http.MethodPost, h.server.URL+"/daemon/v1/heartbeat", bytes.NewReader(raw))
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := h.server.Client().Do(req)
@@ -147,7 +147,7 @@ func (h *adminTestHarness) agentHeartbeat(token string, body map[string]any) (*h
 	return resp, parsed
 }
 
-func (h *adminTestHarness) agentUploadReplay(token, replayID string, recordedAt time.Time) {
+func (h *adminTestHarness) daemonUploadReplay(token, replayID string, recordedAt time.Time) {
 	h.t.Helper()
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
@@ -160,7 +160,7 @@ func (h *adminTestHarness) agentUploadReplay(token, replayID string, recordedAt 
 	_ = mw.WriteField("meta", string(metaJSON))
 	_ = mw.Close()
 
-	req, _ := http.NewRequest(http.MethodPost, h.server.URL+"/agent/v1/replays/"+replayID, &buf)
+	req, _ := http.NewRequest(http.MethodPost, h.server.URL+"/daemon/v1/replays/"+replayID, &buf)
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	resp, err := h.server.Client().Do(req)
@@ -229,15 +229,15 @@ func TestAdminOverviewLiveHealthAndActivityTouch(t *testing.T) {
 		t.Fatalf("expected can_delete=true for global admin")
 	}
 
-	// Agent sends heartbeat: because admin overview touched cab activity, next_poll_sec should be ActivePollSec (2).
-	hbResp, hbData := h.agentHeartbeat(created.CabToken, map[string]any{
+	// Daemon sends heartbeat: because admin overview touched cab activity, next_poll_sec should be ActivePollSec (2).
+	hbResp, hbData := h.daemonHeartbeat(created.CabToken, map[string]any{
 		"obs_connected":        true,
 		"replay_buffer_active": true,
 		"obs_version":          "30.2.3",
-		"agent_version":        "v0.4.0-test",
+		"daemon_version":       "v0.4.0-test",
 	})
 	if hbResp.StatusCode != http.StatusOK {
-		t.Fatalf("agent heartbeat status = %d, want 200", hbResp.StatusCode)
+		t.Fatalf("daemon heartbeat status = %d, want 200", hbResp.StatusCode)
 	}
 	if nextPoll, _ := hbData["next_poll_sec"].(float64); int(nextPoll) != 2 {
 		t.Fatalf("next_poll_sec = %v, want 2 (ActivePollSec after admin overview activity touch)", hbData["next_poll_sec"])
@@ -245,9 +245,9 @@ func TestAdminOverviewLiveHealthAndActivityTouch(t *testing.T) {
 
 	// Sync 2 recent replays and 1 expired replay (72h old, outside 48h ReplayMaxAge).
 	now := time.Now().UTC()
-	h.agentUploadReplay(created.CabToken, "replay-recent-1", now.Add(-10*time.Minute))
-	h.agentUploadReplay(created.CabToken, "replay-recent-2", now.Add(-2*time.Hour))
-	h.agentUploadReplay(created.CabToken, "replay-old-1", now.Add(-72*time.Hour))
+	h.daemonUploadReplay(created.CabToken, "replay-recent-1", now.Add(-10*time.Minute))
+	h.daemonUploadReplay(created.CabToken, "replay-recent-2", now.Add(-2*time.Hour))
+	h.daemonUploadReplay(created.CabToken, "replay-old-1", now.Add(-72*time.Hour))
 
 	// Global admin overview should reflect live health & 2 recent replays.
 	code, ovAfter := h.getOverview(globalClient)
@@ -258,8 +258,8 @@ func TestAdminOverviewLiveHealthAndActivityTouch(t *testing.T) {
 	if !c.Online || !c.OBSConnected || !c.ReplayBufferActive {
 		t.Fatalf("expected online+obs+replay active, got %+v", c)
 	}
-	if c.OBSVersion != "30.2.3" || c.AgentVersion != "v0.4.0-test" {
-		t.Fatalf("versions mismatch: obs=%q agent=%q", c.OBSVersion, c.AgentVersion)
+	if c.OBSVersion != "30.2.3" || c.DaemonVersion != "v0.4.0-test" {
+		t.Fatalf("versions mismatch: obs=%q daemon=%q", c.OBSVersion, c.DaemonVersion)
 	}
 	if c.LastSeenAt.IsZero() {
 		t.Fatal("expected non-zero last_seen_at")
@@ -361,10 +361,10 @@ func TestAdminCabEditRotateTokenAndDelete(t *testing.T) {
 		t.Fatalf("expected distinct new cab token")
 	}
 
-	if oldHB, _ := h.agentHeartbeat(oldToken, map[string]any{}); oldHB.StatusCode != http.StatusUnauthorized {
+	if oldHB, _ := h.daemonHeartbeat(oldToken, map[string]any{}); oldHB.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("old token heartbeat status = %d, want 401", oldHB.StatusCode)
 	}
-	if newHB, _ := h.agentHeartbeat(rotated.CabToken, map[string]any{"obs_connected": true}); newHB.StatusCode != http.StatusOK {
+	if newHB, _ := h.daemonHeartbeat(rotated.CabToken, map[string]any{"obs_connected": true}); newHB.StatusCode != http.StatusOK {
 		t.Fatalf("new token heartbeat status = %d, want 200", newHB.StatusCode)
 	}
 
@@ -410,12 +410,12 @@ func TestAdminCabEditRotateTokenAndDelete(t *testing.T) {
 		t.Fatalf("DELETE payload = %v, want ok=true", delPayload)
 	}
 
-	// Deleted cab is gone from overview, rejects agent token, and returns 404 on second DELETE.
+	// Deleted cab is gone from overview, rejects daemon token, and returns 404 on second DELETE.
 	_, ovAfterDel := h.getOverview(globalClient)
 	if len(ovAfterDel.Cabs) != 0 {
 		t.Fatalf("expected 0 cabs after delete, got %d", len(ovAfterDel.Cabs))
 	}
-	if deadHB, _ := h.agentHeartbeat(rotated.CabToken, map[string]any{}); deadHB.StatusCode != http.StatusUnauthorized {
+	if deadHB, _ := h.daemonHeartbeat(rotated.CabToken, map[string]any{}); deadHB.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("deleted cab token heartbeat status = %d, want 401", deadHB.StatusCode)
 	}
 	delAgain, _ := http.NewRequest(http.MethodDelete, h.server.URL+"/api/admin/cabs/cab-manage", nil)
@@ -447,7 +447,7 @@ func (f *fakeCloudRunUpdater) UpdateToTag(_ context.Context, tag string) (string
 		return "", f.updateErr
 	}
 	f.updatedTag = tag
-	return "us-central1-docker.pkg.dev/proj/ghcr/kevinmost/piu-yt-uploader:" + tag, nil
+	return "us-central1-docker.pkg.dev/proj/ghcr/kevinmost/stream-cab:" + tag, nil
 }
 
 func newVersionTestServer(t *testing.T, serverVer string, fake *fakeCloudRunUpdater) *adminTestHarness {
@@ -474,7 +474,7 @@ func newVersionTestServer(t *testing.T, serverVer string, fake *fakeCloudRunUpda
 		GlobalAdmins:     []string{"global@example.com"},
 		SessionTTL:       24 * time.Hour,
 		ServerVersion:    serverVer,
-		ReleaseRepo:      "kevinmost/piu-yt-uploader",
+		ReleaseRepo:      "kevinmost/stream-cab",
 		AutoUpdateSecret: "cron-secret-xyz",
 		CloudRunUpdater:  fake,
 	})
@@ -497,7 +497,7 @@ func TestHeartbeatDesiredVersion(t *testing.T) {
 	_ = json.NewDecoder(resp.Body).Decode(&created)
 	_ = resp.Body.Close()
 
-	hbResp, hbData := hTagged.agentHeartbeat(created.CabToken, map[string]any{"agent_version": "v0.2.0"})
+	hbResp, hbData := hTagged.daemonHeartbeat(created.CabToken, map[string]any{"daemon_version": "v0.2.0"})
 	if hbResp.StatusCode != http.StatusOK {
 		t.Fatalf("heartbeat status = %d, want 200", hbResp.StatusCode)
 	}
@@ -518,7 +518,7 @@ func TestHeartbeatDesiredVersion(t *testing.T) {
 	_ = json.NewDecoder(resp2.Body).Decode(&created2)
 	_ = resp2.Body.Close()
 
-	_, hbDev := hDev.agentHeartbeat(created2.CabToken, map[string]any{"agent_version": "v0.2.0"})
+	_, hbDev := hDev.daemonHeartbeat(created2.CabToken, map[string]any{"daemon_version": "v0.2.0"})
 	if hbDev["desired_version"] != "" {
 		t.Fatalf("expected empty desired_version on dev server, got %v", hbDev["desired_version"])
 	}

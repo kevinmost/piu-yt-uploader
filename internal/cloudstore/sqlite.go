@@ -12,7 +12,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"github.com/kevinmost/piu-yt-uploader/internal/crypto"
+	"github.com/kevinmost/stream-cab/internal/crypto"
 )
 
 // SQLiteStore implements Store locally for zero-GCP development and unit/integration tests.
@@ -67,20 +67,20 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS cabs (
 	id TEXT PRIMARY KEY,
 	name TEXT NOT NULL,
-	agent_token_hash TEXT NOT NULL,
+	daemon_token_hash TEXT NOT NULL,
 	allowed_emails_json TEXT NOT NULL DEFAULT '[]',
 	trigger_emails_json TEXT NOT NULL DEFAULT '[]',
 	admin_emails_json TEXT NOT NULL DEFAULT '[]',
 	obs_connected INTEGER NOT NULL DEFAULT 0,
 	replay_buffer_active INTEGER NOT NULL DEFAULT 0,
 	obs_version TEXT NOT NULL DEFAULT '',
-	agent_version TEXT NOT NULL DEFAULT '',
+	daemon_version TEXT NOT NULL DEFAULT '',
 	last_seen_at INTEGER NOT NULL DEFAULT 0,
 	active_until INTEGER NOT NULL DEFAULT 0,
 	created_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL
 );
-CREATE UNIQUE INDEX IF NOT EXISTS idx_cabs_token_hash ON cabs(agent_token_hash);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_cabs_token_hash ON cabs(daemon_token_hash);
 
 CREATE TABLE IF NOT EXISTS replays (
 	cab_id TEXT NOT NULL REFERENCES cabs(id) ON DELETE CASCADE,
@@ -321,23 +321,23 @@ func (s *SQLiteStore) UpsertCab(ctx context.Context, c Cab) error {
 		activeUntil = c.ActiveUntil.UTC().Unix()
 	}
 	_, err := s.db.ExecContext(ctx, `
-INSERT INTO cabs (id, name, agent_token_hash, allowed_emails_json, trigger_emails_json, admin_emails_json,
-                  obs_connected, replay_buffer_active, obs_version, agent_version, last_seen_at, active_until, created_at, updated_at)
+INSERT INTO cabs (id, name, daemon_token_hash, allowed_emails_json, trigger_emails_json, admin_emails_json,
+                  obs_connected, replay_buffer_active, obs_version, daemon_version, last_seen_at, active_until, created_at, updated_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
-	name=excluded.name, agent_token_hash=excluded.agent_token_hash,
+	name=excluded.name, daemon_token_hash=excluded.daemon_token_hash,
 	allowed_emails_json=excluded.allowed_emails_json, trigger_emails_json=excluded.trigger_emails_json,
 	admin_emails_json=excluded.admin_emails_json, updated_at=excluded.updated_at
-`, c.ID, c.Name, c.AgentTokenHash, string(allowedJSON), string(triggerJSON), string(adminJSON),
-		boolToInt(c.OBSConnected), boolToInt(c.ReplayBufferActive), c.OBSVersion, c.AgentVersion,
+`, c.ID, c.Name, c.DaemonTokenHash, string(allowedJSON), string(triggerJSON), string(adminJSON),
+		boolToInt(c.OBSConnected), boolToInt(c.ReplayBufferActive), c.OBSVersion, c.DaemonVersion,
 		lastSeen, activeUntil, created, now)
 	return err
 }
 
 func (s *SQLiteStore) GetCab(ctx context.Context, cabID string) (Cab, error) {
 	return scanSQLiteCab(s.db.QueryRowContext(ctx, `
-SELECT id, name, agent_token_hash, allowed_emails_json, trigger_emails_json, admin_emails_json,
-       obs_connected, replay_buffer_active, obs_version, agent_version, last_seen_at, active_until, created_at, updated_at
+SELECT id, name, daemon_token_hash, allowed_emails_json, trigger_emails_json, admin_emails_json,
+       obs_connected, replay_buffer_active, obs_version, daemon_version, last_seen_at, active_until, created_at, updated_at
 FROM cabs WHERE id = ?`, cabID))
 }
 
@@ -346,15 +346,15 @@ func (s *SQLiteStore) GetCabByTokenHash(ctx context.Context, tokenHash string) (
 		return Cab{}, ErrNotFound
 	}
 	return scanSQLiteCab(s.db.QueryRowContext(ctx, `
-SELECT id, name, agent_token_hash, allowed_emails_json, trigger_emails_json, admin_emails_json,
-       obs_connected, replay_buffer_active, obs_version, agent_version, last_seen_at, active_until, created_at, updated_at
-FROM cabs WHERE agent_token_hash = ?`, tokenHash))
+SELECT id, name, daemon_token_hash, allowed_emails_json, trigger_emails_json, admin_emails_json,
+       obs_connected, replay_buffer_active, obs_version, daemon_version, last_seen_at, active_until, created_at, updated_at
+FROM cabs WHERE daemon_token_hash = ?`, tokenHash))
 }
 
 func (s *SQLiteStore) ListCabs(ctx context.Context) ([]Cab, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, name, agent_token_hash, allowed_emails_json, trigger_emails_json, admin_emails_json,
-       obs_connected, replay_buffer_active, obs_version, agent_version, last_seen_at, active_until, created_at, updated_at
+SELECT id, name, daemon_token_hash, allowed_emails_json, trigger_emails_json, admin_emails_json,
+       obs_connected, replay_buffer_active, obs_version, daemon_version, last_seen_at, active_until, created_at, updated_at
 FROM cabs ORDER BY name ASC`)
 	if err != nil {
 		return nil, err
@@ -386,10 +386,10 @@ func (s *SQLiteStore) DeleteCab(ctx context.Context, cabID string) error {
 	return nil
 }
 
-func (s *SQLiteStore) UpdateCabHeartbeat(ctx context.Context, cabID string, obsConnected, replayActive bool, obsVersion, agentVersion string, seenAt time.Time) error {
+func (s *SQLiteStore) UpdateCabHeartbeat(ctx context.Context, cabID string, obsConnected, replayActive bool, obsVersion, daemonVersion string, seenAt time.Time) error {
 	_, err := s.db.ExecContext(ctx, `
-UPDATE cabs SET obs_connected=?, replay_buffer_active=?, obs_version=?, agent_version=?, last_seen_at=? WHERE id=?`,
-		boolToInt(obsConnected), boolToInt(replayActive), obsVersion, agentVersion, seenAt.UTC().Unix(), cabID)
+UPDATE cabs SET obs_connected=?, replay_buffer_active=?, obs_version=?, daemon_version=?, last_seen_at=? WHERE id=?`,
+		boolToInt(obsConnected), boolToInt(replayActive), obsVersion, daemonVersion, seenAt.UTC().Unix(), cabID)
 	return err
 }
 
@@ -567,7 +567,7 @@ FROM commands WHERE cab_id = ? AND status = ? ORDER BY created_at ASC LIMIT 10`,
 		}
 		if !cmd.ExpiresAt.IsZero() && now.After(cmd.ExpiresAt) {
 			cmd.Status = CommandFailed
-			cmd.ErrorMessage = "Timed out waiting for cab agent"
+			cmd.ErrorMessage = "Timed out waiting for cab daemon"
 			_ = s.UpdateCommand(ctx, cmd)
 			continue
 		}
@@ -585,8 +585,8 @@ func scanSQLiteCab(sc rowScanner) (Cab, error) {
 	var allowedJSON, triggerJSON, adminJSON string
 	var obsConn, rbAct int
 	var lastSeen, activeUntil, created, updated int64
-	err := sc.Scan(&c.ID, &c.Name, &c.AgentTokenHash, &allowedJSON, &triggerJSON, &adminJSON,
-		&obsConn, &rbAct, &c.OBSVersion, &c.AgentVersion, &lastSeen, &activeUntil, &created, &updated)
+	err := sc.Scan(&c.ID, &c.Name, &c.DaemonTokenHash, &allowedJSON, &triggerJSON, &adminJSON,
+		&obsConn, &rbAct, &c.OBSVersion, &c.DaemonVersion, &lastSeen, &activeUntil, &created, &updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Cab{}, ErrNotFound
 	}

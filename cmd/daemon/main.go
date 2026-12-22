@@ -19,18 +19,18 @@ import (
 
 	"golang.org/x/term"
 
-	"github.com/kevinmost/piu-yt-uploader/internal/agent"
-	"github.com/kevinmost/piu-yt-uploader/internal/logging"
-	"github.com/kevinmost/piu-yt-uploader/internal/media"
-	"github.com/kevinmost/piu-yt-uploader/internal/obs"
-	"github.com/kevinmost/piu-yt-uploader/internal/secrets"
-	"github.com/kevinmost/piu-yt-uploader/internal/updater"
-	"github.com/kevinmost/piu-yt-uploader/internal/youtube"
+	"github.com/kevinmost/stream-cab/internal/daemon"
+	"github.com/kevinmost/stream-cab/internal/logging"
+	"github.com/kevinmost/stream-cab/internal/media"
+	"github.com/kevinmost/stream-cab/internal/obs"
+	"github.com/kevinmost/stream-cab/internal/secrets"
+	"github.com/kevinmost/stream-cab/internal/updater"
+	"github.com/kevinmost/stream-cab/internal/youtube"
 )
 
 var version = "dev"
 
-type agentConfig struct {
+type daemonConfig struct {
 	ServerURL         string `json:"server_url"`
 	DataDir           string `json:"data_dir"`
 	OBSWsURL          string `json:"obs_ws_url"`
@@ -43,14 +43,14 @@ type agentConfig struct {
 	UploadWorkers     int    `json:"upload_workers"`
 	GitHubRepo        string `json:"github_repo,omitempty"`
 
-	// Only populated from DPAPI vault or env vars (never written to agent.json on Windows).
+	// Only populated from DPAPI vault or env vars (never written to daemon.json on Windows).
 	CabToken      string `json:"cab_token,omitempty"`
 	OBSWsPassword string `json:"obs_ws_password,omitempty"`
 }
 
-func defaultAgentConfig() agentConfig {
-	return agentConfig{
-		DataDir:           "./data-agent",
+func defaultDaemonConfig() daemonConfig {
+	return daemonConfig{
+		DataDir:           "./data-daemon",
 		OBSWsURL:          "ws://127.0.0.1:4455",
 		ReplayMaxAgeHours: 48,
 		ReplayMaxFiles:    20,
@@ -58,15 +58,15 @@ func defaultAgentConfig() agentConfig {
 		FFmpegPath:        "ffmpeg",
 		FFprobePath:       "ffprobe",
 		UploadWorkers:     2,
-		GitHubRepo:        "kevinmost/piu-yt-uploader",
+		GitHubRepo:        "kevinmost/stream-cab",
 	}
 }
 
-func loadAgentConfig(path string) (agentConfig, error) {
-	cfg := defaultAgentConfig()
+func loadDaemonConfig(path string) (daemonConfig, error) {
+	cfg := defaultDaemonConfig()
 	if path == "" {
-		if _, err := os.Stat("agent.json"); err == nil {
-			path = "agent.json"
+		if _, err := os.Stat("daemon.json"); err == nil {
+			path = "daemon.json"
 		}
 	}
 	if path != "" {
@@ -78,11 +78,11 @@ func loadAgentConfig(path string) (agentConfig, error) {
 			return cfg, fmt.Errorf("parse %q: %w", path, err)
 		}
 	}
-	if v := os.Getenv("DATA_DIR"); v != "" {
+	if v := envOr("STREAM_CAB_DATA_DIR", "DATA_DIR"); v != "" {
 		cfg.DataDir = v
 	}
 
-	vault := secrets.DefaultVault(filepath.Join(cfg.DataDir, "agent-secrets.dpapi"))
+	vault := secrets.DefaultVault(filepath.Join(cfg.DataDir, "daemon-secrets.dpapi"))
 	if bundle, found, err := vault.Load(); err != nil {
 		return cfg, err
 	} else if found {
@@ -94,34 +94,34 @@ func loadAgentConfig(path string) (agentConfig, error) {
 		}
 	}
 
-	if v := os.Getenv("SERVER_URL"); v != "" {
+	if v := envOr("STREAM_CAB_SERVER_URL", "SERVER_URL"); v != "" {
 		cfg.ServerURL = v
 	}
-	if v := os.Getenv("CAB_TOKEN"); v != "" {
+	if v := envOr("STREAM_CAB_TOKEN", "CAB_TOKEN"); v != "" {
 		cfg.CabToken = v
 	}
-	if v := os.Getenv("OBS_WS_URL"); v != "" {
+	if v := envOr("STREAM_CAB_OBS_WS_URL", "OBS_WS_URL"); v != "" {
 		cfg.OBSWsURL = v
 	}
-	if v := os.Getenv("OBS_WS_PASSWORD"); v != "" {
+	if v := envOr("STREAM_CAB_OBS_PASSWORD", "OBS_WS_PASSWORD"); v != "" {
 		cfg.OBSWsPassword = v
 	}
-	if v := os.Getenv("REPLAY_DIR"); v != "" {
+	if v := envOr("STREAM_CAB_REPLAY_DIR", "REPLAY_DIR"); v != "" {
 		cfg.ReplayDir = v
 	}
-	if v := os.Getenv("FFMPEG_PATH"); v != "" {
+	if v := envOr("STREAM_CAB_FFMPEG_PATH", "FFMPEG_PATH"); v != "" {
 		cfg.FFmpegPath = v
 	}
-	if v := os.Getenv("FFPROBE_PATH"); v != "" {
+	if v := envOr("STREAM_CAB_FFPROBE_PATH", "FFPROBE_PATH"); v != "" {
 		cfg.FFprobePath = v
 	}
 
 	cfg.ServerURL = strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
 	if cfg.ServerURL == "" {
-		return cfg, errors.New("server_url is required (run `piu-yt-agent setup` or set SERVER_URL)")
+		return cfg, errors.New("server_url is required (run `stream-cab-daemon.exe setup` or set STREAM_CAB_SERVER_URL)")
 	}
 	if cfg.CabToken == "" {
-		return cfg, errors.New("cab_token is required (run `piu-yt-agent setup` or set CAB_TOKEN)")
+		return cfg, errors.New("cab_token is required (run `stream-cab-daemon.exe setup` or set STREAM_CAB_TOKEN)")
 	}
 	if cfg.ReplayMaxAgeHours <= 0 {
 		cfg.ReplayMaxAgeHours = 48
@@ -139,13 +139,13 @@ func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "setup":
-			if err := runAgentSetup(os.Args[2:]); err != nil {
+			if err := runDaemonSetup(os.Args[2:]); err != nil {
 				fmt.Fprintf(os.Stderr, "setup failed: %v\n", err)
 				os.Exit(1)
 			}
 			return
 		case "self-update":
-			if err := runAgentSelfUpdate(os.Args[2:]); err != nil {
+			if err := runDaemonSelfUpdate(os.Args[2:]); err != nil {
 				fmt.Fprintf(os.Stderr, "self-update failed: %v\n", err)
 				os.Exit(1)
 			}
@@ -158,32 +158,33 @@ func main() {
 
 	updater.CleanupOldBinary()
 
-	configPath := flag.String("config", "", "Path to agent.json config file")
-	logFileFlag := flag.String("log-file", "", "Path to rolling log file (defaults to <data_dir>/agent.log; '-' disables file logging)")
-	defaultTaskName := "PIU-YT-Agent"
-	if v, ok := os.LookupEnv("AGENT_TASK_NAME"); ok {
+	defaultConfigPath := os.Getenv("STREAM_CAB_CONFIG")
+	configPath := flag.String("config", defaultConfigPath, "Path to daemon.json config file")
+	logFileFlag := flag.String("log-file", "", "Path to rolling log file (defaults to <data_dir>/daemon.log; '-' disables file logging)")
+	defaultTaskName := "StreamCab-Daemon"
+	if v, ok := os.LookupEnv("STREAM_CAB_TASK_NAME"); ok {
 		defaultTaskName = strings.TrimSpace(v)
 	}
 	taskNameFlag := flag.String("task-name", defaultTaskName, "Windows Scheduled Task name to restart after server-directed update ('' disables auto-restart)")
 	disableAutoSync := flag.Bool("disable-auto-sync", false, "Disable server-directed lockstep binary updates")
 	flag.Parse()
 
-	logLevel := logging.ParseLevel(os.Getenv("LOG_LEVEL"))
-	cfg, cfgErr := loadAgentConfig(*configPath)
+	logLevel := logging.ParseLevel(envOr("STREAM_CAB_LOG_LEVEL", "LOG_LEVEL"))
+	cfg, cfgErr := loadDaemonConfig(*configPath)
 
 	logPath := strings.TrimSpace(*logFileFlag)
 	if logPath == "" {
-		if envLog := strings.TrimSpace(os.Getenv("LOG_FILE")); envLog != "" {
+		if envLog := strings.TrimSpace(envOr("STREAM_CAB_LOG_FILE", "LOG_FILE")); envLog != "" {
 			logPath = envLog
 		} else {
-			logPath = filepath.Join(cfg.DataDir, "agent.log")
+			logPath = filepath.Join(cfg.DataDir, "daemon.log")
 		}
 	}
 	if logPath == "-" {
 		logPath = ""
 	}
 
-	logger, closer, logErr := logging.NewAgentLogger(logPath, logLevel)
+	logger, closer, logErr := logging.NewDaemonLogger(logPath, logLevel)
 	if logErr != nil {
 		logger = slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
 		logger.Warn("Failed to open rolling log file; falling back to stdout only", "log_file", logPath, "err", logErr)
@@ -193,7 +194,7 @@ func main() {
 	}
 
 	if cfgErr != nil {
-		logger.Error("Agent configuration error", "err", cfgErr)
+		logger.Error("Daemon configuration error", "err", cfgErr)
 		if closer != nil {
 			_ = closer.Close()
 		}
@@ -230,21 +231,21 @@ func main() {
 	}
 	ytUploader := youtube.NewUploader()
 
-	agentCfg := agent.Config{
+	daemonCfg := daemon.Config{
 		ServerURL:     cfg.ServerURL,
 		CabToken:      cfg.CabToken,
-		AgentVersion:  version,
+		DaemonVersion: version,
 		ReleaseRepo:   cfg.GitHubRepo,
 		UploadWorkers: cfg.UploadWorkers,
 		Logger:        logger,
 	}
 	if !*disableAutoSync {
 		taskName := strings.TrimSpace(*taskNameFlag)
-		agentCfg.ApplyUpdate = func(updateCtx context.Context, repo, targetTag string) error {
+		daemonCfg.ApplyUpdate = func(updateCtx context.Context, repo, targetTag string) error {
 			u := &updater.Updater{
 				Repo:           repo,
 				CurrentVersion: version,
-				AssetPrefix:    "piu-yt-agent",
+				AssetPrefix:    "stream-cab-daemon",
 				GitHubToken:    os.Getenv("GITHUB_TOKEN"),
 			}
 			res, err := u.UpdateToTag(updateCtx, targetTag)
@@ -256,30 +257,30 @@ func main() {
 			}
 			return nil
 		}
-		agentCfg.OnUpdated = func(targetTag string) {
+		daemonCfg.OnUpdated = func(targetTag string) {
 			scheduleSelfRestart(taskName, logger)
 			stop()
 		}
 	}
 
-	ag := agent.New(agentCfg, obsClient, lib, trimmer, ytUploader)
+	dm := daemon.New(daemonCfg, obsClient, lib, trimmer, ytUploader)
 
 	obsClient.OnRecordDirectory(func(dir string) {
 		lib.SetDetectedDir(dir)
 		if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
-			logger.Warn("Failed to create agent data directory", "dir", cfg.DataDir, "err", err)
+			logger.Warn("Failed to create daemon data directory", "dir", cfg.DataDir, "err", err)
 		} else if err := os.WriteFile(cachedDirPath, []byte(dir+"\n"), 0o644); err != nil {
 			logger.Warn("Failed to cache OBS record directory", "path", cachedDirPath, "err", err)
 		}
-		ag.NotifyLocalReplayChanged()
+		dm.NotifyLocalReplayChanged()
 	})
 	obsClient.OnReplaySaved(func(path string) {
-		ag.NotifyLocalReplayChanged()
+		dm.NotifyLocalReplayChanged()
 	})
 
 	go obsClient.Run(ctx)
 
-	logger.Info("PIU Cab Agent started",
+	logger.Info("Stream Cab Daemon started",
 		"version", version,
 		"server_url", cfg.ServerURL,
 		"obs_ws_url", cfg.OBSWsURL,
@@ -290,22 +291,22 @@ func main() {
 		"task_name", *taskNameFlag,
 	)
 
-	ag.Run(ctx)
+	dm.Run(ctx)
 }
 
-func runAgentSetup(args []string) error {
+func runDaemonSetup(args []string) error {
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
-	configPath := fs.String("config", "agent.json", "Path to non-secret agent.json")
+	configPath := fs.String("config", "daemon.json", "Path to non-secret daemon.json")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	cfg := defaultAgentConfig()
+	cfg := defaultDaemonConfig()
 	if raw, err := os.ReadFile(*configPath); err == nil {
 		_ = json.Unmarshal(raw, &cfg)
 	}
 
-	vaultPath := filepath.Join(cfg.DataDir, "agent-secrets.dpapi")
+	vaultPath := filepath.Join(cfg.DataDir, "daemon-secrets.dpapi")
 	vault := secrets.DefaultVault(vaultPath)
 	var existing secrets.Bundle
 	if secrets.NativeSupported() {
@@ -315,18 +316,18 @@ func runAgentSetup(args []string) error {
 	}
 
 	r := bufio.NewReader(os.Stdin)
-	fmt.Println("=== PIU Cab Agent Setup ===")
+	fmt.Println("=== Stream Cab Daemon Setup ===")
 	if secrets.NativeSupported() {
 		fmt.Printf("Secrets (cab_token, obs_ws_password) will be sealed with Windows DPAPI into %s\n", vaultPath)
 		fmt.Println("Zero Google OAuth secrets or player refresh tokens are ever stored on this PC.")
 	}
 	fmt.Println()
 
-	cfg.ServerURL = promptText(r, "Cloud Run Server URL (e.g. https://piu-yt-xxxx.run.app)", cfg.ServerURL)
+	cfg.ServerURL = promptText(r, "Cloud Run Server URL (e.g. https://stream-cab-xxxx.run.app)", cfg.ServerURL)
 	cfg.OBSWsURL = promptText(r, "OBS WebSocket URL", cfg.OBSWsURL)
 
 	bundle := existing
-	bundle.CabToken = promptSecret(r, "Cab Agent Token (from Admin UI)", existing.CabToken, true)
+	bundle.CabToken = promptSecret(r, "Cab Daemon Token (from Admin UI)", existing.CabToken, true)
 	bundle.OBSWsPassword = promptSecret(r, "OBS WebSocket Password (blank if disabled)", existing.OBSWsPassword, false)
 
 	if secrets.NativeSupported() {
@@ -349,15 +350,15 @@ func runAgentSetup(args []string) error {
 		if err := os.WriteFile(*configPath, append(raw, '\n'), 0o600); err != nil {
 			return err
 		}
-		fmt.Printf("\nSaved agent config to %s (mode 0600).\n", *configPath)
+		fmt.Printf("\nSaved daemon config to %s (mode 0600).\n", *configPath)
 	}
-	fmt.Println("Agent setup complete!")
+	fmt.Println("Daemon setup complete!")
 	return nil
 }
 
-func runAgentSelfUpdate(args []string) error {
+func runDaemonSelfUpdate(args []string) error {
 	fs := flag.NewFlagSet("self-update", flag.ContinueOnError)
-	repo := fs.String("repo", "kevinmost/piu-yt-uploader", "GitHub owner/repo")
+	repo := fs.String("repo", "kevinmost/stream-cab", "GitHub owner/repo")
 	tag := fs.String("tag", "", "Exact GitHub release tag to install (e.g. v0.3.0; defaults to latest)")
 	restartTask := fs.String("restart-task", "", "Windows Scheduled Task name to restart after updating")
 	if err := fs.Parse(args); err != nil {
@@ -367,7 +368,7 @@ func runAgentSelfUpdate(args []string) error {
 	u := &updater.Updater{
 		Repo:           *repo,
 		CurrentVersion: version,
-		AssetPrefix:    "piu-yt-agent",
+		AssetPrefix:    "stream-cab-daemon",
 		GitHubToken:    os.Getenv("GITHUB_TOKEN"),
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -389,7 +390,7 @@ func runAgentSelfUpdate(args []string) error {
 		fmt.Printf("Already at version %s.\n", res.CurrentVersion)
 		return nil
 	}
-	fmt.Printf("Updated piu-yt-agent: %s -> %s\n", res.CurrentVersion, res.LatestVersion)
+	fmt.Printf("Updated stream-cab-daemon: %s -> %s\n", res.CurrentVersion, res.LatestVersion)
 
 	if *restartTask != "" && runtime.GOOS == "windows" {
 		_ = exec.Command("schtasks", "/End", "/TN", *restartTask).Run()
@@ -453,4 +454,13 @@ func promptSecret(r *bufio.Reader, label, existing string, required bool) string
 		}
 		return val
 	}
+}
+
+func envOr(keys ...string) string {
+	for _, k := range keys {
+		if v := os.Getenv(k); v != "" {
+			return v
+		}
+	}
+	return ""
 }

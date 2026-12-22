@@ -1,4 +1,4 @@
-package agent
+package daemon
 
 import (
 	"context"
@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kevinmost/piu-yt-uploader/internal/obs"
+	"github.com/kevinmost/stream-cab/internal/obs"
 )
 
 type fakeOBS struct{}
@@ -23,7 +23,7 @@ func (fakeOBS) SaveReplayBuffer(_ context.Context) (string, error) {
 func newHeartbeatServer(t *testing.T, desired, repo string) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/agent/v1/heartbeat" {
+		if r.URL.Path != "/daemon/v1/heartbeat" {
 			http.NotFound(w, r)
 			return
 		}
@@ -39,15 +39,15 @@ func newHeartbeatServer(t *testing.T, desired, repo string) *httptest.Server {
 }
 
 func TestPollOnceTriggersLockstepUpdateWhenIdle(t *testing.T) {
-	srv := newHeartbeatServer(t, "v0.3.0", "kevinmost/piu-yt-uploader")
+	srv := newHeartbeatServer(t, "v0.3.0", "kevinmost/stream-cab")
 	done := make(chan string, 1)
 	var appliedRepo, appliedTag atomic.Value
 
 	ag := New(Config{
-		ServerURL:    srv.URL,
-		CabToken:     "tok",
-		AgentVersion: "v0.2.0",
-		HTTPClient:   srv.Client(),
+		ServerURL:     srv.URL,
+		CabToken:      "tok",
+		DaemonVersion: "v0.2.0",
+		HTTPClient:    srv.Client(),
 		ApplyUpdate: func(_ context.Context, repo, tag string) error {
 			appliedRepo.Store(repo)
 			appliedTag.Store(tag)
@@ -67,7 +67,7 @@ func TestPollOnceTriggersLockstepUpdateWhenIdle(t *testing.T) {
 		if tag != "v0.3.0" {
 			t.Fatalf("OnUpdated tag = %q, want v0.3.0", tag)
 		}
-		if appliedRepo.Load() != "kevinmost/piu-yt-uploader" || appliedTag.Load() != "v0.3.0" {
+		if appliedRepo.Load() != "kevinmost/stream-cab" || appliedTag.Load() != "v0.3.0" {
 			t.Fatalf("unexpected ApplyUpdate args: repo=%v tag=%v", appliedRepo.Load(), appliedTag.Load())
 		}
 	case <-time.After(2 * time.Second):
@@ -81,10 +81,10 @@ func TestPollOnceDefersUpdateWhileJobActive(t *testing.T) {
 	done := make(chan string, 1)
 
 	ag := New(Config{
-		ServerURL:    srv.URL,
-		CabToken:     "tok",
-		AgentVersion: "v0.2.0",
-		HTTPClient:   srv.Client(),
+		ServerURL:     srv.URL,
+		CabToken:      "tok",
+		DaemonVersion: "v0.2.0",
+		HTTPClient:    srv.Client(),
 		ApplyUpdate: func(_ context.Context, _, tag string) error {
 			calls.Add(1)
 			return nil
@@ -138,10 +138,10 @@ func TestPollOnceSkipsDevAndMatchingVersions(t *testing.T) {
 			srv := newHeartbeatServer(t, tc.desired, "")
 			var calls atomic.Int32
 			ag := New(Config{
-				ServerURL:    srv.URL,
-				CabToken:     "tok",
-				AgentVersion: "v0.2.0",
-				HTTPClient:   srv.Client(),
+				ServerURL:     srv.URL,
+				CabToken:      "tok",
+				DaemonVersion: "v0.2.0",
+				HTTPClient:    srv.Client(),
 				ApplyUpdate: func(_ context.Context, _, _ string) error {
 					calls.Add(1)
 					return nil
@@ -166,7 +166,7 @@ func TestPollOnceRespectsRetryCooldown(t *testing.T) {
 	ag := New(Config{
 		ServerURL:           srv.URL,
 		CabToken:            "tok",
-		AgentVersion:        "v0.2.0",
+		DaemonVersion:       "v0.2.0",
 		HTTPClient:          srv.Client(),
 		UpdateRetryCooldown: 10 * time.Minute,
 		ApplyUpdate: func(_ context.Context, _, _ string) error {

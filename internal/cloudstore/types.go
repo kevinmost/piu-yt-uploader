@@ -29,21 +29,21 @@ type User struct {
 type Cab struct {
 	ID                 string    `json:"id" firestore:"-"`
 	Name               string    `json:"name" firestore:"name"`
-	AgentTokenHash     string    `json:"-" firestore:"agent_token_hash"`
+	DaemonTokenHash     string    `json:"-" firestore:"daemon_token_hash"`
 	AllowedEmails      []string  `json:"allowed_emails" firestore:"allowed_emails"`
 	TriggerEmails      []string  `json:"trigger_emails" firestore:"trigger_emails"`
 	AdminEmails        []string  `json:"admin_emails" firestore:"admin_emails"`
 	OBSConnected       bool      `json:"obs_connected" firestore:"obs_connected"`
 	ReplayBufferActive bool      `json:"replay_buffer_active" firestore:"replay_buffer_active"`
 	OBSVersion         string    `json:"obs_version,omitempty" firestore:"obs_version,omitempty"`
-	AgentVersion       string    `json:"agent_version,omitempty" firestore:"agent_version,omitempty"`
+	DaemonVersion       string    `json:"daemon_version,omitempty" firestore:"daemon_version,omitempty"`
 	LastSeenAt         time.Time `json:"last_seen_at" firestore:"last_seen_at"`
 	ActiveUntil        time.Time `json:"-" firestore:"active_until"`
 	CreatedAt          time.Time `json:"created_at" firestore:"created_at"`
 	UpdatedAt          time.Time `json:"updated_at" firestore:"updated_at"`
 }
 
-// Online reports whether the cab agent checked in within the last 45 seconds.
+// Online reports whether the cab daemon checked in within the last 45 seconds.
 func (c Cab) Online(now time.Time) bool {
 	return !c.LastSeenAt.IsZero() && now.Sub(c.LastSeenAt) < 45*time.Second
 }
@@ -76,7 +76,7 @@ func containsEmail(list []string, email string) bool {
 	})
 }
 
-// CanAdmin reports whether email can edit this cab's allowlists and agent token.
+// CanAdmin reports whether email can edit this cab's allowlists and daemon token.
 func (c Cab) CanAdmin(email string, globalAdmins []string) bool {
 	return containsEmail(globalAdmins, email) || containsEmail(c.AdminEmails, email)
 }
@@ -117,7 +117,7 @@ const (
 	JobStatusFailed    JobStatus = "failed"
 )
 
-// Job represents a YouTube upload job queued on GCP and executed directly by the Cab Agent.
+// Job represents a YouTube upload job queued on GCP and executed directly by the Cab Daemon.
 type Job struct {
 	ID             string    `json:"id" firestore:"id"`
 	CabID          string    `json:"cab_id" firestore:"cab_id"`
@@ -150,7 +150,7 @@ const (
 	CommandFailed  CommandStatus = "failed"
 )
 
-// Command represents a short-lived control command from Cloud Run to a Cab Agent.
+// Command represents a short-lived control command from Cloud Run to a Cab Daemon.
 type Command struct {
 	ID            string        `json:"id" firestore:"id"`
 	CabID         string        `json:"cab_id" firestore:"cab_id"`
@@ -184,7 +184,7 @@ type Store interface {
 	GetCabByTokenHash(ctx context.Context, tokenHash string) (Cab, error)
 	ListCabs(ctx context.Context) ([]Cab, error)
 	DeleteCab(ctx context.Context, cabID string) error
-	UpdateCabHeartbeat(ctx context.Context, cabID string, obsConnected, replayActive bool, obsVersion, agentVersion string, seenAt time.Time) error
+	UpdateCabHeartbeat(ctx context.Context, cabID string, obsConnected, replayActive bool, obsVersion, daemonVersion string, seenAt time.Time) error
 	TouchCabActivity(ctx context.Context, cabID string, activeUntil time.Time) error
 
 	// Replays

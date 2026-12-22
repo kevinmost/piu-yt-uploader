@@ -1,0 +1,961 @@
+package hub
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"html"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"golang.org/x/oauth2"
+)
+
+func TestParseOAuthClientJSON(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		wantID  string
+		wantSec string
+		wantErr bool
+	}{
+		{
+			name:    "web format",
+			input:   `{"web":{"client_id":"cid-web","client_secret":"sec-web"}}`,
+			wantID:  "cid-web",
+			wantSec: "sec-web",
+		},
+		{
+			name:    "installed format",
+			input:   `{"installed":{"client_id":"cid-inst","client_secret":"sec-inst"}}`,
+			wantID:  "cid-inst",
+			wantSec: "sec-inst",
+		},
+		{
+			name:    "flat format",
+			input:   `{"client_id":"cid-flat","client_secret":"sec-flat"}`,
+			wantID:  "cid-flat",
+			wantSec: "sec-flat",
+		},
+		{
+			name:    "missing secret",
+			input:   `{"web":{"client_id":"cid-only"}}`,
+			wantErr: true,
+		},
+		{
+			name:    "invalid json",
+			input:   `not json`,
+			wantErr: true,
+		},
+		{
+			name:    "empty",
+			input:   `   `,
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			id, sec, err := ParseOAuthClientJSON([]byte(tc.input))
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got id=%q", id)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if id != tc.wantID || sec != tc.wantSec {
+				t.Fatalf("got (%q, %q), want (%q, %q)", id, sec, tc.wantID, tc.wantSec)
+			}
+		})
+	}
+}
+
+func TestDeployRequestNormalizeAndValidate(t *testing.T) {
+	req := DeployRequest{
+		Slug:                   "  My-Arcade ",
+		ArcadeName:             "  Main Arcade  ",
+		ProjectID:              " My-Arcade-Proj1 ",
+		Region:                 "",
+		ServiceName:            "",
+		AdminEmails:            " Admin@Example.com, admin@example.com , second@example.com ",
+		Timezone:               "",
+		TitlePrefix:            "",
+		AutoUpdate:             true,
+		AllowedFrontendOrigins: []string{"https://play.example.com/", "https://manage.example.com", "https://play.example.com"},
+	}
+	if err := req.NormalizeAndValidate(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if req.Slug != "my-arcade" {
+		t.Fatalf("got slug %q", req.Slug)
+	}
+	if req.ArcadeName != "Main Arcade" {
+		t.Fatalf("got arcade_name %q", req.ArcadeName)
+	}
+	if req.ProjectID != "my-arcade-proj1" {
+		t.Fatalf("got project_id %q", req.ProjectID)
+	}
+	if req.Region != "us-central1" {
+		t.Fatalf("got region %q", req.Region)
+	}
+	if req.ServiceName != "stream-cab-server" {
+		t.Fatalf("got service_name %q", req.ServiceName)
+	}
+	if req.AdminEmails != "admin@example.com,second@example.com" {
+		t.Fatalf("got admin_emails %q", req.AdminEmails)
+	}
+	if req.Timezone != "America/New_York" {
+		t.Fatalf("got timezone %q", req.Timezone)
+	}
+	if req.TitlePrefix != "Cab Replay" {
+		t.Fatalf("got title_prefix %q", req.TitlePrefix)
+	}
+	if len(req.AllowedFrontendOrigins) != 2 || req.AllowedFrontendOrigins[0] != "https://play.example.com" || req.AllowedFrontendOrigins[1] != "https://manage.example.com" {
+		t.Fatalf("got allowed origins %+v", req.AllowedFrontendOrigins)
+	}
+
+	bad := []DeployRequest{
+		{ProjectID: "BAD!", AdminEmails: "a@b.com"},
+		{ProjectID: "valid-proj-1", AdminEmails: "not-an-email"},
+		{ProjectID: "valid-proj-1", AdminEmails: "a@b.com", Region: "invalid"},
+		{ProjectID: "valid-proj-1", AdminEmails: "a@b.com", Timezone: "Mars/Olympus"},
+		{ProjectID: "valid-proj-1", AdminEmails: "a@b.com", Slug: "deploy"},
+		{ProjectID: "valid-proj-1", AdminEmails: "a@b.com", ReleaseTag: "v1..2"},
+	}
+	for i, tc := range bad {
+		if err := tc.NormalizeAndValidate(); err == nil {
+			t.Errorf("case %d: expected error for %+v", i, tc)
+		}
+	}
+}
+
+func TestSessionStoreLifecycle(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	store := NewSessionStore()
+	store.now = func() time.Time { return now }
+
+	state, verifier, err := store.CreateState()
+	if err != nil {
+		t.Fatalf("CreateState: %v", err)
+	}
+	gotVerifier, ok := store.ConsumeState(state)
+	if !ok || gotVerifier != verifier {
+		t.Fatalf("ConsumeState failed: ok=%v", ok)
+	}
+	if _, ok := store.ConsumeState(state); ok {
+		t.Fatalf("expected state to be single-use")
+	}
+
+	sess, err := store.CreateSession("a@example.com", "Alice", "", "tok-123", now.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if !store.BeginDeploy(sess.ID) {
+		t.Fatalf("expected BeginDeploy to succeed")
+	}
+	if store.BeginDeploy(sess.ID) {
+		t.Fatalf("expected concurrent BeginDeploy to fail")
+	}
+	store.EndDeploy(sess.ID, &DeployResult{ProjectID: "my-proj-1"})
+	if got, ok := store.Get(sess.ID); !ok || got.LastDeploy == nil || got.LastDeploy.ProjectID != "my-proj-1" {
+		t.Fatalf("expected LastDeploy snapshot, got ok=%v last=%+v", ok, got)
+	}
+
+	now = now.Add(sessionTTL + time.Minute)
+	if _, ok := store.Get(sess.ID); ok {
+		t.Fatalf("expected session to expire")
+	}
+}
+
+type fakeGCP struct {
+	mu          sync.Mutex
+	secrets     map[string]string
+	secretIAM   map[string]iamPolicy
+	projectIAM  iamPolicy
+	bucketIAM   iamPolicy
+	arIAM       iamPolicy
+	saIAM       iamPolicy
+	runIAM      iamPolicy
+	runService  *runService
+	hasFS       bool
+	hasAR       bool
+	hasBucket   bool
+	hasSched    bool
+	arUpstream  string
+	schedURI    string
+	schedAuth   string
+	revokedTok  string
+	deployCalls int
+}
+
+func newFakeGCP() *fakeGCP {
+	return &fakeGCP{
+		secrets:   make(map[string]string),
+		secretIAM: make(map[string]iamPolicy),
+	}
+}
+
+func (f *fakeGCP) server(t *testing.T) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+
+		path := r.URL.Path
+		write := func(code int, v any) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(code)
+			_ = json.NewEncoder(w).Encode(v)
+		}
+
+		switch {
+		case path == "/repos/kevinmost/stream-cab/releases/latest":
+			write(200, map[string]any{"tag_name": "v0.4.0"})
+		case path == "/oauth/token":
+			write(200, map[string]any{"access_token": "fake-access-token", "token_type": "Bearer", "expires_in": 3600})
+		case path == "/oauth/userinfo":
+			write(200, map[string]any{"email": "club@example.com", "name": "Club Admin"})
+		case path == "/oauth/revoke":
+			_ = r.ParseForm()
+			f.revokedTok = r.FormValue("token")
+			write(200, map[string]any{})
+		case path == "/v1/projects" && r.Method == http.MethodGet:
+			write(200, map[string]any{"projects": []ProjectSummary{{ProjectID: "my-arcade-1", ProjectNumber: "123456", Name: "Arcade"}}})
+		case path == "/v1/projects/my-arcade-1" && r.Method == http.MethodGet:
+			write(200, map[string]any{"projectId": "my-arcade-1", "projectNumber": "123456"})
+		case path == "/v1/projects/my-arcade-1/billingInfo":
+			write(200, map[string]any{"billingEnabled": true})
+		case path == "/v1/projects/my-arcade-1:getIamPolicy":
+			write(200, f.projectIAM)
+		case path == "/v1/projects/my-arcade-1:setIamPolicy":
+			var body struct{ Policy iamPolicy }
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			f.projectIAM = body.Policy
+			write(200, f.projectIAM)
+		case path == "/v1/projects/my-arcade-1/services:batchEnable":
+			write(200, map[string]any{"name": "operations/en-1", "done": true})
+		case path == "/v1/projects/my-arcade-1/databases/(default)":
+			if f.hasFS {
+				write(200, map[string]any{"name": "projects/my-arcade-1/databases/(default)"})
+			} else {
+				write(404, map[string]any{"error": map[string]any{"message": "not found"}})
+			}
+		case path == "/v1/projects/my-arcade-1/databases" && r.Method == http.MethodPost:
+			f.hasFS = true
+			write(200, map[string]any{"name": "operations/fs-1", "done": true})
+		case strings.HasPrefix(path, "/v1/projects/my-arcade-1/locations/us-central1/repositories/ghcr"):
+			if strings.HasSuffix(path, ":getIamPolicy") {
+				write(200, f.arIAM)
+			} else if strings.HasSuffix(path, ":setIamPolicy") {
+				var body struct{ Policy iamPolicy }
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				f.arIAM = body.Policy
+				write(200, f.arIAM)
+			} else if f.hasAR {
+				write(200, map[string]any{"name": path})
+			} else {
+				write(404, map[string]any{"error": map[string]any{"message": "not found"}})
+			}
+		case path == "/v1/projects/my-arcade-1/locations/us-central1/repositories" && r.Method == http.MethodPost:
+			var body struct {
+				RemoteRepositoryConfig struct {
+					DockerRepository struct {
+						CustomRepository struct {
+							URI string `json:"uri"`
+						} `json:"customRepository"`
+					} `json:"dockerRepository"`
+				} `json:"remoteRepositoryConfig"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			f.arUpstream = body.RemoteRepositoryConfig.DockerRepository.CustomRepository.URI
+			f.hasAR = true
+			write(200, map[string]any{"name": "operations/ar-1", "done": true})
+		case path == "/storage/v1/b/my-arcade-1-stream-cab-previews":
+			if r.Method == http.MethodGet {
+				if f.hasBucket {
+					write(200, map[string]any{"name": "my-arcade-1-stream-cab-previews"})
+				} else {
+					write(404, map[string]any{"error": map[string]any{"message": "not found"}})
+				}
+			} else {
+				write(200, map[string]any{"name": "my-arcade-1-stream-cab-previews"})
+			}
+		case path == "/storage/v1/b" && r.Method == http.MethodPost:
+			f.hasBucket = true
+			write(200, map[string]any{"name": "my-arcade-1-stream-cab-previews"})
+		case path == "/storage/v1/b/my-arcade-1-stream-cab-previews/iam":
+			if r.Method == http.MethodGet {
+				write(200, f.bucketIAM)
+			} else {
+				_ = json.NewDecoder(r.Body).Decode(&f.bucketIAM)
+				write(200, f.bucketIAM)
+			}
+		case path == "/v1/projects/my-arcade-1/secrets" && r.Method == http.MethodPost:
+			secID := r.URL.Query().Get("secretId")
+			f.secrets[secID] = ""
+			write(200, map[string]any{"name": secID})
+		case strings.HasPrefix(path, "/v1/projects/my-arcade-1/secrets/"):
+			rest := strings.TrimPrefix(path, "/v1/projects/my-arcade-1/secrets/")
+			switch {
+			case strings.HasSuffix(rest, ":addVersion"):
+				secID := strings.TrimSuffix(rest, ":addVersion")
+				var body struct {
+					Payload struct {
+						Data string `json:"data"`
+					} `json:"payload"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				decoded, _ := base64.StdEncoding.DecodeString(body.Payload.Data)
+				f.secrets[secID] = string(decoded)
+				write(200, map[string]any{"name": secID + "/versions/1"})
+			case strings.HasSuffix(rest, "/versions/latest:access"):
+				secID := strings.TrimSuffix(rest, "/versions/latest:access")
+				write(200, map[string]any{"payload": map[string]any{"data": base64.StdEncoding.EncodeToString([]byte(f.secrets[secID]))}})
+			case strings.HasSuffix(rest, ":getIamPolicy"):
+				secID := strings.TrimSuffix(rest, ":getIamPolicy")
+				write(200, f.secretIAM[secID])
+			case strings.HasSuffix(rest, ":setIamPolicy"):
+				secID := strings.TrimSuffix(rest, ":setIamPolicy")
+				var body struct{ Policy iamPolicy }
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				f.secretIAM[secID] = body.Policy
+				write(200, body.Policy)
+			default:
+				if _, ok := f.secrets[rest]; ok {
+					write(200, map[string]any{"name": rest})
+				} else {
+					write(404, map[string]any{"error": map[string]any{"message": "not found"}})
+				}
+			}
+		case strings.HasPrefix(path, "/v1/projects/my-arcade-1/serviceAccounts/"):
+			if strings.HasSuffix(path, ":getIamPolicy") {
+				write(200, f.saIAM)
+			} else {
+				var body struct{ Policy iamPolicy }
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				f.saIAM = body.Policy
+				write(200, f.saIAM)
+			}
+		case path == "/v2/projects/my-arcade-1/locations/us-central1/services" && r.Method == http.MethodPost:
+			f.deployCalls++
+			var svc runService
+			_ = json.NewDecoder(r.Body).Decode(&svc)
+			svc.URI = "https://stream-cab-server-xyz.a.run.app"
+			f.runService = &svc
+			raw, _ := json.Marshal(svc)
+			write(200, map[string]any{"name": "operations/run-1", "done": true, "response": json.RawMessage(raw)})
+		case strings.HasPrefix(path, "/v2/projects/my-arcade-1/locations/us-central1/services/stream-cab-server"):
+			switch {
+			case strings.HasSuffix(path, ":getIamPolicy"):
+				write(200, f.runIAM)
+			case strings.HasSuffix(path, ":setIamPolicy"):
+				var body struct{ Policy iamPolicy }
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				f.runIAM = body.Policy
+				write(200, f.runIAM)
+			case r.Method == http.MethodGet:
+				if f.runService == nil {
+					write(404, map[string]any{"error": map[string]any{"message": "not found"}})
+				} else {
+					write(200, f.runService)
+				}
+			case r.Method == http.MethodPatch:
+				var svc runService
+				_ = json.NewDecoder(r.Body).Decode(&svc)
+				svc.URI = "https://stream-cab-server-xyz.a.run.app"
+				f.runService = &svc
+				raw, _ := json.Marshal(svc)
+				write(200, map[string]any{"name": "operations/run-2", "done": true, "response": json.RawMessage(raw)})
+			}
+		case path == "/v1/projects/my-arcade-1/locations/us-central1/jobs/stream-cab-server-auto-update":
+			if r.Method == http.MethodGet {
+				if f.hasSched {
+					write(200, map[string]any{"name": path})
+				} else {
+					write(404, map[string]any{"error": map[string]any{"message": "not found"}})
+				}
+			} else {
+				var body struct {
+					HTTPTarget struct {
+						URI     string            `json:"uri"`
+						Headers map[string]string `json:"headers"`
+					} `json:"httpTarget"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				f.schedURI = body.HTTPTarget.URI
+				f.schedAuth = body.HTTPTarget.Headers["Authorization"]
+				write(200, map[string]any{"name": path})
+			}
+		case path == "/v1/projects/my-arcade-1/locations/us-central1/jobs" && r.Method == http.MethodPost:
+			var body struct {
+				HTTPTarget struct {
+					URI     string            `json:"uri"`
+					Headers map[string]string `json:"headers"`
+				} `json:"httpTarget"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			f.schedURI = body.HTTPTarget.URI
+			f.schedAuth = body.HTTPTarget.Headers["Authorization"]
+			f.hasSched = true
+			write(200, map[string]any{"name": "job"})
+		default:
+			t.Logf("unhandled mock GCP request: %s %s", r.Method, path)
+			write(404, map[string]any{"error": map[string]any{"message": "unhandled: " + path}})
+		}
+	}))
+}
+
+func fakeEndpoints(baseURL string) Endpoints {
+	return Endpoints{
+		ResourceManager: baseURL,
+		CloudBilling:    baseURL,
+		ServiceUsage:    baseURL,
+		Firestore:       baseURL,
+		ArtifactReg:     baseURL,
+		Storage:         baseURL,
+		SecretManager:   baseURL,
+		IAM:             baseURL,
+		CloudRun:        baseURL,
+		CloudScheduler:  baseURL,
+		GitHubAPI:       baseURL,
+	}
+}
+
+func newTestServer(t *testing.T, ts *httptest.Server, usersURL, adminURL string, dir DirectoryStore, hubAdmins []string) *Server {
+	t.Helper()
+	prov := NewProvisioner(ts.Client(), fakeEndpoints(ts.URL))
+	prov.pollInterval = 5 * time.Millisecond
+	srv, err := NewServer(Config{
+		Version:            "v0.4.0",
+		UsersBaseURL:       usersURL,
+		AdminBaseURL:       adminURL,
+		HubAdminEmails:     hubAdmins,
+		Directory:          dir,
+		GoogleClientID:     "hub-cid",
+		GoogleClientSecret: "hub-csec",
+		Provisioner:        prov,
+		OAuthEndpoint: oauth2.Endpoint{
+			AuthURL:  ts.URL + "/oauth/auth",
+			TokenURL: ts.URL + "/oauth/token",
+		},
+		UserInfoURL: ts.URL + "/oauth/userinfo",
+		RevokeURL:   ts.URL + "/oauth/revoke",
+		HTTPClient:  ts.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	return srv
+}
+
+func doLogin(t *testing.T, srv *Server, host string) *http.Cookie {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "https://"+host+"/auth/google/login", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("expected 302 login redirect, got %d", rec.Code)
+	}
+	loc := rec.Header().Get("Location")
+	if !strings.Contains(loc, "code_challenge_method=S256") {
+		t.Fatalf("expected PKCE S256 in login URL: %s", loc)
+	}
+	statePart := strings.Split(strings.Split(loc, "state=")[1], "&")[0]
+
+	cbReq := httptest.NewRequest(http.MethodGet, "https://"+host+"/auth/google/callback?code=abc&state="+statePart, nil)
+	cbRec := httptest.NewRecorder()
+	srv.ServeHTTP(cbRec, cbReq)
+	if cbRec.Code != http.StatusFound {
+		t.Fatalf("expected callback redirect, got %d", cbRec.Code)
+	}
+	if cbRec.Header().Get("Location") != "/deploy" {
+		t.Fatalf("expected callback redirect to /deploy, got %q", cbRec.Header().Get("Location"))
+	}
+	cookies := cbRec.Result().Cookies()
+	if len(cookies) == 0 || cookies[0].Name != sessionCookieName {
+		t.Fatalf("expected cookie %q, got %+v", sessionCookieName, cookies)
+	}
+	return cookies[0]
+}
+
+func TestFullHubDeployFlow(t *testing.T) {
+	gcp := newFakeGCP()
+	ts := gcp.server(t)
+	defer ts.Close()
+
+	dir := NewMemoryDirectoryStore()
+	// Pre-claim a slug owned by someone else to test pre-deploy 409 conflict.
+	if _, err := dir.Upsert(context.Background(), ArcadeEntry{
+		Slug:        "taken-slug",
+		Name:        "Other Arcade",
+		APIURL:      "https://other.a.run.app",
+		OwnerEmails: []string{"other@example.com"},
+	}, "other@example.com", false); err != nil {
+		t.Fatalf("seed dir: %v", err)
+	}
+
+	srv := newTestServer(t, ts, "https://play.example.test", "https://manage.example.test", dir, nil)
+
+	// 1. Health check on both hosts.
+	for _, host := range []string{"play.example.test", "manage.example.test"} {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://"+host+"/healthz", nil))
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"oauth_configured":true`) {
+			t.Fatalf("unexpected healthz on %s: %d %s", host, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2. Authenticate on admin host.
+	cookie := doLogin(t, srv, "manage.example.test")
+
+	// 3. Projects & billing check.
+	req := httptest.NewRequest(http.MethodGet, "https://manage.example.test/api/projects", nil)
+	req.AddCookie(cookie)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "my-arcade-1") {
+		t.Fatalf("unexpected /api/projects: %d %s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "https://manage.example.test/api/billing?project_id=my-arcade-1", nil)
+	req.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"billing_enabled":true`) {
+		t.Fatalf("unexpected /api/billing: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 4. Attempting to deploy over another owner's slug fails with 409 BEFORE provisioning.
+	conflictBody := `{"slug":"taken-slug","arcade_name":"Mine","project_id":"my-arcade-1","admin_emails":"club@example.com"}`
+	req = httptest.NewRequest(http.MethodPost, "https://manage.example.test/api/deploy", strings.NewReader(conflictBody))
+	req.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on slug conflict, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if gcp.deployCalls != 0 {
+		t.Fatalf("expected 0 GCP deploy calls on slug conflict, got %d", gcp.deployCalls)
+	}
+
+	// 5. SSE Deploy registers slug and configures ALLOWED_FRONTEND_ORIGINS + TITLE_PREFIX.
+	body := `{"slug":"club-main","arcade_name":"Club Main","project_id":"my-arcade-1","admin_emails":"club@example.com","title_prefix":"Club Replay","auto_update":true}`
+	req = httptest.NewRequest(http.MethodPost, "https://manage.example.test/api/deploy", strings.NewReader(body))
+	req.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	sseBody := rec.Body.String()
+	if rec.Code != 200 || !strings.Contains(sseBody, "event: complete") {
+		t.Fatalf("unexpected /api/deploy: %d\n%s", rec.Code, sseBody)
+	}
+	if !strings.Contains(sseBody, `"player_url":"https://play.example.test/club-main"`) ||
+		!strings.Contains(sseBody, `"admin_url":"https://manage.example.test/club-main"`) ||
+		!strings.Contains(sseBody, `"slug":"club-main"`) ||
+		!strings.Contains(sseBody, `"arcade_name":"Club Main"`) {
+		t.Fatalf("missing hub URLs in complete event:\n%s", sseBody)
+	}
+	if gcp.arUpstream != "https://ghcr.io" {
+		t.Fatalf("expected AR upstream https://ghcr.io, got %q", gcp.arUpstream)
+	}
+	if gcp.schedURI != "https://stream-cab-server-xyz.a.run.app/internal/auto-update" {
+		t.Fatalf("unexpected scheduler URI: %q", gcp.schedURI)
+	}
+	if !strings.HasPrefix(gcp.schedAuth, "Bearer ") || len(gcp.schedAuth) < 20 {
+		t.Fatalf("unexpected scheduler auth header: %q", gcp.schedAuth)
+	}
+
+	var foundOrigins, foundPrefix bool
+	for _, ev := range gcp.runService.Template.Containers[0].Env {
+		if ev.Name == "ALLOWED_FRONTEND_ORIGINS" && ev.Value == "https://play.example.test,https://manage.example.test" {
+			foundOrigins = true
+		}
+		if ev.Name == "TITLE_PREFIX" && ev.Value == "Club Replay" {
+			foundPrefix = true
+		}
+	}
+	if !foundOrigins || !foundPrefix {
+		t.Fatalf("missing ALLOWED_FRONTEND_ORIGINS (%v) or TITLE_PREFIX (%v) in Cloud Run env: %+v", foundOrigins, foundPrefix, gcp.runService.Template.Containers[0].Env)
+	}
+
+	// Verify entry was persisted in directory.
+	entry, err := dir.Get(context.Background(), "club-main")
+	if err != nil {
+		t.Fatalf("expected club-main in directory: %v", err)
+	}
+	if entry.APIURL != "https://stream-cab-server-xyz.a.run.app" || !entry.HasOwner("club@example.com") {
+		t.Fatalf("unexpected directory entry: %+v", entry)
+	}
+
+	// 6. Configure OAuth preserves ALLOWED_FRONTEND_ORIGINS and TITLE_PREFIX.
+	oauthBody := map[string]any{
+		"project_id":   "my-arcade-1",
+		"region":       "us-central1",
+		"service_name": "stream-cab-server",
+		"public_url":   "https://stream-cab-server-xyz.a.run.app",
+		"oauth_json":   `{"web":{"client_id":"target-cid","client_secret":"target-csec"}}`,
+	}
+	rawOAuth, _ := json.Marshal(oauthBody)
+	req = httptest.NewRequest(http.MethodPost, "https://manage.example.test/api/oauth", bytes.NewReader(rawOAuth))
+	req.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"oauth_ready":true`) {
+		t.Fatalf("unexpected /api/oauth: %d %s", rec.Code, rec.Body.String())
+	}
+	if gcp.secrets[secretGoogleCID] != "target-cid" || gcp.secrets[secretGoogleCSec] != "target-csec" {
+		t.Fatalf("expected target OAuth secrets in Secret Manager, got %+v", gcp.secrets)
+	}
+	var foundCID, foundAdmin, preservedOrigins, preservedPrefix bool
+	for _, ev := range gcp.runService.Template.Containers[0].Env {
+		switch ev.Name {
+		case "GOOGLE_CLIENT_ID":
+			foundCID = ev.ValueSource != nil && ev.ValueSource.SecretKeyRef.Secret == secretGoogleCID
+		case "ADMIN_EMAILS":
+			foundAdmin = ev.Value == "club@example.com"
+		case "ALLOWED_FRONTEND_ORIGINS":
+			preservedOrigins = ev.Value == "https://play.example.test,https://manage.example.test"
+		case "TITLE_PREFIX":
+			preservedPrefix = ev.Value == "Club Replay"
+		}
+	}
+	if !foundCID || !foundAdmin || !preservedOrigins || !preservedPrefix {
+		t.Fatalf("expected merged env vars (cid=%v admin=%v origins=%v prefix=%v)", foundCID, foundAdmin, preservedOrigins, preservedPrefix)
+	}
+
+	// 7. Logout revokes token & clears session.
+	req = httptest.NewRequest(http.MethodPost, "https://manage.example.test/api/logout", nil)
+	req.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("unexpected /api/logout: %d", rec.Code)
+	}
+	if gcp.revokedTok != "fake-access-token" {
+		t.Fatalf("expected token revoke on logout, got %q", gcp.revokedTok)
+	}
+	req = httptest.NewRequest(http.MethodGet, "https://manage.example.test/api/projects", nil)
+	req.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after logout, got %d", rec.Code)
+	}
+}
+
+func TestHostRoutingAndPrivacy(t *testing.T) {
+	gcp := newFakeGCP()
+	ts := gcp.server(t)
+	defer ts.Close()
+
+	dir := NewMemoryDirectoryStore()
+	if _, err := dir.Upsert(context.Background(), ArcadeEntry{
+		Slug:        "neon-room",
+		Name:        `Neon "Room" <1> & Co`,
+		APIURL:      "https://neon-backend.a.run.app",
+		OwnerEmails: []string{"secret-owner@example.com"},
+		ProjectID:   "secret-gcp-proj",
+		Region:      "us-west1",
+		ServiceName: "stream-cab-server",
+	}, "secret-owner@example.com", false); err != nil {
+		t.Fatalf("seed dir: %v", err)
+	}
+
+	srv := newTestServer(t, ts, "https://play.example.test", "https://manage.example.test", dir, nil)
+
+	// Users host landing page.
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://play.example.test/", nil))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "stream_cab_recent_player") && !strings.Contains(rec.Body.String(), "Open an arcade") {
+		t.Fatalf("unexpected users landing: %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "https://manage.example.test") {
+		t.Fatalf("expected admin_base_url injected into users landing config")
+	}
+
+	// Users host must NOT expose /deploy, /api/deploy, /api/directory list-all, or /auth/google/login.
+	for _, path := range []string{"/deploy", "/auth/google/login", "/api/directory", "/api/directory/check?slug=neon-room"} {
+		rec = httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://play.example.test"+path, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("users host %s returned %d, want 404", path, rec.Code)
+		}
+	}
+
+	// Users host single-slug lookup returns ONLY PublicArcadeEntry.
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://play.example.test/api/directory/neon-room", nil))
+	if rec.Code != 200 {
+		t.Fatalf("directory get failed: %d %s", rec.Code, rec.Body.String())
+	}
+	raw := rec.Body.String()
+	for _, secret := range []string{"secret-owner@example.com", "secret-gcp-proj", "owner_emails", "project_id", "us-west1"} {
+		if strings.Contains(raw, secret) {
+			t.Fatalf("public directory endpoint leaked %q: %s", secret, raw)
+		}
+	}
+
+	// Users host /{slug} injects properly escaped meta tag and dynamic CSP.
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://play.example.test/neon-room", nil))
+	if rec.Code != 200 {
+		t.Fatalf("users /{slug} returned %d", rec.Code)
+	}
+	csp := rec.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "connect-src 'self' https://neon-backend.a.run.app") ||
+		!strings.Contains(csp, "img-src 'self' https://neon-backend.a.run.app") ||
+		!strings.Contains(csp, "media-src 'self' https://neon-backend.a.run.app") {
+		t.Fatalf("unexpected dynamic CSP: %q", csp)
+	}
+	meta := extractMetaContent(t, rec.Body.String(), "stream-cab-hub")
+	var parsed hubArcadeMeta
+	if err := json.Unmarshal([]byte(meta), &parsed); err != nil {
+		t.Fatalf("failed to decode injected meta JSON %q: %v", meta, err)
+	}
+	if parsed.Mode != "player" || parsed.APIBase != "https://neon-backend.a.run.app" || parsed.ArcadeName != `Neon "Room" <1> & Co` {
+		t.Fatalf("unexpected injected meta: %+v", parsed)
+	}
+
+	// Users host missing slug returns clean 404.
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://play.example.test/missing-arcade", nil))
+	if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "Arcade not found") {
+		t.Fatalf("expected 404 HTML for missing slug, got %d", rec.Code)
+	}
+
+	// Admin host landing page has NO OAuth trigger redirect to cloud-platform scope.
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://manage.example.test/", nil))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Deploy New Arcade") || strings.Contains(rec.Body.String(), "/auth/google/login") {
+		t.Fatalf("unexpected admin home: %d", rec.Code)
+	}
+
+	// Admin host /deploy serves installer wizard.
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://manage.example.test/deploy", nil))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Deploy to your own Google Cloud project") {
+		t.Fatalf("unexpected /deploy page: %d", rec.Code)
+	}
+
+	// Admin host /{slug} injects mode="admin" and dynamic CSP.
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://manage.example.test/neon-room", nil))
+	if rec.Code != 200 {
+		t.Fatalf("admin /{slug} returned %d", rec.Code)
+	}
+	meta = extractMetaContent(t, rec.Body.String(), "stream-cab-hub")
+	if err := json.Unmarshal([]byte(meta), &parsed); err != nil {
+		t.Fatalf("decode admin meta: %v", err)
+	}
+	if parsed.Mode != "admin" {
+		t.Fatalf("expected mode=admin, got %q", parsed.Mode)
+	}
+
+	// Admin host /api/directory/check never leaks owner emails or backend URL.
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://manage.example.test/api/directory/check?slug=neon-room", nil))
+	if rec.Code != 200 {
+		t.Fatalf("directory check returned %d", rec.Code)
+	}
+	checkBody := rec.Body.String()
+	if !strings.Contains(checkBody, `"available":false`) || !strings.Contains(checkBody, `"owned_by_you":false`) {
+		t.Fatalf("unexpected check response: %s", checkBody)
+	}
+	if strings.Contains(checkBody, "secret-owner@example.com") || strings.Contains(checkBody, "neon-backend.a.run.app") {
+		t.Fatalf("directory check leaked metadata: %s", checkBody)
+	}
+
+	// Admin host /api/directory/check returns available=true for free slug and error for reserved.
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://manage.example.test/api/directory/check?slug=brand-new", nil))
+	if !strings.Contains(rec.Body.String(), `"available":true`) {
+		t.Fatalf("expected available=true, got %s", rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://manage.example.test/api/directory/check?slug=deploy", nil))
+	if !strings.Contains(rec.Body.String(), `"available":false`) || !strings.Contains(rec.Body.String(), "reserved") {
+		t.Fatalf("expected reserved error, got %s", rec.Body.String())
+	}
+
+	// Static assets from cloudserver & hub are served on both hosts.
+	for _, host := range []string{"play.example.test", "manage.example.test"} {
+		for _, p := range []string{"/static/styles.css", "/hub-static/styles.css", "/privacy"} {
+			rec = httptest.NewRecorder()
+			srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://"+host+p, nil))
+			if rec.Code != 200 {
+				t.Errorf("host %s %s returned %d, want 200", host, p, rec.Code)
+			}
+		}
+	}
+}
+
+func TestSingleHostMode(t *testing.T) {
+	gcp := newFakeGCP()
+	ts := gcp.server(t)
+	defer ts.Close()
+
+	dir := NewMemoryDirectoryStore()
+	if _, err := dir.Upsert(context.Background(), ArcadeEntry{
+		Slug:        "local-cab",
+		Name:        "Local Cab",
+		APIURL:      "https://local-backend.a.run.app",
+		OwnerEmails: []string{"owner@example.com"},
+	}, "owner@example.com", false); err != nil {
+		t.Fatalf("seed dir: %v", err)
+	}
+
+	srv := newTestServer(t, ts, "http://localhost:8080", "http://localhost:8080", dir, nil)
+
+	// / -> users landing
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://localhost:8080/", nil))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Open an arcade") {
+		t.Fatalf("expected users landing on /, got %d", rec.Code)
+	}
+
+	// /admin -> admin home
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://localhost:8080/admin", nil))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Deploy New Arcade") {
+		t.Fatalf("expected admin home on /admin, got %d", rec.Code)
+	}
+
+	// /deploy -> deploy wizard
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://localhost:8080/deploy", nil))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Deploy to your own Google Cloud project") {
+		t.Fatalf("expected deploy page on /deploy, got %d", rec.Code)
+	}
+
+	// /{slug} -> player mode
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://localhost:8080/local-cab", nil))
+	var parsed hubArcadeMeta
+	if err := json.Unmarshal([]byte(extractMetaContent(t, rec.Body.String(), "stream-cab-hub")), &parsed); err != nil {
+		t.Fatalf("decode player meta: %v", err)
+	}
+	if parsed.Mode != "player" {
+		t.Fatalf("expected mode=player on /{slug}, got %q", parsed.Mode)
+	}
+
+	// /admin/{slug} -> admin mode
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://localhost:8080/admin/local-cab", nil))
+	if err := json.Unmarshal([]byte(extractMetaContent(t, rec.Body.String(), "stream-cab-hub")), &parsed); err != nil {
+		t.Fatalf("decode admin meta: %v", err)
+	}
+	if parsed.Mode != "admin" {
+		t.Fatalf("expected mode=admin on /admin/{slug}, got %q", parsed.Mode)
+	}
+}
+
+func TestDirectoryRegisterHealthzAndDelete(t *testing.T) {
+	gcp := newFakeGCP()
+	ts := gcp.server(t)
+	defer ts.Close()
+
+	healthyBackend := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer healthyBackend.Close()
+
+	badJSONBackend := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`not json`))
+	}))
+	defer badJSONBackend.Close()
+
+	dir := NewMemoryDirectoryStore()
+	srv := newTestServer(t, ts, "https://play.example.test", "https://manage.example.test", dir, []string{"hubadmin@example.com"})
+	srv.healthClient = healthyBackend.Client()
+
+	// Unauthenticated POST /api/directory returns 401.
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "https://manage.example.test/api/directory", strings.NewReader(`{"slug":"my-cab","name":"My Cab","api_url":"`+healthyBackend.URL+`"}`)))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", rec.Code)
+	}
+
+	cookie := doLogin(t, srv, "manage.example.test")
+
+	// Rejects HTTP (non-HTTPS) api_url.
+	req := httptest.NewRequest(http.MethodPost, "https://manage.example.test/api/directory", strings.NewReader(`{"slug":"my-cab","name":"My Cab","api_url":"http://insecure.example.com"}`))
+	req.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for http:// api_url, got %d", rec.Code)
+	}
+
+	// Rejects backend whose /healthz returns non-JSON.
+	srv.healthClient = badJSONBackend.Client()
+	req = httptest.NewRequest(http.MethodPost, "https://manage.example.test/api/directory", strings.NewReader(`{"slug":"my-cab","name":"My Cab","api_url":"`+badJSONBackend.URL+`"}`))
+	req.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for non-JSON /healthz, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Accepts valid HTTPS backend returning 200 JSON on /healthz.
+	srv.healthClient = healthyBackend.Client()
+	req = httptest.NewRequest(http.MethodPost, "https://manage.example.test/api/directory", strings.NewReader(`{"slug":"my-cab","name":"My Cab","api_url":"`+healthyBackend.URL+`"}`))
+	req.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"player_url":"https://play.example.test/my-cab"`) {
+		t.Fatalf("expected 200 register, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Seed a slug owned by someone else -> DELETE returns 403.
+	if _, err := dir.Upsert(context.Background(), ArcadeEntry{
+		Slug:        "other-cab",
+		Name:        "Other Cab",
+		APIURL:      healthyBackend.URL,
+		OwnerEmails: []string{"other@example.com"},
+	}, "other@example.com", false); err != nil {
+		t.Fatalf("seed other-cab: %v", err)
+	}
+	req = httptest.NewRequest(http.MethodDelete, "https://manage.example.test/api/directory/other-cab", nil)
+	req.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 deleting other owner's slug, got %d", rec.Code)
+	}
+
+	// Owner can delete their own slug.
+	req = httptest.NewRequest(http.MethodDelete, "https://manage.example.test/api/directory/my-cab", nil)
+	req.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 deleting owned slug, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func extractMetaContent(t *testing.T, page, metaName string) string {
+	t.Helper()
+	needle := `<meta name="` + metaName + `" content="`
+	idx := strings.Index(page, needle)
+	if idx == -1 {
+		t.Fatalf("meta tag %q not found in HTML", metaName)
+	}
+	rest := page[idx+len(needle):]
+	end := strings.Index(rest, `"`)
+	if end == -1 {
+		t.Fatalf("unterminated meta tag %q", metaName)
+	}
+	return html.UnescapeString(rest[:end])
+}

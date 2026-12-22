@@ -16,7 +16,7 @@ import (
 )
 
 func TestResumableChunkedUploadWithRetry(t *testing.T) {
-	data := bytes.Repeat([]byte("PIU-VIDEO-DATA!"), 20000) // ~300 KB
+	data := bytes.Repeat([]byte("CAB-VIDEO-DATA!"), 20000) // ~300 KB
 	videoPath := filepath.Join(t.TempDir(), "replay.mkv")
 	if err := os.WriteFile(videoPath, data, 0o644); err != nil {
 		t.Fatalf("write video: %v", err)
@@ -87,7 +87,7 @@ func TestResumableChunkedUploadWithRetry(t *testing.T) {
 	videoID, err := uploader.Upload(context.Background(), UploadRequest{
 		AccessToken: "tok-123",
 		FilePath:    videoPath,
-		Title:       "PIU Replay — Test",
+		Title:       "Cab Replay — Test",
 		Privacy:     "unlisted",
 		OnProgress: func(up, total int64) {
 			lastUploaded = up

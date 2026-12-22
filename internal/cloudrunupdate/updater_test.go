@@ -17,10 +17,10 @@ func TestImageForTagLowercasesRepo(t *testing.T) {
 		ProjectID:  "my-proj",
 		Region:     "us-central1",
 		ARRepo:     "ghcr",
-		GitHubRepo: "KevinMost/PIU-YT-Uploader",
+		GitHubRepo: "KevinMost/Stream-Cab",
 	}
 	got := u.ImageForTag("v0.3.0")
-	want := "us-central1-docker.pkg.dev/my-proj/ghcr/kevinmost/piu-yt-uploader:v0.3.0"
+	want := "us-central1-docker.pkg.dev/my-proj/ghcr/kevinmost/stream-cab:v0.3.0"
 	if got != want {
 		t.Fatalf("ImageForTag = %q, want %q", got, want)
 	}
@@ -36,7 +36,7 @@ func TestUpdateToTagPreservesTemplateAndDeletesRevision(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
-		if r.URL.Path != "/v2/projects/p1/locations/us-central1/services/piu-yt-uploader" {
+		if r.URL.Path != "/v2/projects/p1/locations/us-central1/services/stream-cab-server" {
 			http.NotFound(w, r)
 			return
 		}
@@ -45,12 +45,12 @@ func TestUpdateToTagPreservesTemplateAndDeletesRevision(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"etag": "etag-123",
 				"template": map[string]any{
-					"revision":       "piu-yt-uploader-00042-abc",
+					"revision":       "stream-cab-server-00042-abc",
 					"serviceAccount": "123-compute@developer.gserviceaccount.com",
 					"scaling":        map[string]any{"minInstanceCount": 0, "maxInstanceCount": 3},
 					"containers": []map[string]any{
 						{
-							"image": "us-central1-docker.pkg.dev/p1/ghcr/kevinmost/piu-yt-uploader:v0.2.0",
+							"image": "us-central1-docker.pkg.dev/p1/ghcr/kevinmost/stream-cab:v0.2.0",
 							"env":   []map[string]any{{"name": "STORE_BACKEND", "value": "firestore"}},
 						},
 					},
@@ -72,7 +72,7 @@ func TestUpdateToTagPreservesTemplateAndDeletesRevision(t *testing.T) {
 	u := &Updater{
 		ProjectID:      "p1",
 		Region:         "us-central1",
-		ServiceName:    "piu-yt-uploader",
+		ServiceName:    "stream-cab-server",
 		CurrentVersion: "v0.2.0",
 		RunAPIBase:     srv.URL,
 		TokenSource:    oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "fake-gcp-tok"}),
@@ -87,7 +87,7 @@ func TestUpdateToTagPreservesTemplateAndDeletesRevision(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpdateToTag: %v", err)
 	}
-	wantImg := "us-central1-docker.pkg.dev/p1/ghcr/kevinmost/piu-yt-uploader:v0.3.0"
+	wantImg := "us-central1-docker.pkg.dev/p1/ghcr/kevinmost/stream-cab:v0.3.0"
 	if img != wantImg {
 		t.Fatalf("returned image = %q, want %q", img, wantImg)
 	}

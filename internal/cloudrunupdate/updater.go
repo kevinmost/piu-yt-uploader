@@ -16,13 +16,13 @@ import (
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 
-	"github.com/kevinmost/piu-yt-uploader/internal/updater"
+	"github.com/kevinmost/stream-cab/internal/updater"
 )
 
 const (
 	defaultRunAPIBase    = "https://run.googleapis.com"
 	defaultGitHubAPIBase = "https://api.github.com"
-	defaultGitHubRepo    = "kevinmost/piu-yt-uploader"
+	defaultGitHubRepo    = "kevinmost/stream-cab"
 	defaultARRepo        = "ghcr"
 	defaultCacheTTL      = 5 * time.Minute
 )

@@ -20,7 +20,7 @@ const (
 // console under conhost.exe --headless.
 func scheduleSelfRestart(taskName string, logger *slog.Logger) {
 	if taskName == "" {
-		logger.Info("Agent updated; automatic Task Scheduler restart disabled (restart manually)")
+		logger.Info("Daemon updated; automatic Task Scheduler restart disabled (restart manually)")
 		return
 	}
 	script := fmt.Sprintf("ping -n 3 127.0.0.1 >NUL & schtasks /Run /TN \"%s\"", taskName)
@@ -30,7 +30,7 @@ func scheduleSelfRestart(taskName string, logger *slog.Logger) {
 		CreationFlags: createNoWindow | detachedProcess,
 	}
 	if err := cmd.Start(); err != nil {
-		logger.Error("Failed to schedule agent restart after update", "task_name", taskName, "err", err)
+		logger.Error("Failed to schedule daemon restart after update", "task_name", taskName, "err", err)
 		return
 	}
 	_ = cmd.Process.Release()

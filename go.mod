@@ -1,4 +1,4 @@
-module github.com/kevinmost/piu-yt-uploader
+module github.com/kevinmost/stream-cab
 
 go 1.26.0
 

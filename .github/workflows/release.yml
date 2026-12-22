@@ -50,10 +50,10 @@ jobs:
         run: |
           mkdir -p dist
           GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${TAG}" \
-            -o dist/piu-yt-agent-windows-amd64.exe ./cmd/agent
+            -o dist/stream-cab-daemon-windows-amd64.exe ./cmd/daemon
           GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${TAG}" \
-            -o dist/piu-yt-agent-linux-amd64 ./cmd/agent
-          (cd dist && sha256sum piu-yt-* > checksums.txt)
+            -o dist/stream-cab-daemon-linux-amd64 ./cmd/daemon
+          (cd dist && sha256sum stream-cab-* > checksums.txt)
           cat dist/checksums.txt
 
       - name: Log in to GitHub Container Registry
@@ -83,6 +83,6 @@ jobs:
             gh release upload "${TAG}" dist/* --clobber
           else
             gh release create "${TAG}" dist/* \
-              --title "PIU Replay Uploader ${TAG}" \
+              --title "Stream Cab ${TAG}" \
               --generate-notes
           fi

@@ -12,7 +12,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/kevinmost/piu-yt-uploader/internal/crypto"
+	"github.com/kevinmost/stream-cab/internal/crypto"
 )
 
 // FirestoreStore implements Store on Google Cloud Firestore without requiring custom composite indexes.
@@ -329,7 +329,7 @@ func (s *FirestoreStore) GetCabByTokenHash(ctx context.Context, tokenHash string
 	if tokenHash == "" {
 		return Cab{}, ErrNotFound
 	}
-	it := s.client.Collection("cabs").Where("agent_token_hash", "==", tokenHash).Limit(1).Documents(ctx)
+	it := s.client.Collection("cabs").Where("daemon_token_hash", "==", tokenHash).Limit(1).Documents(ctx)
 	defer it.Stop()
 
 	snap, err := it.Next()
@@ -402,12 +402,12 @@ func (s *FirestoreStore) DeleteCab(ctx context.Context, cabID string) error {
 	return nil
 }
 
-func (s *FirestoreStore) UpdateCabHeartbeat(ctx context.Context, cabID string, obsConnected, replayActive bool, obsVersion, agentVersion string, seenAt time.Time) error {
+func (s *FirestoreStore) UpdateCabHeartbeat(ctx context.Context, cabID string, obsConnected, replayActive bool, obsVersion, daemonVersion string, seenAt time.Time) error {
 	_, err := s.client.Collection("cabs").Doc(cabID).Update(ctx, []firestore.Update{
 		{Path: "obs_connected", Value: obsConnected},
 		{Path: "replay_buffer_active", Value: replayActive},
 		{Path: "obs_version", Value: obsVersion},
-		{Path: "agent_version", Value: agentVersion},
+		{Path: "daemon_version", Value: daemonVersion},
 		{Path: "last_seen_at", Value: seenAt.UTC()},
 	})
 	return err
@@ -614,7 +614,7 @@ func (s *FirestoreStore) ListPendingCommandsByCab(ctx context.Context, cabID str
 		cmd := fromFSCommand(doc)
 		if !cmd.ExpiresAt.IsZero() && now.After(cmd.ExpiresAt) {
 			cmd.Status = CommandFailed
-			cmd.ErrorMessage = "Timed out waiting for cab agent"
+			cmd.ErrorMessage = "Timed out waiting for cab daemon"
 			_ = s.UpdateCommand(ctx, cmd)
 			continue
 		}

@@ -36,21 +36,18 @@ html, body {
 
 .hidden { display: none !important; }
 
-.brand { display: flex; align-items: center; gap: 14px; }
+.brand { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.brand-left { display: flex; align-items: center; gap: 14px; min-width: 0; }
+.brand-text { min-width: 0; }
 .brand h1 { margin: 0; font-size: 1.35rem; font-weight: 750; letter-spacing: -0.02em; }
 .subtitle { margin: 2px 0 0; color: var(--muted); font-size: 0.88rem; }
 
 .brand-mark {
   width: 44px; height: 44px; flex: 0 0 44px;
   border-radius: 12px; background: var(--surface-2); border: 1px solid var(--border);
-  position: relative;
+  display: flex; align-items: center; justify-content: center; overflow: hidden;
 }
-.brand-mark .step { position: absolute; width: 11px; height: 11px; border-radius: 3px; }
-.brand-mark .tl { top: 6px; left: 6px; background: var(--accent-1); }
-.brand-mark .tr { top: 6px; right: 6px; background: var(--accent-1); }
-.brand-mark .center { top: 50%; left: 50%; transform: translate(-50%, -50%); background: #facc15; }
-.brand-mark .bl { bottom: 6px; left: 6px; background: var(--accent-2); }
-.brand-mark .br { bottom: 6px; right: 6px; background: var(--accent-2); }
+.brand-mark svg { display: block; width: 44px; height: 44px; }
 
 .cab-bar {
   display: flex;
@@ -309,6 +306,11 @@ html, body {
   background: rgba(239, 68, 68, 0.12);
   color: #fecaca;
 }
+
+.player-link-card { margin-bottom: 14px; border-color: rgba(59, 130, 246, 0.45); background: rgba(59, 130, 246, 0.08); }
+.player-link-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.link-box { text-decoration: none; color: #93c5fd; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.link-box:hover { text-decoration: underline; }
 
 .server-version-card { margin-bottom: 14px; }
 .server-version-row {

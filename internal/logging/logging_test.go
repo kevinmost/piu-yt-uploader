@@ -86,7 +86,7 @@ func TestNewCloudLogger(t *testing.T) {
 
 func TestRollingWriterRotationAndBackups(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "nested", "logs")
-	logPath := filepath.Join(dir, "agent.log")
+	logPath := filepath.Join(dir, "daemon.log")
 
 	const maxBytes = 100
 	const maxBackups = 3
@@ -160,13 +160,13 @@ func TestRollingWriterConcurrent(t *testing.T) {
 	wg.Wait()
 }
 
-func TestNewAgentLogger(t *testing.T) {
-	logPath := filepath.Join(t.TempDir(), "sub", "agent.log")
-	logger, closer, err := NewAgentLogger(logPath, slog.LevelDebug)
+func TestNewDaemonLogger(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "sub", "daemon.log")
+	logger, closer, err := NewDaemonLogger(logPath, slog.LevelDebug)
 	if err != nil {
-		t.Fatalf("NewAgentLogger: %v", err)
+		t.Fatalf("NewDaemonLogger: %v", err)
 	}
-	logger.Info("agent booted", "version", "test-1.0")
+	logger.Info("daemon booted", "version", "test-1.0")
 	if err := closer.Close(); err != nil {
 		t.Fatalf("closer.Close: %v", err)
 	}
@@ -176,14 +176,14 @@ func TestNewAgentLogger(t *testing.T) {
 		t.Fatalf("ReadFile: %v", err)
 	}
 	content := string(data)
-	if !strings.Contains(content, "agent booted") || !strings.Contains(content, "version=test-1.0") {
+	if !strings.Contains(content, "daemon booted") || !strings.Contains(content, "version=test-1.0") {
 		t.Errorf("log file missing expected output: %q", content)
 	}
 
 	// Disabled file logging ("") should still succeed with non-nil closer.
-	stdoutLogger, noopCloser, err := NewAgentLogger("", slog.LevelInfo)
+	stdoutLogger, noopCloser, err := NewDaemonLogger("", slog.LevelInfo)
 	if err != nil {
-		t.Fatalf("NewAgentLogger empty path: %v", err)
+		t.Fatalf("NewDaemonLogger empty path: %v", err)
 	}
 	if stdoutLogger == nil || noopCloser == nil {
 		t.Fatalf("expected non-nil logger and closer")

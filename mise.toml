@@ -23,30 +23,32 @@ description = "Run Go test suite with race detector"
 run = "go test -race ./..."
 
 [tasks.lint]
-description = "Run vet, JS syntax checks, and shell syntax checks"
+description = "Run vet, JS syntax checks, shell syntax checks, and TOML checks"
 depends = ["vet"]
 tools = { node = "22" }
 run = """
-node --check internal/cloudserver/static/app.js
-node --check internal/installer/static/app.js
+set -euo pipefail
+for f in internal/cloudserver/static/*.js internal/hub/static/*.js; do
+  node --check "$f"
+done
 bash -n deploy/*.sh
 python3 -c 'import tomllib; tomllib.load(open("mise.toml","rb")); tomllib.load(open("fnox.toml","rb"))'
 """
 
 [tasks.build]
-description = "Build static binaries for server, installer, and Windows agent"
+description = "Build static binaries for server, hub, and Windows daemon"
 run = """
 mkdir -p dist
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/server ./cmd/server
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/installer ./cmd/installer
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/piu-yt-agent-windows-amd64.exe ./cmd/agent
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/hub ./cmd/hub
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/stream-cab-daemon-windows-amd64.exe ./cmd/daemon
 """
 
 [tasks."secrets:keygen"]
-description = "Generate a dedicated age identity at ~/.config/fnox/piu-yt-uploader-age.txt (fails if it already exists)"
+description = "Generate a dedicated age identity at ~/.config/fnox/stream-cab-age.txt (fails if it already exists)"
 run = """
 set -euo pipefail
-KEY_PATH="${HOME}/.config/fnox/piu-yt-uploader-age.txt"
+KEY_PATH="${HOME}/.config/fnox/stream-cab-age.txt"
 mkdir -p "$(dirname "${KEY_PATH}")"
 if [ -e "${KEY_PATH}" ]; then
   echo "ERROR: Age identity already exists at ${KEY_PATH}." >&2
@@ -64,7 +66,7 @@ echo "Public recipient (paste into recipients = [...] in fnox.toml):"
 echo "  $(age-keygen -y "${KEY_PATH}")"
 echo ""
 echo "Next steps:"
-echo "  1. Save the contents of ${KEY_PATH} in 1Password."
+echo "  1. Save the contents of ${KEY_PATH} in your password manager."
 echo "  2. Add the same private key as GitHub Actions secret FNOX_AGE_KEY."
 echo "  3. Add the public recipient above to [providers.age].recipients in fnox.toml."
 """
@@ -78,8 +80,8 @@ description = "Verify fnox secrets resolve cleanly"
 run = "fnox check --all"
 
 [tasks."fnox:store-gcloud-api-credentials"]
-description = "Guided setup to create the installer's Google OAuth client and encrypt its ID/secret into fnox.toml"
-run = "fnox exec -- bash deploy/store-installer-oauth.sh"
+description = "Guided setup to create the Hub's Google OAuth client and encrypt its ID/secret into fnox.toml"
+run = "fnox exec -- bash deploy/store-hub-oauth.sh"
 
 [tasks."gcloud:auth"]
 description = "Sign into Google Cloud interactively inside the hermetic .gcloud/ dir"
@@ -97,43 +99,41 @@ fnox exec -- sh -c '
 '
 """
 
-[tasks."installer:bootstrap-sa"]
-description = "Create a deployer service account and store its JSON key encrypted in fnox.toml"
-run = "fnox exec -- bash deploy/bootstrap-installer-sa.sh"
+[tasks."hub:bootstrap-sa"]
+description = "Create a Hub deployer service account, ensure Firestore, and store its JSON key encrypted in fnox.toml"
+run = "fnox exec -- bash deploy/bootstrap-hub-sa.sh"
 
-[tasks."installer:dev"]
-description = "Run the web installer locally using fnox secrets"
+[tasks."hub:dev"]
+description = "Run the Stream Cab Hub locally (in-memory directory) using fnox secrets"
 run = """
 fnox exec -- sh -c '
-  export PUBLIC_BASE_URL="http://localhost:${PORT:-8080}"
-  export GOOGLE_CLIENT_ID="${INSTALLER_GOOGLE_CLIENT_ID:-${GOOGLE_CLIENT_ID:-}}"
-  export GOOGLE_CLIENT_SECRET="${INSTALLER_GOOGLE_CLIENT_SECRET:-${GOOGLE_CLIENT_SECRET:-}}"
-  exec go run ./cmd/installer
+  LOCAL_URL="http://localhost:${PORT:-8080}"
+  export USERS_BASE_URL="${LOCAL_URL}"
+  export ADMIN_BASE_URL="${LOCAL_URL}"
+  export GOOGLE_CLIENT_ID="${HUB_GOOGLE_CLIENT_ID:-${GOOGLE_CLIENT_ID:-}}"
+  export GOOGLE_CLIENT_SECRET="${HUB_GOOGLE_CLIENT_SECRET:-${GOOGLE_CLIENT_SECRET:-}}"
+  exec go run ./cmd/hub
 '
 """
 
-[tasks."installer:deploy"]
-description = "Deploy the hosted web installer to Cloud Run using fnox secrets and hermetic gcloud"
-run = "fnox exec -- bash deploy/deploy-installer.sh"
+[tasks."hub:deploy"]
+description = "Deploy the Stream Cab Hub to Cloud Run using fnox secrets and hermetic gcloud"
+run = "fnox exec -- bash deploy/deploy-hub.sh"
 
-[tasks."installer:logs"]
-description = "Read recent Cloud Run logs for the hosted web installer"
+[tasks."hub:logs"]
+description = "Read recent Cloud Run logs for the Stream Cab Hub"
 run = """
 fnox exec -- sh -c '
   if [ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" ] && [ -f "${GOOGLE_APPLICATION_CREDENTIALS}" ]; then
     export CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE="${GOOGLE_APPLICATION_CREDENTIALS}"
   fi
-  gcloud run services logs read "${INSTALLER_SERVICE_NAME:-piu-yt-installer}" \
-    --region="${INSTALLER_GCP_REGION:-us-central1}" \
-    --project="${INSTALLER_GCP_PROJECT_ID:?Set INSTALLER_GCP_PROJECT_ID in fnox.toml}" \
+  gcloud run services logs read "${HUB_SERVICE_NAME:-stream-cab-hub}" \
+    --region="${HUB_GCP_REGION:-us-central1}" \
+    --project="${HUB_GCP_PROJECT_ID:?Set HUB_GCP_PROJECT_ID in fnox.toml}" \
     --limit=100
 '
 """
 
 [tasks."server:dev"]
-description = "Run the main Cloud Run server locally (SQLite fallback)"
+description = "Run the per-arcade Cloud Run server locally (SQLite fallback)"
 run = "go run ./cmd/server"
-
-[tasks."server:deploy"]
-description = "Deploy the main multi-cab server to Cloud Run"
-run = "bash deploy/gcp-deploy.sh"

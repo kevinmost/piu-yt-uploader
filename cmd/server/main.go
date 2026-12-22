@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"net/http"
 	"os"
@@ -12,12 +13,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/kevinmost/piu-yt-uploader/internal/auth"
-	"github.com/kevinmost/piu-yt-uploader/internal/cloudrunupdate"
-	"github.com/kevinmost/piu-yt-uploader/internal/cloudserver"
-	"github.com/kevinmost/piu-yt-uploader/internal/cloudstore"
-	"github.com/kevinmost/piu-yt-uploader/internal/crypto"
-	"github.com/kevinmost/piu-yt-uploader/internal/logging"
+	"github.com/kevinmost/stream-cab/internal/auth"
+	"github.com/kevinmost/stream-cab/internal/cloudrunupdate"
+	"github.com/kevinmost/stream-cab/internal/cloudserver"
+	"github.com/kevinmost/stream-cab/internal/cloudstore"
+	"github.com/kevinmost/stream-cab/internal/crypto"
+	"github.com/kevinmost/stream-cab/internal/logging"
 )
 
 var version = "dev"
@@ -124,7 +125,13 @@ func main() {
 		}
 	}
 
-	releaseRepo := envOr("GITHUB_REPO", "kevinmost/piu-yt-uploader")
+	releaseRepo := envOr("GITHUB_REPO", "kevinmost/stream-cab")
+	var allowedFrontendOrigins []string
+	if rawOrigins := os.Getenv("ALLOWED_FRONTEND_ORIGINS"); rawOrigins != "" {
+		allowedFrontendOrigins = strings.Split(rawOrigins, ",")
+	}
+	signingSum := sha256.Sum256(key)
+
 	gcpRegion := strings.TrimSpace(os.Getenv("GCP_REGION"))
 	kService := strings.TrimSpace(os.Getenv("K_SERVICE"))
 	var runUpdater cloudserver.CloudRunUpdater
@@ -142,20 +149,22 @@ func main() {
 
 	googleClient := auth.NewGoogleClient(googleClientID, googleClientSecret, publicBaseURL+"/auth/google/callback")
 	srv := cloudserver.New(st, blobs, googleClient, cloudserver.Config{
-		GlobalAdmins:     globalAdmins,
-		SessionTTL:       90 * 24 * time.Hour,
-		SecureCookies:    secureCookies,
-		ReplayMaxAge:     time.Duration(envInt("REPLAY_MAX_AGE_HOURS", 48)) * time.Hour,
-		ReplayMaxFiles:   envInt("REPLAY_MAX_FILES", 20),
-		TitlePrefix:      envOr("TITLE_PREFIX", "PIU Replay"),
-		Location:         loc,
-		IdlePollSec:      envInt("AGENT_IDLE_POLL_SEC", 15),
-		ActivePollSec:    envInt("AGENT_ACTIVE_POLL_SEC", 2),
-		Logger:           logger,
-		ServerVersion:    version,
-		ReleaseRepo:      releaseRepo,
-		AutoUpdateSecret: strings.TrimSpace(os.Getenv("AUTO_UPDATE_SECRET")),
-		CloudRunUpdater:  runUpdater,
+		GlobalAdmins:           globalAdmins,
+		AllowedFrontendOrigins: allowedFrontendOrigins,
+		SigningSecret:          signingSum[:],
+		SessionTTL:             90 * 24 * time.Hour,
+		SecureCookies:          secureCookies,
+		ReplayMaxAge:           time.Duration(envInt("REPLAY_MAX_AGE_HOURS", 48)) * time.Hour,
+		ReplayMaxFiles:         envInt("REPLAY_MAX_FILES", 20),
+		TitlePrefix:            envOr("TITLE_PREFIX", "Cab Replay"),
+		Location:               loc,
+		IdlePollSec:            envInt("DAEMON_IDLE_POLL_SEC", 15),
+		ActivePollSec:          envInt("DAEMON_ACTIVE_POLL_SEC", 2),
+		Logger:                 logger,
+		ServerVersion:          version,
+		ReleaseRepo:            releaseRepo,
+		AutoUpdateSecret:       strings.TrimSpace(os.Getenv("AUTO_UPDATE_SECRET")),
+		CloudRunUpdater:        runUpdater,
 	})
 
 	httpSrv := &http.Server{
@@ -171,12 +180,13 @@ func main() {
 		_ = httpSrv.Shutdown(shutdownCtx)
 	}()
 
-	logger.Info("PIU Cloud Run server listening",
+	logger.Info("Stream Cab Cloud Run server listening",
 		"version", version,
 		"port", port,
 		"backend", backend,
 		"public_url", publicBaseURL,
 		"global_admins", len(cloudstore.NormalizeEmails(globalAdmins)),
+		"allowed_frontend_origins", len(allowedFrontendOrigins),
 		"log_level", logLevel.String(),
 	)
 

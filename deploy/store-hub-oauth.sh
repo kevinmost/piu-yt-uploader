@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Guided setup for the Stream Cab Hub's Google OAuth 2.0 Web Client.
+# Prints project-scoped Google Auth Platform links and exact callback URIs,
+# reads either a downloaded client_secret_*.json file or pasted credentials,
+# and encrypts them into fnox via stdin.
+
+PROJECT_ID="${HUB_GCP_PROJECT_ID:-}"
+ADMIN_BASE_URL="${HUB_ADMIN_BASE_URL:-}"
+ADMIN_BASE_URL="${ADMIN_BASE_URL%/}"
+
+if [ -z "${PROJECT_ID}" ]; then
+  echo "ERROR: HUB_GCP_PROJECT_ID is not set." >&2
+  echo "       Run: fnox set HUB_GCP_PROJECT_ID" >&2
+  exit 1
+fi
+if [ -z "${ADMIN_BASE_URL}" ]; then
+  echo "ERROR: HUB_ADMIN_BASE_URL is not set." >&2
+  echo "       Run: fnox set HUB_ADMIN_BASE_URL" >&2
+  echo "       Example: https://admin.example.com" >&2
+  exit 1
+fi
+
+CALLBACK_URL="${ADMIN_BASE_URL}/auth/google/callback"
+
+cat <<EOF
+=== Stream Cab Hub — Google OAuth Setup ===
+
+Project: ${PROJECT_ID}
+
+1. Open Google Auth Platform overview & configure the consent screen (if not done yet):
+   https://console.cloud.google.com/auth/overview?project=${PROJECT_ID}
+
+   Recommended scopes to include:
+     - openid
+     - email
+     - profile
+     - https://www.googleapis.com/auth/cloud-platform
+
+   Why cloud-platform?
+     ONLY the /deploy wizard requests this scope, so arcade owners can let the
+     Hub provision their own Cloud Run service, Firestore DB, GCS bucket, and
+     Secret Manager entries inside their own Google Cloud project. Player views
+     and normal arcade admin pages never request this scope.
+
+2. Create an OAuth 2.0 Web application client:
+   https://console.cloud.google.com/auth/clients/create?project=${PROJECT_ID}
+
+   Application type: Web application
+   Authorized JavaScript origins:
+     ${ADMIN_BASE_URL}
+   Authorized redirect URIs:
+     ${CALLBACK_URL}
+
+EOF
+
+if [ ! -t 0 ]; then
+  echo "ERROR: Interactive input required to enter OAuth credentials." >&2
+  exit 1
+fi
+
+CLIENT_ID=""
+CLIENT_SECRET=""
+
+read -r -p "Path to downloaded client_secret_*.json (leave blank to paste ID & secret): " JSON_PATH
+if [ -n "${JSON_PATH}" ]; then
+  # Expand leading ~ safely.
+  JSON_PATH="${JSON_PATH/#\~/${HOME}}"
+  if [ ! -f "${JSON_PATH}" ]; then
+    echo "ERROR: File not found: ${JSON_PATH}" >&2
+    exit 1
+  fi
+  if command -v jq >/dev/null 2>&1; then
+    CLIENT_ID="$(jq -r '(.web.client_id // .installed.client_id // .client_id // empty)' "${JSON_PATH}")"
+    CLIENT_SECRET="$(jq -r '(.web.client_secret // .installed.client_secret // .client_secret // empty)' "${JSON_PATH}")"
+  elif command -v python3 >/dev/null 2>&1; then
+    read -r CLIENT_ID CLIENT_SECRET < <(python3 -c '
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    doc = json.load(f)
+block = doc.get("web") or doc.get("installed") or doc
+print(block.get("client_id", ""), block.get("client_secret", ""))
+' "${JSON_PATH}")
+  else
+    echo "ERROR: Neither jq nor python3 is available to parse ${JSON_PATH}." >&2
+    exit 1
+  fi
+else
+  read -r -p "OAuth Client ID: " CLIENT_ID
+  read -r -s -p "OAuth Client Secret (hidden): " CLIENT_SECRET
+  echo ""
+fi
+
+CLIENT_ID="$(printf '%s' "${CLIENT_ID}" | tr -d '[:space:]')"
+CLIENT_SECRET="$(printf '%s' "${CLIENT_SECRET}" | tr -d '[:space:]')"
+
+if [ -z "${CLIENT_ID}" ] || [ -z "${CLIENT_SECRET}" ]; then
+  echo "ERROR: Both client ID and client secret are required." >&2
+  exit 1
+fi
+
+echo "==> Encrypting HUB_GOOGLE_CLIENT_ID into fnox..."
+printf '%s' "${CLIENT_ID}" | fnox set HUB_GOOGLE_CLIENT_ID
+
+echo "==> Encrypting HUB_GOOGLE_CLIENT_SECRET into fnox..."
+printf '%s' "${CLIENT_SECRET}" | fnox set HUB_GOOGLE_CLIENT_SECRET
+
+echo ""
+echo "Done! Hub Google OAuth credentials are encrypted in fnox."
+echo "Next step: mise run hub:deploy"

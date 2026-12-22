@@ -1,6 +1,6 @@
 # Local config and secrets
 config.json
-agent.json
+daemon.json
 .env
 .gcloud/
 fnox.local.toml
@@ -9,13 +9,11 @@ mise.local.toml
 .mise.local.toml
 data/
 data-server/
-data-agent/
+data-daemon/
 
 # Built binaries
-/piu-yt-uploader
-/piu-yt-uploader.exe
-/piu-yt-agent
-/piu-yt-agent.exe
+/stream-cab-daemon
+/stream-cab-daemon.exe
 /server
-/installer
+/hub
 /dist/

@@ -48,7 +48,7 @@ type nativeCodec struct{}
 func (nativeCodec) Seal(plain []byte) ([]byte, error) {
 	in := newBlob(plain)
 	var out dataBlob
-	desc, _ := syscall.UTF16PtrFromString("piu-yt-uploader secrets")
+	desc, _ := syscall.UTF16PtrFromString("stream-cab secrets")
 
 	r, _, err := procCryptProtectData.Call(
 		uintptr(unsafe.Pointer(in)),

@@ -1,4 +1,4 @@
-package installer
+package hub
 
 import (
 	"bytes"
@@ -32,16 +32,17 @@ var RequiredAPIs = []string{
 }
 
 const (
-	defaultServiceName = "piu-yt-uploader"
+	defaultServiceName = "stream-cab-server"
 	defaultARRepo      = "ghcr"
 	defaultRegion      = "us-central1"
 	defaultTimezone    = "America/New_York"
-	defaultGitHubRepo  = "kevinmost/piu-yt-uploader"
+	defaultGitHubRepo  = "kevinmost/stream-cab"
+	defaultTitlePrefix = "Cab Replay"
 
-	secretEncryptionKey = "piu-token-encryption-key"
-	secretAutoUpdate    = "piu-auto-update-secret"
-	secretGoogleCID     = "piu-google-client-id"
-	secretGoogleCSec    = "piu-google-client-secret"
+	secretEncryptionKey = "stream-cab-encryption-key"
+	secretAutoUpdate    = "stream-cab-auto-update-secret"
+	secretGoogleCID     = "stream-cab-google-client-id"
+	secretGoogleCSec    = "stream-cab-google-client-secret"
 )
 
 var (
@@ -49,7 +50,6 @@ var (
 	validRegion      = regexp.MustCompile(`^[a-z]+-[a-z]+[0-9]+$`)
 	validServiceName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,48}[a-z0-9]$`)
 	validTag         = regexp.MustCompile(`^v[0-9A-Za-z._-]+$`)
-	validDomain      = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$`)
 )
 
 // Endpoints allows overriding upstream API base URLs in unit tests.
@@ -65,25 +65,22 @@ type Endpoints struct {
 	CloudRun        string
 	CloudScheduler  string
 	GitHubAPI       string
-	// DomainMappingBaseFmt takes region and returns the regional Cloud Run v1 domain mapping API root.
-	DomainMappingBaseFmt string
 }
 
 // DefaultEndpoints returns Google Cloud's production REST API base URLs.
 func DefaultEndpoints() Endpoints {
 	return Endpoints{
-		ResourceManager:      "https://cloudresourcemanager.googleapis.com",
-		CloudBilling:         "https://cloudbilling.googleapis.com",
-		ServiceUsage:         "https://serviceusage.googleapis.com",
-		Firestore:            "https://firestore.googleapis.com",
-		ArtifactReg:          "https://artifactregistry.googleapis.com",
-		Storage:              "https://storage.googleapis.com",
-		SecretManager:        "https://secretmanager.googleapis.com",
-		IAM:                  "https://iam.googleapis.com",
-		CloudRun:             "https://run.googleapis.com",
-		CloudScheduler:       "https://cloudscheduler.googleapis.com",
-		GitHubAPI:            "https://api.github.com",
-		DomainMappingBaseFmt: "https://%s-run.googleapis.com",
+		ResourceManager: "https://cloudresourcemanager.googleapis.com",
+		CloudBilling:    "https://cloudbilling.googleapis.com",
+		ServiceUsage:    "https://serviceusage.googleapis.com",
+		Firestore:       "https://firestore.googleapis.com",
+		ArtifactReg:     "https://artifactregistry.googleapis.com",
+		Storage:         "https://storage.googleapis.com",
+		SecretManager:   "https://secretmanager.googleapis.com",
+		IAM:             "https://iam.googleapis.com",
+		CloudRun:        "https://run.googleapis.com",
+		CloudScheduler:  "https://cloudscheduler.googleapis.com",
+		GitHubAPI:       "https://api.github.com",
 	}
 }
 
@@ -103,15 +100,18 @@ type BillingStatus struct {
 
 // DeployRequest holds the validated user configuration for provisioning.
 type DeployRequest struct {
-	ProjectID    string `json:"project_id"`
-	Region       string `json:"region"`
-	ServiceName  string `json:"service_name"`
-	AdminEmails  string `json:"admin_emails"`
-	Timezone     string `json:"timezone"`
-	CustomDomain string `json:"custom_domain"`
-	AutoUpdate   bool   `json:"auto_update"`
-	ReleaseTag   string `json:"release_tag"`
-	GitHubRepo   string `json:"-"`
+	Slug                   string   `json:"slug"`
+	ArcadeName             string   `json:"arcade_name"`
+	ProjectID              string   `json:"project_id"`
+	Region                 string   `json:"region"`
+	ServiceName            string   `json:"service_name"`
+	AdminEmails            string   `json:"admin_emails"`
+	Timezone               string   `json:"timezone"`
+	TitlePrefix            string   `json:"title_prefix"`
+	AutoUpdate             bool     `json:"auto_update"`
+	ReleaseTag             string   `json:"release_tag"`
+	AllowedFrontendOrigins []string `json:"-"`
+	GitHubRepo             string   `json:"-"`
 }
 
 // ProgressEvent is emitted as each provisioning step progresses.
@@ -123,6 +123,10 @@ type ProgressEvent struct {
 
 // DeployResult summarizes a completed provisioning run.
 type DeployResult struct {
+	Slug           string `json:"slug,omitempty"`
+	ArcadeName     string `json:"arcade_name,omitempty"`
+	PlayerURL      string `json:"player_url,omitempty"`
+	AdminURL       string `json:"admin_url,omitempty"`
 	ProjectID      string `json:"project_id"`
 	ProjectNumber  string `json:"project_number"`
 	Region         string `json:"region"`
@@ -130,20 +134,27 @@ type DeployResult struct {
 	ServiceURL     string `json:"service_url"`
 	PublicURL      string `json:"public_url"`
 	ReleaseTag     string `json:"release_tag"`
-	CustomDomain   string `json:"custom_domain,omitempty"`
-	DomainWarning  string `json:"domain_warning,omitempty"`
 	AutoUpdate     bool   `json:"auto_update"`
 	SchedulerJob   string `json:"scheduler_job"`
 	OAuthReady     bool   `json:"oauth_ready"`
 	CallbackURL    string `json:"callback_url"`
 	ConsentURL     string `json:"consent_url"`
 	CreateOAuthURL string `json:"create_oauth_url"`
-	DNSRecordName  string `json:"dns_record_name,omitempty"`
-	DNSRecordValue string `json:"dns_record_value,omitempty"`
 }
 
 // NormalizeAndValidate cleans and validates a DeployRequest.
 func (r *DeployRequest) NormalizeAndValidate() error {
+	if strings.TrimSpace(r.Slug) != "" {
+		slug, err := ValidateSlug(r.Slug)
+		if err != nil {
+			return err
+		}
+		r.Slug = slug
+	}
+	r.ArcadeName = strings.TrimSpace(r.ArcadeName)
+	if len(r.ArcadeName) > 80 {
+		return errors.New("arcade name must be 80 characters or fewer")
+	}
 	r.ProjectID = strings.ToLower(strings.TrimSpace(r.ProjectID))
 	if !validProjectID.MatchString(r.ProjectID) {
 		return errors.New("invalid GCP project ID (expected 6-30 lowercase letters, digits, or hyphens)")
@@ -169,20 +180,20 @@ func (r *DeployRequest) NormalizeAndValidate() error {
 	if _, err := time.LoadLocation(r.Timezone); err != nil {
 		return fmt.Errorf("invalid timezone %q (use an IANA zone like America/New_York)", r.Timezone)
 	}
+	r.TitlePrefix = strings.TrimSpace(r.TitlePrefix)
+	if r.TitlePrefix == "" {
+		r.TitlePrefix = defaultTitlePrefix
+	}
+	if len(r.TitlePrefix) > 60 {
+		return errors.New("replay title prefix must be 60 characters or fewer")
+	}
 	admins := normalizeEmailList(r.AdminEmails)
 	if len(admins) == 0 {
 		return errors.New("at least one admin Google email is required")
 	}
 	r.AdminEmails = strings.Join(admins, ",")
 
-	dom := strings.ToLower(strings.TrimSpace(r.CustomDomain))
-	dom = strings.TrimPrefix(dom, "https://")
-	dom = strings.TrimPrefix(dom, "http://")
-	dom = strings.TrimRight(dom, "/")
-	if dom != "" && !validDomain.MatchString(dom) {
-		return fmt.Errorf("invalid custom domain %q (e.g. piu-yt.example.com)", r.CustomDomain)
-	}
-	r.CustomDomain = dom
+	r.AllowedFrontendOrigins = dedupeOrigins(r.AllowedFrontendOrigins)
 
 	r.ReleaseTag = strings.TrimSpace(r.ReleaseTag)
 	if r.ReleaseTag != "" && (!validTag.MatchString(r.ReleaseTag) || strings.Contains(r.ReleaseTag, "..")) {
@@ -192,6 +203,20 @@ func (r *DeployRequest) NormalizeAndValidate() error {
 		r.GitHubRepo = defaultGitHubRepo
 	}
 	return nil
+}
+
+func dedupeOrigins(raw []string) []string {
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		o, err := URLOrigin(item)
+		if err != nil || seen[o] {
+			continue
+		}
+		seen[o] = true
+		out = append(out, o)
+	}
+	return out
 }
 
 func normalizeEmailList(raw string) []string {
@@ -392,7 +417,7 @@ func (p *Provisioner) ResolveLatestTag(ctx context.Context, githubRepo string) (
 		return "", err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "piu-yt-uploader-installer")
+	req.Header.Set("User-Agent", "stream-cab-hub")
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
 		return "", err
@@ -914,38 +939,6 @@ func (p *Provisioner) ensureSchedulerJob(ctx context.Context, token, projectID, 
 	return err
 }
 
-func (p *Provisioner) ensureDomainMapping(ctx context.Context, token, projectID, region, serviceName, domain string) error {
-	base := p.endpoints.DomainMappingBaseFmt
-	if strings.Contains(base, "%s") {
-		base = fmt.Sprintf(base, region)
-	}
-	parent := fmt.Sprintf("%s/apis/domains.cloudrun.com/v1/namespaces/%s/domainmappings",
-		strings.TrimRight(base, "/"), url.PathEscape(projectID))
-	getURL := fmt.Sprintf("%s/%s", parent, url.PathEscape(domain))
-
-	if _, err := p.doJSON(ctx, token, http.MethodGet, getURL, nil, nil); err == nil {
-		return nil
-	} else {
-		var ae *apiError
-		if !errors.As(err, &ae) || ae.StatusCode != http.StatusNotFound {
-			return err
-		}
-	}
-	body := map[string]any{
-		"apiVersion": "domains.cloudrun.com/v1",
-		"kind":       "DomainMapping",
-		"metadata": map[string]any{
-			"name":      domain,
-			"namespace": projectID,
-		},
-		"spec": map[string]any{
-			"routeName": serviceName,
-		},
-	}
-	_, err := p.doJSON(ctx, token, http.MethodPost, parent, body, nil)
-	return err
-}
-
 func buildServerEnv(req DeployRequest, bucket, publicURL string, oauthReady bool) []runEnvVar {
 	env := []runEnvVar{
 		{Name: "STORE_BACKEND", Value: "firestore"},
@@ -958,6 +951,12 @@ func buildServerEnv(req DeployRequest, bucket, publicURL string, oauthReady bool
 		{Name: "TIMEZONE", Value: req.Timezone},
 		secretEnv("ENCRYPTION_KEY_HEX", secretEncryptionKey),
 		secretEnv("AUTO_UPDATE_SECRET", secretAutoUpdate),
+	}
+	if req.TitlePrefix != "" {
+		env = append(env, runEnvVar{Name: "TITLE_PREFIX", Value: req.TitlePrefix})
+	}
+	if len(req.AllowedFrontendOrigins) > 0 {
+		env = append(env, runEnvVar{Name: "ALLOWED_FRONTEND_ORIGINS", Value: strings.Join(req.AllowedFrontendOrigins, ",")})
 	}
 	if publicURL != "" {
 		env = append(env, runEnvVar{Name: "PUBLIC_BASE_URL", Value: publicURL})
@@ -977,15 +976,6 @@ func randomHex32() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b), nil
-}
-
-func splitDNSRecord(domain string) (name, value string) {
-	parts := strings.Split(domain, ".")
-	if len(parts) <= 2 {
-		return "@", "ghs.googlehosted.com"
-	}
-	root := strings.Join(parts[len(parts)-2:], ".")
-	return strings.TrimSuffix(domain, "."+root), "ghs.googlehosted.com"
 }
 
 // Deploy executes the full idempotent Cloud Run provisioning flow and streams progress events.
@@ -1028,7 +1018,7 @@ func (p *Provisioner) Deploy(ctx context.Context, token string, req DeployReques
 		return nil, fmt.Errorf("describe project %s: %w", req.ProjectID, err)
 	}
 	runSA := fmt.Sprintf("%s-compute@developer.gserviceaccount.com", projectNum)
-	bucket := req.ProjectID + "-piu-previews"
+	bucket := req.ProjectID + "-stream-cab-previews"
 
 	// 4. Firestore Native database
 	step("firestore", "running", fmt.Sprintf("Ensuring Firestore Native database in %s…", req.Region))
@@ -1127,24 +1117,16 @@ func (p *Provisioner) Deploy(ctx context.Context, token string, req DeployReques
 	imageURI := fmt.Sprintf("%s-docker.pkg.dev/%s/%s/%s:%s",
 		req.Region, req.ProjectID, defaultARRepo, strings.ToLower(req.GitHubRepo), tag)
 	step("cloudrun", "running", fmt.Sprintf("Deploying Cloud Run service %s (%s)…", req.ServiceName, tag))
-	initialPublic := ""
-	if req.CustomDomain != "" {
-		initialPublic = "https://" + req.CustomDomain
-	}
-	serviceURL, err := p.upsertRunService(ctx, token, req.ProjectID, req.Region, req.ServiceName, imageURI, buildServerEnv(req, bucket, initialPublic, oauthReady))
+	serviceURL, err := p.upsertRunService(ctx, token, req.ProjectID, req.Region, req.ServiceName, imageURI, buildServerEnv(req, bucket, "", oauthReady))
 	if err != nil {
 		step("cloudrun", "error", err.Error())
 		return nil, fmt.Errorf("deploy Cloud Run service: %w", err)
 	}
 	publicURL := serviceURL
-	if req.CustomDomain != "" {
-		publicURL = "https://" + req.CustomDomain
-	} else {
-		// Wire the now-known *.run.app URL as PUBLIC_BASE_URL.
-		if _, err := p.upsertRunService(ctx, token, req.ProjectID, req.Region, req.ServiceName, imageURI, buildServerEnv(req, bucket, publicURL, oauthReady)); err != nil {
-			step("cloudrun", "error", err.Error())
-			return nil, fmt.Errorf("set PUBLIC_BASE_URL on Cloud Run: %w", err)
-		}
+	// Wire the now-known *.run.app URL as PUBLIC_BASE_URL.
+	if _, err := p.upsertRunService(ctx, token, req.ProjectID, req.Region, req.ServiceName, imageURI, buildServerEnv(req, bucket, publicURL, oauthReady)); err != nil {
+		step("cloudrun", "error", err.Error())
+		return nil, fmt.Errorf("set PUBLIC_BASE_URL on Cloud Run: %w", err)
 	}
 	if err := p.ensureRunPublic(ctx, token, req.ProjectID, req.Region, req.ServiceName); err != nil {
 		step("cloudrun", "warning", fmt.Sprintf("Service deployed, but could not grant public invoker role: %v", err))
@@ -1170,8 +1152,9 @@ func (p *Provisioner) Deploy(ctx context.Context, token string, req DeployReques
 		step("scheduler", "done", "Auto-update disabled")
 	}
 
-	// 11. Optional custom domain mapping
 	result := &DeployResult{
+		Slug:           req.Slug,
+		ArcadeName:     req.ArcadeName,
 		ProjectID:      req.ProjectID,
 		ProjectNumber:  projectNum,
 		Region:         req.Region,
@@ -1179,7 +1162,6 @@ func (p *Provisioner) Deploy(ctx context.Context, token string, req DeployReques
 		ServiceURL:     serviceURL,
 		PublicURL:      publicURL,
 		ReleaseTag:     tag,
-		CustomDomain:   req.CustomDomain,
 		AutoUpdate:     req.AutoUpdate,
 		SchedulerJob:   schedJob,
 		OAuthReady:     oauthReady,
@@ -1187,17 +1169,6 @@ func (p *Provisioner) Deploy(ctx context.Context, token string, req DeployReques
 		ConsentURL:     fmt.Sprintf("https://console.cloud.google.com/auth/overview?project=%s", url.QueryEscape(req.ProjectID)),
 		CreateOAuthURL: fmt.Sprintf("https://console.cloud.google.com/auth/clients/create?project=%s", url.QueryEscape(req.ProjectID)),
 	}
-	if req.CustomDomain != "" {
-		result.DNSRecordName, result.DNSRecordValue = splitDNSRecord(req.CustomDomain)
-		step("domain", "running", fmt.Sprintf("Mapping custom domain %s…", req.CustomDomain))
-		if err := p.ensureDomainMapping(ctx, token, req.ProjectID, req.Region, req.ServiceName, req.CustomDomain); err != nil {
-			result.DomainWarning = fmt.Sprintf("Domain mapping deferred: %v. Verify ownership in Google Cloud Console -> Cloud Run -> Manage Custom Domains, then add CNAME %s -> %s (DNS Only / Gray Cloud on Cloudflare).", err, result.DNSRecordName, result.DNSRecordValue)
-			step("domain", "warning", result.DomainWarning)
-		} else {
-			step("domain", "done", fmt.Sprintf("Mapped %s (add CNAME %s -> %s)", req.CustomDomain, result.DNSRecordName, result.DNSRecordValue))
-		}
-	}
-
 	return result, nil
 }
 

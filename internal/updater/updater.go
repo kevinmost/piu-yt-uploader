@@ -34,7 +34,7 @@ func IsValidTag(tag string) bool {
 type Updater struct {
 	Repo           string // "owner/repo"
 	CurrentVersion string
-	AssetPrefix    string // Defaults to "piu-yt-agent"
+	AssetPrefix    string // Defaults to "stream-cab-daemon"
 	ExecutablePath string
 	GitHubToken    string // Optional, only needed for private repositories.
 	APIBaseURL     string // Overridable for tests.
@@ -126,7 +126,7 @@ func (u *Updater) applyRelease(ctx context.Context, rel githubRelease) (Result, 
 
 	prefix := u.AssetPrefix
 	if prefix == "" {
-		prefix = "piu-yt-agent"
+		prefix = "stream-cab-daemon"
 	}
 	assetName, err := releaseAssetName(prefix, runtime.GOOS, runtime.GOARCH)
 	if err != nil {
@@ -234,7 +234,7 @@ func (u *Updater) fetchReleaseURL(ctx context.Context, endpoint string) (githubR
 		return githubRelease{}, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "piu-yt-uploader")
+	req.Header.Set("User-Agent", "stream-cab")
 	if u.GitHubToken != "" {
 		req.Header.Set("Authorization", "Bearer "+u.GitHubToken)
 	}
@@ -296,7 +296,7 @@ func (u *Updater) doDownload(ctx context.Context, url string) (*http.Response, e
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "piu-yt-uploader")
+	req.Header.Set("User-Agent", "stream-cab")
 	if u.GitHubToken != "" {
 		req.Header.Set("Authorization", "Bearer "+u.GitHubToken)
 		req.Header.Set("Accept", "application/octet-stream")
