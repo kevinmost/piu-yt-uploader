@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0e14" />
+  <title>Privacy Policy — PIU Replay Uploader</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <main class="shell">
+    <header class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <span class="step tl"></span>
+        <span class="step tr"></span>
+        <span class="step center"></span>
+        <span class="step bl"></span>
+        <span class="step br"></span>
+      </div>
+      <div>
+        <h1>Privacy Policy</h1>
+        <p class="subtitle">PIU Replay Uploader</p>
+      </div>
+    </header>
+
+    <article class="card prose">
+      <h2>What this app does</h2>
+      <p>
+        PIU Replay Uploader lets allowlisted Pump It Up club regulars preview short silent 5-minute
+        time-lapses of saved OBS replays from participating arcade cabinets and upload their chosen
+        replay directly from the arcade capture PC to their own personal YouTube account as an
+        <code>unlisted</code> video.
+      </p>
+
+      <h2>Google data we request and why</h2>
+      <ul>
+        <li>
+          <strong>Basic Google profile (<code>openid</code>, <code>email</code>, <code>profile</code>):</strong>
+          Used solely to identify your session, check cab allowlists, and show your own upload history.
+        </li>
+        <li>
+          <strong>YouTube upload permission (<code>https://www.googleapis.com/auth/youtube.upload</code>):</strong>
+          Used solely to upload the replay video you explicitly choose to your personal YouTube channel
+          with privacy set to <code>unlisted</code>. We cannot read, modify, or delete your existing
+          YouTube videos, playlists, or comments.
+        </li>
+      </ul>
+
+      <h2>Storage &amp; security</h2>
+      <p>
+        OAuth refresh tokens are encrypted at rest (AES-256-GCM) in Google Cloud Firestore and never
+        leave the cloud backend. When you start an upload, a single short-lived access token is sent
+        to the arcade capture PC so it can stream your video directly to YouTube. Preview thumbnails
+        and silent 5-minute time-lapses automatically expire after 48 hours.
+      </p>
+
+      <h2>Revoking access</h2>
+      <p>
+        You can sign out at any time from the app, or revoke access permanently from your
+        <a href="https://myaccount.google.com/permissions" target="_blank" rel="noopener noreferrer">Google Account Permissions</a>
+        page.
+      </p>
+
+      <p><a class="btn btn-secondary" href="/">Back to Uploader</a></p>
+    </article>
+  </main>
+</body>
+</html>

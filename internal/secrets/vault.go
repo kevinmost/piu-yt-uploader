@@ -11,12 +11,13 @@ import (
 // ErrUnsupportedPlatform is returned when native DPAPI encryption is invoked on a non-Windows OS.
 var ErrUnsupportedPlatform = errors.New("Windows DPAPI is only available on Windows")
 
-// Bundle holds all sensitive runtime credentials kept outside plaintext config.json.
+// Bundle holds all sensitive runtime credentials kept outside plaintext config files.
 type Bundle struct {
 	GoogleClientID        string `json:"google_client_id,omitempty"`
 	GoogleClientSecret    string `json:"google_client_secret,omitempty"`
 	OBSWsPassword         string `json:"obs_ws_password,omitempty"`
 	CloudflareTunnelToken string `json:"cloudflare_tunnel_token,omitempty"`
+	CabToken              string `json:"cab_token,omitempty"`
 	EncryptionKeyHex      string `json:"encryption_key_hex,omitempty"`
 }
 

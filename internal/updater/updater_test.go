@@ -14,7 +14,7 @@ import (
 )
 
 func TestCheckAndUpdateVerifiesChecksumAndSwapsBinary(t *testing.T) {
-	asset, err := releaseAssetName(runtime.GOOS, runtime.GOARCH)
+	asset, err := releaseAssetName("piu-yt-uploader", runtime.GOOS, runtime.GOARCH)
 	if err != nil {
 		t.Skip(err.Error())
 	}
@@ -76,7 +76,7 @@ func TestCheckAndUpdateVerifiesChecksumAndSwapsBinary(t *testing.T) {
 }
 
 func TestCheckAndUpdateRejectsBadChecksum(t *testing.T) {
-	asset, err := releaseAssetName(runtime.GOOS, runtime.GOARCH)
+	asset, err := releaseAssetName("piu-yt-uploader", runtime.GOOS, runtime.GOARCH)
 	if err != nil {
 		t.Skip(err.Error())
 	}

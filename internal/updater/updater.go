@@ -22,6 +22,7 @@ const defaultAPIBase = "https://api.github.com"
 type Updater struct {
 	Repo           string // "owner/repo"
 	CurrentVersion string
+	AssetPrefix    string // Defaults to "piu-yt-uploader"
 	ExecutablePath string
 	GitHubToken    string // Optional, only needed for private repositories.
 	APIBaseURL     string // Overridable for tests.
@@ -58,7 +59,11 @@ func (u *Updater) CheckAndUpdate(ctx context.Context) (Result, error) {
 		}
 	}
 
-	assetName, err := releaseAssetName(runtime.GOOS, runtime.GOARCH)
+	prefix := u.AssetPrefix
+	if prefix == "" {
+		prefix = "piu-yt-uploader"
+	}
+	assetName, err := releaseAssetName(prefix, runtime.GOOS, runtime.GOARCH)
 	if err != nil {
 		return Result{}, err
 	}
@@ -262,15 +267,15 @@ func parseChecksum(content, filename string) (string, error) {
 	return "", fmt.Errorf("checksums.txt does not list %q", filename)
 }
 
-func releaseAssetName(goos, goarch string) (string, error) {
+func releaseAssetName(prefix, goos, goarch string) (string, error) {
 	switch goos {
 	case "windows":
 		if goarch == "amd64" {
-			return "piu-yt-uploader-windows-amd64.exe", nil
+			return prefix + "-windows-amd64.exe", nil
 		}
 	case "linux":
 		if goarch == "amd64" {
-			return "piu-yt-uploader-linux-amd64", nil
+			return prefix + "-linux-amd64", nil
 		}
 	}
 	return "", fmt.Errorf("no prebuilt release asset for %s/%s", goos, goarch)

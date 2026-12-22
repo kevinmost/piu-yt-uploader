@@ -2,102 +2,69 @@
 
 ## Goal
 
-Let Pump It Up players at a semi-public club/community cab export the current 15-minute OBS Replay Buffer directly to their **personal YouTube account** as an **unlisted** video from their phone—without interfering with the existing physical button or shared-channel auto-uploader.
+Let allowlisted Pump It Up club regulars preview recent 15-minute OBS replays (via an end-of-clip thumbnail + 10-second 30× time-lapse of the last 5 minutes) and upload their chosen clip directly to their **personal YouTube account** as an **unlisted** video—with **zero Cloudflare dependency**, **zero custom domain requirement**, **single Google OAuth login**, **multi-cab allowlist management in GCP Firestore**, and **zero Google OAuth secrets on the arcade PC**.
 
-## High-Level Architecture
+## Architecture: GCP Control Plane + Outbound Windows Cab Agent
 
-```
-Player's Phone (Wi-Fi or Cell)
-        │ HTTPS (piu-yt.example.com)
-        ▼
-Cloudflare Access (club gating)
-        │
-        ▼
-piu-yt-uploader.exe (single Go binary, embedded web UI + SQLite + Windows DPAPI vault)
-   ├── Managed cloudflared child process (auto-downloaded, TUNNEL_TOKEN via env, Windows Job Object)
-   │     └── Proxies piu-yt.example.com -> http://127.0.0.1:8080
-   ├── Windows DPAPI Secrets Vault (data/secrets.dpapi — zero plaintext secrets on disk)
+```text
+Player's Phone ──HTTPS──▶ GCP Cloud Run (cmd/server, free *.run.app HTTPS URL)
+                            │  • Single Google OAuth login (PKCE + minimal youtube.upload scope)
+                            │  • Multi-cab configs & separate allowlists in Firestore:
+                            │      - allowed_emails (view & upload saved replays)
+                            │      - trigger_emails (remotely trigger OBS SaveReplayBuffer)
+                            │      - admin_emails   (manage allowlists & rotate cab tokens)
+                            │  • Holds ALL OAuth secrets & encrypted player refresh tokens (AES-256-GCM)
+                            │  • Scales to zero when idle
+                            ▼
+                        Firestore + Cloud Storage (2-day auto-expiry lifecycle on preview bucket)
+                            ▲
+                            │ Outbound HTTPS only (adaptive 15s idle / 2s active heartbeat)
+                            │ Authenticated with one revocable per-cab Bearer token
+                            │
+Windows OBS PC (cmd/agent -> piu-yt-agent.exe)
+   ├── Windows DPAPI Vault (data-agent/agent-secrets.dpapi: cab_token + obs_ws_password ONLY)
    ├── OBS WebSocket v5 client (ws://127.0.0.1:4455)
-   │     └── Serialized SaveReplayBuffer -> ReplayBufferSaved (leaves original OBS file untouched)
-   ├── Optional ffmpeg/ffprobe start-trimmer
-   │     └── If duration > 14:55 (895s), lossless stream-copy trimming from the BEGINNING
-   │         into a temp file so the end of the player's set is preserved & unverified
-   │         YouTube channels never hit the 15:00 videoTooLong limit
-   └── Background YouTube Resumable Uploader (worker pool)
-         └── Streams directly from OBS PC -> YouTube Data API v3 (videos.insert, unlisted)
+   │     ├── Auto-detects GetRecordDirectory & watches physical-button ReplayBufferSaved
+   │     └── Executes serialized SaveReplayBuffer ONLY on authorized server commands
+   ├── FFmpeg local processor
+   │     ├── End-of-clip JPEG thumbnail (~15s from end, ~30 KB)
+   │     ├── 5-minute -> 10-second 30x silent 480p time-lapse MP4 (~0.5–1.5 MB)
+   │     └── Lossless start-trim to 14:55 (-ss before -i -c copy) so ending stays intact &
+   │         unverified YouTube channels never hit the 15:00 videoTooLong limit
+   └── Direct YouTube Resumable Uploader (16 MiB chunks, 308 resume, 5xx backoff)
+         └── Streams 2 GB video DIRECTLY OBS PC -> YouTube using a 1-hour access token per job
 ```
 
 ## Key Design Decisions
 
-### 1. Access Control & Google OAuth
-- **Hosting:** Exposed at `https://piu-yt.example.com` via **Cloudflare Tunnel**, gated by **Cloudflare Access**.
-  - Because the video stays on the OBS PC and uploads straight to YouTube, Cloudflare's 100 MB request limit is never hit.
-  - Note for future Google OAuth verification: if you later submit for Sensitive Scope verification (to remove the 100-lifetime-user cap and unverified-app warning), add a Cloudflare Access Bypass rule for `/` and `/privacy` (or host the privacy policy on `example.com`).
-- **OAuth Scopes:** Minimal scope set: `openid email profile` (non-sensitive) + `https://www.googleapis.com/auth/youtube.upload` (the single sensitive scope needed). Uses Authorization Code Flow with PKCE (`S256`) and CSRF `state`.
-- **Persistent Sessions:** Returning regulars stay signed in via an `HttpOnly`, `SameSite=Lax` (and `Secure` over HTTPS) session cookie backed by SQLite. Refresh tokens are encrypted at rest with **AES-256-GCM** using a server-side key stored in the app's data directory (or provided via config/env).
-
-### 2. OBS Integration & Coexistence with Existing Shared Uploader
-- Connects persistently to OBS's built-in **OBS WebSocket v5** server (`ws://127.0.0.1:4455`) with auto-reconnect and live Replay Buffer state tracking (`GetReplayBufferStatus` + `ReplayBufferStateChanged`).
-- On-demand export only (no browsing older replays):
-  - `SaveReplayBuffer` calls are serialized behind a mutex so concurrent taps don't race.
-  - Waits for OBS's `ReplayBufferSaved` event (`savedReplayPath`) with a timeout, ignoring `ReplayBufferSaved` events fired when no web export is in flight (e.g., physical button presses).
-  - **Original OBS file is never moved or deleted** — the app reads from OBS's saved path directly (or reads from OBS's path to produce a temp trimmed file).
-
-### 3. Lossless Start-Trimming (`ffmpeg` / `ffprobe`)
-- OBS's 15-minute replay buffer frequently lands at `15:01`–`15:05` on keyframes, which YouTube rejects (`videoTooLong`) for channels without phone verification.
-- Before uploading, the worker probes the file duration with `ffprobe`:
-  - If `duration <= 895s` (14:55, configurable), the original OBS file is uploaded directly.
-  - If `duration > 895s`, `ffmpeg` trims **from the beginning** (preserving the ending where the player just finished their song) using fast lossless stream copy (`-ss <offset> -i <src> -c copy -avoid_negative_ts make_zero <temp>`).
-  - Because keyframe-aligned `-ss` can seek slightly earlier than requested, the output is re-probed; if it is still `>= 899s`, the start offset is nudged forward once so the uploaded clip is guaranteed under 15:00.
-  - Temp trimmed files live in the app's own temp folder and are cleaned up automatically after a successful upload (or via periodic cleanup).
-  - If `ffmpeg`/`ffprobe` is not installed on the OBS PC, the app logs a warning and gracefully uploads the raw OBS file untouched.
-
-### 4. YouTube Upload Pipeline
-- **Defaults (zero-input UX):**
-  - Title: timestamped automatically in the OBS PC's local timezone (e.g., `PIU Replay — 2026-12-21 3:15 PM`).
-  - Privacy: always `unlisted`.
-  - Category: `20` (Gaming).
-  - Explicit API compliance fields (per Nov 2026 YouTube Data API v3 changes): `status.privacyStatus = "unlisted"`, `status.selfDeclaredMadeForKids = false`, and `paidProductPlacementDetails.hasPaidProductPlacement = false`.
-- **Resumable Chunked Upload:**
-  - Streams from disk in 16 MiB chunks via YouTube's resumable upload protocol (`uploadType=resumable`), keeping memory usage low even for multi-GB 1080p60 files.
-  - Supports 308 resume queries and exponential backoff on transient 5xx/network failures.
-  - Runs in a bounded background worker pool (default 2 concurrent uploads) so players can lock their phone immediately and back-to-back players don't block each other.
-  - Parses YouTube API errors (`videoTooLong`, `quotaExceeded`, `uploadLimitExceeded`, `youtubeSignupRequired`, `invalid_grant`) into actionable UI messages.
-
-### 5. Mobile-First Web UI
-- Embedded directly into the single Go binary (`//go:embed`).
-- **Signed-out view (`/`):** Clean intro + "Sign in with Google" button + `/privacy` link.
-- **Signed-in view (`/`):**
-  - Top bar: user avatar/name + "Sign out / Switch account".
-  - Live OBS status pill (`OBS Ready · Replay Buffer Active` or clear warning if OBS is disconnected / Replay Buffer is off).
-  - **One big "Export Replay" button** (zero form inputs).
-  - **Your Recent Uploads:** Scoped strictly to the signed-in Google account, live-updated via Server-Sent Events (SSE):
-    - Stage & live progress bar (`Saving from OBS…` → `Trimming start…` → `Uploading 48%…` → `Done`).
-    - Direct **Open in YouTube Studio** (`https://studio.youtube.com/video/<id>/edit`) and **Watch** (`https://youtu.be/<id>`) links.
-    - **Retry** button on failed jobs (reuses the saved OBS file on disk if still present, without re-triggering OBS).
-
-## Data Model (SQLite, pure-Go `modernc.org/sqlite`)
-
-- `users`: `google_sub` (PK), `email`, `name`, `picture`, `refresh_token_enc`, `access_token_enc`, `token_expiry`, `created_at`, `updated_at`
-- `sessions`: `token_hash` (PK), `user_sub` (FK), `expires_at`, `created_at`
-- `jobs`: `id` (PK), `user_sub` (FK), `title`, `source_path`, `status`, `status_detail`, `bytes_uploaded`, `bytes_total`, `trimmed`, `duration_sec`, `youtube_video_id`, `error_code`, `error_message`, `created_at`, `updated_at`
+1. **Zero Cloudflare & Zero Custom Domain:** Cloud Run provides a free `https://<service>.run.app` HTTPS URL accepted by Google OAuth out of the box (custom domains remain optional).
+2. **Single Authentication & Multi-Cab Allowlists:** Players sign in once with Google. Each cab document in Firestore (`cabs/{cabId}`) holds plain readable arrays (`allowed_emails`, `trigger_emails`, `admin_emails`) editable both in **GCP Firestore Console** and the in-app **Admin** tab.
+3. **No OAuth Secrets on Club PCs:** `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and every player's encrypted `refresh_token` stay exclusively in GCP Secret Manager + Firestore. The Windows Cab Agent only holds a single revocable `cab_token` (+ local OBS password), sealed with Windows DPAPI (`CryptProtectData`). When a player uploads, Cloud Run mints a 1-hour `access_token` for that single job.
+4. **Zero Multi-GB Traffic Through GCP:** Only ~30 KB thumbnails and ~1 MB 5-minute time-lapses go to GCS (auto-deleted after 2 days). Full 1–3 GB replay uploads stream directly from the Windows OBS PC to YouTube's resumable upload endpoint.
+5. **Zero Custom Firestore Composite Indexes & Free-Tier Friendly:** Pending jobs/commands use a single indexed `cab_status_key` (`"<cabId>:<status>"`) field so queries work out of the box on a fresh Firestore DB. Adaptive polling (`15s` idle / `2s` while a user is viewing or uploading) keeps Cloud Run and Firestore well within free tiers.
+6. **Hermetic Local Dev & Testing:** `internal/cloudstore` implements both `Firestore + GCS` (production) and `SQLite + Disk` (local dev & race-enabled integration tests).
 
 ## Repo Layout
 
-```
+```text
 piu-yt-uploader/
-├── cmd/piu-yt-uploader/main.go   # Entrypoint, wiring, graceful shutdown
+├── cmd/
+│   ├── server/           # GCP Cloud Run server (Firestore+GCS or SQLite+disk)
+│   ├── agent/            # Outbound Windows Cab Agent (piu-yt-agent.exe)
+│   └── piu-yt-uploader/  # Legacy self-hosted single-box binary
 ├── internal/
-│   ├── config/                   # Env + JSON config loading & validation
-│   ├── crypto/                   # AES-256-GCM token encryption & key management
-│   ├── store/                    # Pure-Go SQLite persistence (users, sessions, jobs)
-│   ├── auth/                     # Google OAuth2 (PKCE, state, refresh, userinfo)
-│   ├── obs/                      # OBS WebSocket v5 client (status + serialized save)
-│   ├── media/                    # ffprobe duration check & lossless start-trimmer
-│   ├── youtube/                  # YouTube Data API v3 resumable chunked uploader
-│   ├── jobs/                     # Background upload worker pool + SSE event broker
-│   └── web/                      # HTTP handlers + //go:embed mobile-first UI
-├── config.example.json
-├── DESIGN.md
-└── README.md                     # Windows setup, OBS, Google OAuth, Cloudflare Tunnel/Access
+│   ├── cloudstore/       # Firestore + GCS and SQLite + Disk multi-cab stores
+│   ├── cloudserver/      # Multi-cab HTTP/OAuth/Admin/Agent API + embedded mobile UI
+│   ├── agent/            # Outbound agent sync, command runner, and direct YT upload worker
+│   ├── auth/             # Google OAuth2 (PKCE, state, token refresh)
+│   ├── crypto/           # AES-256-GCM encryption & token hashing
+│   ├── media/            # Replay scanner, end-of-clip thumb, 5-min time-lapse, 14:55 start-trimmer
+│   ├── obs/              # OBS WebSocket v5 client (discovery + gated SaveReplayBuffer)
+│   ├── secrets/          # Windows DPAPI vault (zero plaintext secrets on disk)
+│   ├── updater/          # SHA-256 verified GitHub Releases self-updater
+│   └── youtube/          # YouTube Data API v3 resumable chunked uploader
+├── Dockerfile            # Minimal distroless Cloud Run container for cmd/server
+├── deploy/gcp-deploy.sh  # One-command GCP provisioning + Cloud Run deploy script
+├── scripts/install-agent.ps1 # One-liner Windows Cab Agent installer (headless Task Scheduler)
+└── .github/workflows/    # CI + multi-binary GitHub Releases
 ```

@@ -27,6 +27,9 @@ type Config struct {
 	OBSWsURL              string `json:"obs_ws_url"`
 	OBSWsPassword         string `json:"obs_ws_password,omitempty"`
 	OBSSaveTimeoutSec     int    `json:"obs_save_timeout_sec"`
+	ReplayDir             string `json:"replay_dir,omitempty"`
+	ReplayMaxAgeHours     int    `json:"replay_max_age_hours"`
+	ReplayMaxFiles        int    `json:"replay_max_files"`
 	CloudflareTunnelToken string `json:"cloudflare_tunnel_token,omitempty"`
 	CloudflaredPath       string `json:"cloudflared_path,omitempty"`
 	MaxDurationSec        int    `json:"max_duration_sec"`
@@ -50,6 +53,8 @@ func Default() Config {
 		DataDir:           "./data",
 		OBSWsURL:          "ws://127.0.0.1:4455",
 		OBSSaveTimeoutSec: 30,
+		ReplayMaxAgeHours: 48,
+		ReplayMaxFiles:    20,
 		MaxDurationSec:    895, // 14m55s — safely under YouTube's 15:00 cap for unverified channels
 		FFmpegPath:        "ffmpeg",
 		FFprobePath:       "ffprobe",
@@ -125,6 +130,12 @@ func Load(configPath string) (Config, error) {
 	if cfg.GitHubRepo == "" {
 		cfg.GitHubRepo = "kevinmost/piu-yt-uploader"
 	}
+	if cfg.ReplayMaxAgeHours <= 0 {
+		cfg.ReplayMaxAgeHours = 48
+	}
+	if cfg.ReplayMaxFiles <= 0 {
+		cfg.ReplayMaxFiles = 20
+	}
 
 	if cfg.Timezone != "" {
 		loc, err := time.LoadLocation(cfg.Timezone)
@@ -197,6 +208,16 @@ func (c Config) TempDir() string {
 	return filepath.Join(c.DataDir, "tmp")
 }
 
+// ThumbsDir returns the directory used for cached replay JPEG thumbnails.
+func (c Config) ThumbsDir() string {
+	return filepath.Join(c.DataDir, "thumbs")
+}
+
+// PreviewDir returns the directory used for cached browser-playable MP4 previews (remuxed from MKV).
+func (c Config) PreviewDir() string {
+	return filepath.Join(c.DataDir, "preview")
+}
+
 // BinDir returns the directory used for managed helper binaries (such as cloudflared).
 func (c Config) BinDir() string {
 	return filepath.Join(c.DataDir, "bin")
@@ -245,6 +266,19 @@ func applyEnv(cfg *Config) {
 	if v := os.Getenv("OBS_SAVE_TIMEOUT_SEC"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
 			cfg.OBSSaveTimeoutSec = n
+		}
+	}
+	if v := os.Getenv("REPLAY_DIR"); v != "" {
+		cfg.ReplayDir = v
+	}
+	if v := os.Getenv("REPLAY_MAX_AGE_HOURS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.ReplayMaxAgeHours = n
+		}
+	}
+	if v := os.Getenv("REPLAY_MAX_FILES"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.ReplayMaxFiles = n
 		}
 	}
 	if v := os.Getenv("CLOUDFLARE_TUNNEL_TOKEN"); v != "" {

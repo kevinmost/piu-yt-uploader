@@ -9,17 +9,19 @@
   const userEmail = document.getElementById("user-email");
   const logoutBtn = document.getElementById("logout-btn");
   const reconnectCard = document.getElementById("reconnect-card");
-  const exportBtn = document.getElementById("export-btn");
-  const exportBtnLabel = document.getElementById("export-btn-label");
-  const exportBtnSub = document.getElementById("export-btn-sub");
-  const jobsEmpty = document.getElementById("jobs-empty");
+  const refreshBtn = document.getElementById("refresh-btn");
+  const replaysEmpty = document.getElementById("replays-empty");
+  const replaysList = document.getElementById("replays-list");
+  const uploadsSection = document.getElementById("uploads-section");
   const jobsList = document.getElementById("jobs-list");
 
   const state = {
     authenticated: false,
     needsReconnect: false,
-    obs: { connected: false, replay_buffer_active: false, saving: false, error: "" },
-    exportPending: false,
+    replayDirReady: false,
+    obs: { connected: false, replay_buffer_active: false, error: "" },
+    replays: [],
+    uploadingReplayIDs: new Set(),
     jobs: new Map(), // id -> job
     eventSource: null,
   };
@@ -50,44 +52,17 @@
 
   function updateOBSUI() {
     const obs = state.obs || {};
-    obsPill.classList.remove("obs-ready", "obs-saving", "obs-offline");
+    obsPill.classList.remove("obs-ready", "obs-warn", "obs-offline");
 
-    if (!obs.connected) {
-      obsPill.classList.add("obs-offline");
-      obsText.textContent = "OBS Offline";
-    } else if (obs.saving || state.exportPending) {
-      obsPill.classList.add("obs-saving");
-      obsText.textContent = "Saving replay from OBS…";
-    } else if (!obs.replay_buffer_active) {
-      obsPill.classList.add("obs-offline");
+    if (obs.connected && obs.replay_buffer_active) {
+      obsPill.classList.add("obs-ready");
+      obsText.textContent = "OBS Ready · Press cab button to save a replay";
+    } else if (obs.connected) {
+      obsPill.classList.add("obs-warn");
       obsText.textContent = "OBS Connected · Replay Buffer is OFF";
     } else {
-      obsPill.classList.add("obs-ready");
-      obsText.textContent = "OBS Ready · Replay Buffer Active";
-    }
-
-    const canExport =
-      state.authenticated &&
-      !state.needsReconnect &&
-      !state.exportPending &&
-      obs.connected &&
-      obs.replay_buffer_active &&
-      !obs.saving;
-
-    exportBtn.disabled = !canExport;
-
-    if (state.exportPending || obs.saving) {
-      exportBtnLabel.textContent = "Saving Replay…";
-      exportBtnSub.textContent = "Writing buffer on the arcade PC";
-    } else if (!obs.connected) {
-      exportBtnLabel.textContent = "OBS Disconnected";
-      exportBtnSub.textContent = "Make sure OBS is running on the cab PC";
-    } else if (!obs.replay_buffer_active) {
-      exportBtnLabel.textContent = "Replay Buffer Off";
-      exportBtnSub.textContent = "Start the Replay Buffer in OBS";
-    } else {
-      exportBtnLabel.textContent = "Export Replay";
-      exportBtnSub.textContent = "Uploads last 15 min · Unlisted";
+      obsPill.classList.add("obs-offline");
+      obsText.textContent = "OBS Offline · Showing saved replays";
     }
   }
 
@@ -105,6 +80,167 @@
     const m = Math.floor(total / 60);
     const s = total % 60;
     return m + ":" + String(s).padStart(2, "0");
+  }
+
+  function formatRelativeTime(iso) {
+    const d = new Date(iso);
+    const diffSec = Math.max(0, Math.floor((Date.now() - d.getTime()) / 1000));
+    if (diffSec < 60) return "just now";
+    if (diffSec < 3600) return Math.floor(diffSec / 60) + "m ago";
+    if (diffSec < 86400) return Math.floor(diffSec / 3600) + "h ago";
+    return Math.floor(diffSec / 86400) + "d ago";
+  }
+
+  function formatRecordedAt(iso) {
+    const d = new Date(iso);
+    const now = new Date();
+    const isToday =
+      d.getFullYear() === now.getFullYear() &&
+      d.getMonth() === now.getMonth() &&
+      d.getDate() === now.getDate();
+
+    const timeStr = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    if (isToday) {
+      return "Today · " + timeStr;
+    }
+    const dayStr = d.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" });
+    return dayStr + " · " + timeStr;
+  }
+
+  function createPlayIcon() {
+    const svgNS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", "24");
+    svg.setAttribute("height", "24");
+    const poly = document.createElementNS(svgNS, "polygon");
+    poly.setAttribute("points", "6,4 20,12 6,20");
+    poly.setAttribute("fill", "#ffffff");
+    svg.appendChild(poly);
+    return svg;
+  }
+
+  function openInlinePreview(mediaWrap, replay) {
+    mediaWrap.textContent = "";
+    mediaWrap.style.cursor = "default";
+
+    const loading = document.createElement("div");
+    loading.className = "replay-loading";
+    loading.textContent = "Loading preview…";
+
+    const video = document.createElement("video");
+    video.className = "replay-video";
+    video.controls = true;
+    video.playsInline = true;
+    video.autoplay = true;
+    video.preload = "auto";
+    video.src = "/api/replays/" + encodeURIComponent(replay.id) + "/video";
+
+    video.addEventListener("loadeddata", () => loading.remove(), { once: true });
+    video.addEventListener("canplay", () => loading.remove(), { once: true });
+    video.addEventListener("error", () => {
+      loading.textContent = "Preview failed to load in this browser.";
+    }, { once: true });
+
+    mediaWrap.appendChild(video);
+    mediaWrap.appendChild(loading);
+  }
+
+  function renderReplays() {
+    replaysList.textContent = "";
+
+    if (!state.replays || state.replays.length === 0) {
+      replaysEmpty.classList.remove("hidden");
+      if (!state.replayDirReady) {
+        replaysEmpty.textContent =
+          "Replay folder not detected yet. Start OBS on the cab PC (or set replay_dir in config.json) and tap Refresh.";
+      } else {
+        replaysEmpty.textContent =
+          "No saved replays from the last 48 hours. Press the physical replay button at the cab after your set — it will appear here automatically.";
+      }
+      return;
+    }
+
+    replaysEmpty.classList.add("hidden");
+
+    for (const replay of state.replays) {
+      const card = document.createElement("article");
+      card.className = "replay-card";
+
+      const mediaWrap = document.createElement("div");
+      mediaWrap.className = "replay-media";
+      mediaWrap.title = "Tap to preview video";
+
+      if (replay.has_thumb) {
+        const img = document.createElement("img");
+        img.className = "replay-thumb";
+        img.loading = "lazy";
+        img.alt = "Replay thumbnail";
+        img.src = "/api/replays/" + encodeURIComponent(replay.id) + "/thumb";
+        img.addEventListener("error", () => {
+          img.remove();
+          const ph = document.createElement("div");
+          ph.className = "replay-placeholder";
+          ph.textContent = "Tap to preview video";
+          mediaWrap.insertBefore(ph, mediaWrap.firstChild);
+        }, { once: true });
+        mediaWrap.appendChild(img);
+      } else {
+        const ph = document.createElement("div");
+        ph.className = "replay-placeholder";
+        ph.textContent = "Tap to preview video";
+        mediaWrap.appendChild(ph);
+      }
+
+      const overlay = document.createElement("div");
+      overlay.className = "play-overlay";
+      const circle = document.createElement("div");
+      circle.className = "play-circle";
+      circle.appendChild(createPlayIcon());
+      overlay.appendChild(circle);
+      mediaWrap.appendChild(overlay);
+
+      if (replay.duration_sec > 0) {
+        const dur = document.createElement("span");
+        dur.className = "duration-tag";
+        dur.textContent = formatDuration(replay.duration_sec);
+        mediaWrap.appendChild(dur);
+      }
+
+      mediaWrap.addEventListener("click", () => openInlinePreview(mediaWrap, replay), { once: true });
+
+      const body = document.createElement("div");
+      body.className = "replay-body";
+
+      const header = document.createElement("div");
+      header.className = "replay-header";
+
+      const timeEl = document.createElement("div");
+      timeEl.className = "replay-time";
+      timeEl.textContent = formatRecordedAt(replay.recorded_at);
+
+      const metaEl = document.createElement("div");
+      metaEl.className = "replay-meta";
+      metaEl.textContent = formatRelativeTime(replay.recorded_at) + " · " + formatBytes(replay.size_bytes);
+
+      header.appendChild(timeEl);
+      header.appendChild(metaEl);
+
+      const uploadBtn = document.createElement("button");
+      uploadBtn.type = "button";
+      uploadBtn.className = "btn btn-upload";
+      const busy = state.uploadingReplayIDs.has(replay.id);
+      uploadBtn.disabled = state.needsReconnect || busy;
+      uploadBtn.textContent = busy ? "Queueing Upload…" : "Upload to My YouTube (Unlisted)";
+      uploadBtn.addEventListener("click", () => uploadReplay(replay.id));
+
+      body.appendChild(header);
+      body.appendChild(uploadBtn);
+
+      card.appendChild(mediaWrap);
+      card.appendChild(body);
+      replaysList.appendChild(card);
+    }
   }
 
   function badgeText(job) {
@@ -135,10 +271,10 @@
 
     jobsList.textContent = "";
     if (sorted.length === 0) {
-      jobsEmpty.classList.remove("hidden");
+      uploadsSection.classList.add("hidden");
       return;
     }
-    jobsEmpty.classList.add("hidden");
+    uploadsSection.classList.remove("hidden");
 
     for (const job of sorted) {
       const card = document.createElement("article");
@@ -262,6 +398,20 @@
     }
   }
 
+  async function refreshReplays() {
+    refreshBtn.disabled = true;
+    try {
+      const resp = await fetch("/api/replays", { credentials: "same-origin" });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      state.replayDirReady = Boolean(data.replay_dir_ready);
+      state.replays = data.replays || [];
+      renderReplays();
+    } finally {
+      refreshBtn.disabled = false;
+    }
+  }
+
   function connectSSE() {
     if (state.eventSource) {
       state.eventSource.close();
@@ -276,6 +426,8 @@
         if (msg.type === "obs_status") {
           state.obs = msg.data;
           updateOBSUI();
+        } else if (msg.type === "replays_changed") {
+          refreshReplays();
         } else if (msg.type === "job" && msg.data && msg.data.id) {
           state.jobs.set(msg.data.id, msg.data);
           renderJobs();
@@ -283,10 +435,6 @@
       } catch (_) {
         // ignore malformed event
       }
-    };
-
-    es.onerror = () => {
-      // Browser auto-reconnects EventSource; refresh snapshot after reconnect if needed.
     };
   }
 
@@ -322,25 +470,30 @@
       state.needsReconnect = Boolean(u.needs_reconnect);
       reconnectCard.classList.toggle("hidden", !state.needsReconnect);
 
+      state.replayDirReady = Boolean(data.replay_dir_ready);
+      state.replays = data.replays || [];
+
       state.jobs.clear();
       for (const job of data.jobs || []) {
         state.jobs.set(job.id, job);
       }
-      renderJobs();
+
       updateOBSUI();
+      renderJobs();
+      renderReplays();
       connectSSE();
     } catch (err) {
       showAlert("Could not connect to the uploader server: " + err.message);
     }
   }
 
-  async function triggerExport() {
+  async function uploadReplay(replayID) {
     showAlert("");
-    state.exportPending = true;
-    updateOBSUI();
+    state.uploadingReplayIDs.add(replayID);
+    renderReplays();
 
     try {
-      const resp = await fetch("/api/export", {
+      const resp = await fetch("/api/replays/" + encodeURIComponent(replayID) + "/upload", {
         method: "POST",
         credentials: "same-origin",
       });
@@ -350,18 +503,19 @@
           state.needsReconnect = true;
           reconnectCard.classList.remove("hidden");
         }
-        showAlert(data.error || "Export failed (HTTP " + resp.status + ").");
+        showAlert(data.error || "Could not start upload (HTTP " + resp.status + ").");
         return;
       }
       if (data.job && data.job.id) {
         state.jobs.set(data.job.id, data.job);
         renderJobs();
+        uploadsSection.scrollIntoView({ behavior: "smooth", block: "nearest" });
       }
     } catch (err) {
-      showAlert("Network error while requesting replay export: " + err.message);
+      showAlert("Network error while starting upload: " + err.message);
     } finally {
-      state.exportPending = false;
-      updateOBSUI();
+      state.uploadingReplayIDs.delete(replayID);
+      renderReplays();
     }
   }
 
@@ -408,7 +562,7 @@
     }
   }
 
-  exportBtn.addEventListener("click", triggerExport);
+  refreshBtn.addEventListener("click", refreshReplays);
   logoutBtn.addEventListener("click", logout);
 
   checkQueryAuthError();

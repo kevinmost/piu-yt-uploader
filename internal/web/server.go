@@ -9,12 +9,14 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/kevinmost/piu-yt-uploader/internal/auth"
 	"github.com/kevinmost/piu-yt-uploader/internal/crypto"
 	"github.com/kevinmost/piu-yt-uploader/internal/jobs"
+	"github.com/kevinmost/piu-yt-uploader/internal/media"
 	"github.com/kevinmost/piu-yt-uploader/internal/store"
 )
 
@@ -26,24 +28,26 @@ const (
 	oauthStateCookieName = "piu_yt_oauth"
 )
 
-// Server serves the mobile-first web UI, Google OAuth flow, and JSON/SSE APIs.
+// Server serves the mobile-first web UI, Google OAuth flow, replay preview/upload APIs, and SSE stream.
 type Server struct {
 	store         *store.Store
 	google        *auth.GoogleClient
 	jobs          *jobs.Manager
-	obs           jobs.ReplaySaver
+	library       *media.Library
+	obs           jobs.OBSStatusProvider
 	sessionTTL    time.Duration
 	secureCookies bool
 	logger        *slog.Logger
 	mux           *http.ServeMux
 }
 
-// NewServer builds an HTTP handler wired to the store, OAuth client, OBS client, and job manager.
+// NewServer builds an HTTP handler wired to the store, OAuth client, replay library, OBS status, and job manager.
 func NewServer(
 	st *store.Store,
 	g *auth.GoogleClient,
 	jm *jobs.Manager,
-	obsClient jobs.ReplaySaver,
+	lib *media.Library,
+	obsStatus jobs.OBSStatusProvider,
 	sessionTTL time.Duration,
 	secureCookies bool,
 	logger *slog.Logger,
@@ -55,7 +59,8 @@ func NewServer(
 		store:         st,
 		google:        g,
 		jobs:          jm,
-		obs:           obsClient,
+		library:       lib,
+		obs:           obsStatus,
 		sessionTTL:    sessionTTL,
 		secureCookies: secureCookies,
 		logger:        logger,
@@ -87,9 +92,13 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /auth/google/callback", s.handleGoogleCallback)
 	s.mux.HandleFunc("POST /auth/logout", s.handleLogout)
 
-	// JSON & SSE API routes.
+	// Authenticated JSON, media preview, and SSE routes.
+	// Note: intentionally no remote OBS SaveReplayBuffer endpoint — only the physical cab button saves replays.
 	s.mux.HandleFunc("GET /api/me", s.handleMe)
-	s.mux.HandleFunc("POST /api/export", s.handleExport)
+	s.mux.HandleFunc("GET /api/replays", s.handleListReplays)
+	s.mux.HandleFunc("GET /api/replays/{id}/thumb", s.handleReplayThumb)
+	s.mux.HandleFunc("GET /api/replays/{id}/video", s.handleReplayVideo)
+	s.mux.HandleFunc("POST /api/replays/{id}/upload", s.handleUploadReplay)
 	s.mux.HandleFunc("POST /api/jobs/{id}/retry", s.handleRetryJob)
 	s.mux.HandleFunc("GET /api/events", s.handleEvents)
 }
@@ -107,8 +116,9 @@ func (s *Server) serveEmbeddedFile(w http.ResponseWriter, fsys fs.FS, name, cont
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":  true,
-		"obs": s.obs.Status(),
+		"ok":               true,
+		"obs":              s.obs.Status(),
+		"replay_dir_ready": s.library.Dir() != "",
 	})
 }
 
@@ -273,6 +283,12 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		userJobs = []store.Job{}
 	}
 
+	replays, err := s.library.List(r.Context())
+	if err != nil {
+		s.logger.Warn("Failed to list saved replays", "err", err)
+		replays = []media.Replay{}
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated": true,
 		"user": map[string]any{
@@ -281,12 +297,95 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 			"picture":         u.Picture,
 			"needs_reconnect": u.RefreshToken == "" && time.Now().UTC().After(u.TokenExpiry),
 		},
-		"obs":  s.obs.Status(),
-		"jobs": userJobs,
+		"obs":              s.obs.Status(),
+		"replay_dir_ready": s.library.Dir() != "",
+		"replays":          replays,
+		"jobs":             userJobs,
 	})
 }
 
-func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleListReplays(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.currentUser(r); !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"error_code": "unauthorized",
+			"error":      "Please sign in with Google first.",
+		})
+		return
+	}
+
+	replays, err := s.library.List(r.Context())
+	if err != nil {
+		s.logger.Warn("Failed to list saved replays", "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Could not read saved replays folder."})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"replay_dir_ready": s.library.Dir() != "",
+		"replays":          replays,
+	})
+}
+
+func (s *Server) handleReplayThumb(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.currentUser(r); !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	replay, err := s.library.Resolve(r.Context(), r.PathValue("id"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+
+	thumbPath, err := s.library.EnsureThumbnail(r.Context(), replay)
+	if err != nil {
+		s.logger.Debug("Thumbnail unavailable", "replay_id", replay.ID, "err", err)
+		http.NotFound(w, r)
+		return
+	}
+
+	// Private cache only: allow the user's phone to cache the thumbnail without allowing CDN caching.
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	w.Header().Set("Content-Type", "image/jpeg")
+	http.ServeFile(w, r, thumbPath)
+}
+
+func (s *Server) handleReplayVideo(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.currentUser(r); !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	replay, err := s.library.Resolve(r.Context(), r.PathValue("id"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+
+	videoPath, contentType, err := s.library.EnsurePreviewVideo(r.Context(), replay)
+	if err != nil {
+		s.logger.Warn("Failed to prepare preview video", "replay_id", replay.ID, "err", err)
+		http.Error(w, "preview unavailable", http.StatusInternalServerError)
+		return
+	}
+
+	f, err := os.Open(videoPath)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "private, no-store")
+	http.ServeContent(w, r, replay.ID, info.ModTime(), f)
+}
+
+func (s *Server) handleUploadReplay(w http.ResponseWriter, r *http.Request) {
 	u, ok := s.currentUser(r)
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{
@@ -296,7 +395,17 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	job, err := s.jobs.StartExport(r.Context(), u)
+	replay, err := s.library.Resolve(r.Context(), r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, media.ErrReplayNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "Replay is no longer available."})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to locate replay file."})
+		return
+	}
+
+	job, err := s.jobs.StartUpload(r.Context(), u, replay)
 	if err != nil {
 		if errors.Is(err, auth.ErrReauthRequired) {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{
@@ -306,7 +415,7 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-			"error_code": "export_failed",
+			"error_code": "upload_start_failed",
 			"error":      err.Error(),
 		})
 		return
@@ -396,7 +505,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Cache-Control", "private, no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
 }

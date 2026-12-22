@@ -19,23 +19,21 @@ import (
 	"github.com/kevinmost/piu-yt-uploader/internal/youtube"
 )
 
-// ReplaySaver abstracts the OBS Replay Buffer trigger for clean testing.
-type ReplaySaver interface {
-	SaveReplayBuffer(ctx context.Context) (string, error)
+// OBSStatusProvider exposes read-only OBS status for SSE and health endpoints.
+type OBSStatusProvider interface {
 	Status() obs.Status
 }
 
 // Event is pushed over Server-Sent Events (SSE) to connected browser tabs.
 type Event struct {
-	Type string `json:"type"` // "obs_status" or "job"
+	Type string `json:"type"` // "obs_status", "replays_changed", or "job"
 	Data any    `json:"data"`
 }
 
-// Manager coordinates OBS replay saves, ffmpeg start-trimming, background YouTube uploads, and SSE fan-out.
+// Manager coordinates ffmpeg start-trimming, background YouTube uploads, and SSE fan-out.
 type Manager struct {
 	store       *store.Store
 	google      *auth.GoogleClient
-	obs         ReplaySaver
 	trimmer     *media.Trimmer
 	uploader    *youtube.Uploader
 	titlePrefix string
@@ -53,7 +51,6 @@ type Manager struct {
 func NewManager(
 	st *store.Store,
 	g *auth.GoogleClient,
-	obsClient ReplaySaver,
 	trimmer *media.Trimmer,
 	uploader *youtube.Uploader,
 	titlePrefix string,
@@ -73,7 +70,6 @@ func NewManager(
 	return &Manager{
 		store:       st,
 		google:      g,
-		obs:         obsClient,
 		trimmer:     trimmer,
 		uploader:    uploader,
 		titlePrefix: titlePrefix,
@@ -101,7 +97,15 @@ func (m *Manager) Start(ctx context.Context) {
 
 // BroadcastOBSStatus pushes a live OBS status update to all connected SSE clients.
 func (m *Manager) BroadcastOBSStatus(st obs.Status) {
-	ev := Event{Type: "obs_status", Data: st}
+	m.broadcastAll(Event{Type: "obs_status", Data: st})
+}
+
+// BroadcastReplaysChanged notifies all connected SSE clients that the physical cab button saved a new replay.
+func (m *Manager) BroadcastReplaysChanged() {
+	m.broadcastAll(Event{Type: "replays_changed", Data: map[string]any{"at": time.Now().UTC()}})
+}
+
+func (m *Manager) broadcastAll(ev Event) {
 	m.subMu.RLock()
 	defer m.subMu.RUnlock()
 	for _, userSubs := range m.subs {
@@ -149,36 +153,35 @@ func (m *Manager) Subscribe(userSub string) (<-chan Event, func()) {
 	return ch, unsubscribe
 }
 
-// StartExport triggers OBS SaveReplayBuffer, records a new upload job for user, and queues it for background upload.
-func (m *Manager) StartExport(ctx context.Context, user store.User) (store.Job, error) {
-	// Verify the user has usable credentials before triggering OBS.
+// StartUpload queues an existing saved OBS replay file for upload to the user's YouTube channel.
+func (m *Manager) StartUpload(ctx context.Context, user store.User, replay media.Replay) (store.Job, error) {
+	// Verify the user has usable credentials before queueing.
 	if _, err := m.google.ValidAccessToken(ctx, m.store, user.GoogleSub); err != nil {
 		return store.Job{}, err
 	}
 
-	savedPath, err := m.obs.SaveReplayBuffer(ctx)
-	if err != nil {
-		return store.Job{}, err
+	if _, err := os.Stat(replay.Path); err != nil {
+		return store.Job{}, errors.New("replay file is no longer on disk")
 	}
 
-	now := time.Now().In(m.loc)
-	title := fmt.Sprintf("%s — %s", m.titlePrefix, now.Format("2006-01-02 3:04 PM"))
-
-	var size int64
-	if info, statErr := os.Stat(savedPath); statErr == nil {
-		size = info.Size()
+	recordedAt := replay.RecordedAt
+	if recordedAt.IsZero() {
+		recordedAt = time.Now()
 	}
+	title := fmt.Sprintf("%s — %s", m.titlePrefix, recordedAt.In(m.loc).Format("2006-01-02 3:04 PM"))
 
+	now := time.Now().UTC()
 	job := store.Job{
 		ID:           uuid.NewString(),
 		UserSub:      user.GoogleSub,
 		Title:        title,
-		SourcePath:   savedPath,
+		SourcePath:   replay.Path,
 		Status:       store.JobStatusQueued,
-		StatusDetail: "Saved from OBS · waiting to upload",
-		BytesTotal:   size,
-		CreatedAt:    now.UTC(),
-		UpdatedAt:    now.UTC(),
+		StatusDetail: "Queued for upload",
+		BytesTotal:   replay.SizeBytes,
+		DurationSec:  replay.DurationSec,
+		CreatedAt:    now,
+		UpdatedAt:    now,
 	}
 	if err := m.store.CreateJob(ctx, job); err != nil {
 		return store.Job{}, fmt.Errorf("create job: %w", err)
@@ -282,7 +285,9 @@ func (m *Manager) processJob(ctx context.Context, jobID string) {
 		uploadPath = prep.UploadPath
 		cleanupPath = prep.CleanupPath
 		job.Trimmed = prep.Trimmed
-		job.DurationSec = prep.DurationSec
+		if prep.DurationSec > 0 {
+			job.DurationSec = prep.DurationSec
+		}
 		if cleanupPath != "" {
 			defer func() {
 				if rmErr := os.Remove(cleanupPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {

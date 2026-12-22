@@ -6,18 +6,20 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
 )
 
-func TestOBSClientAuthAndSaveReplayBuffer(t *testing.T) {
+func TestOBSClientReadOnlyDiscoveryAndButtonEvent(t *testing.T) {
 	const (
 		password  = "super-secret-obs"
 		salt      = "test-salt-123"
 		challenge = "test-challenge-456"
-		savedPath = `C:\Users\arcade\Videos\Replay 2026-12-21 15-00-00.mkv`
+		recordDir = `C:\Users\arcade\Videos`
+		savedPath = `C:\Users\arcade\Videos\Replay 2026-12-22 15-00-00.mkv`
 	)
 	expectedAuth := computeOBSAuth(password, salt, challenge)
 
@@ -60,15 +62,6 @@ func TestOBSClientAuthAndSaveReplayBuffer(t *testing.T) {
 			"d":  map[string]any{"negotiatedRpcVersion": 1},
 		})
 
-		// Also send an unsolicited ReplayBufferSaved (e.g. physical button) — client must ignore it.
-		_ = conn.WriteJSON(map[string]any{
-			"op": opEvent,
-			"d": map[string]any{
-				"eventType": "ReplayBufferSaved",
-				"eventData": map[string]any{"savedReplayPath": `C:\external\button.mkv`},
-			},
-		})
-
 		for {
 			var msg wsEnvelope
 			if err := conn.ReadJSON(&msg); err != nil {
@@ -91,25 +84,24 @@ func TestOBSClientAuthAndSaveReplayBuffer(t *testing.T) {
 						"responseData":  map[string]any{"outputActive": true},
 					},
 				})
-			case "SaveReplayBuffer":
+			case "GetRecordDirectory":
 				_ = conn.WriteJSON(map[string]any{
 					"op": opRequestResponse,
 					"d": map[string]any{
 						"requestType":   req.RequestType,
 						"requestId":     req.RequestID,
 						"requestStatus": map[string]any{"result": true, "code": 100},
+						"responseData":  map[string]any{"recordDirectory": recordDir},
 					},
 				})
-				go func() {
-					time.Sleep(30 * time.Millisecond)
-					_ = conn.WriteJSON(map[string]any{
-						"op": opEvent,
-						"d": map[string]any{
-							"eventType": "ReplayBufferSaved",
-							"eventData": map[string]any{"savedReplayPath": savedPath},
-						},
-					})
-				}()
+				// Simulate physical wired button pressing Save Replay.
+				_ = conn.WriteJSON(map[string]any{
+					"op": opEvent,
+					"d": map[string]any{
+						"eventType": "ReplayBufferSaved",
+						"eventData": map[string]any{"savedReplayPath": savedPath},
+					},
+				})
 			}
 		}
 	}))
@@ -119,28 +111,43 @@ func TestOBSClientAuthAndSaveReplayBuffer(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	client := NewClient(wsURL, password, 5*time.Second, nil)
+	var mu sync.Mutex
+	var gotDir, gotSaved string
+
+	client := NewClient(wsURL, password, nil)
+	client.OnRecordDirectory(func(dir string) {
+		mu.Lock()
+		gotDir = dir
+		mu.Unlock()
+	})
+	client.OnReplaySaved(func(path string) {
+		mu.Lock()
+		gotSaved = path
+		mu.Unlock()
+	})
 	go client.Run(ctx)
 
-	// Wait for connection + initial Replay Buffer status sync.
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		st := client.Status()
-		if st.Connected && st.ReplayBufferActive {
+		mu.Lock()
+		done := gotDir == recordDir && gotSaved == savedPath
+		mu.Unlock()
+		if done && client.Status().ReplayBufferActive {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	st := client.Status()
-	if !st.Connected || !st.ReplayBufferActive {
-		t.Fatalf("expected OBS connected & replay buffer active, got %+v", st)
-	}
 
-	gotPath, err := client.SaveReplayBuffer(ctx)
-	if err != nil {
-		t.Fatalf("SaveReplayBuffer: %v", err)
+	st := client.Status()
+	if !st.Connected || !st.ReplayBufferActive || st.RecordDirectory != recordDir {
+		t.Fatalf("unexpected OBS status: %+v", st)
 	}
-	if gotPath != savedPath {
-		t.Fatalf("SaveReplayBuffer = %q, want %q", gotPath, savedPath)
+	mu.Lock()
+	defer mu.Unlock()
+	if gotDir != recordDir {
+		t.Fatalf("OnRecordDirectory = %q, want %q", gotDir, recordDir)
+	}
+	if gotSaved != savedPath {
+		t.Fatalf("OnReplaySaved = %q, want %q", gotSaved, savedPath)
 	}
 }

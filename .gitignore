@@ -1,9 +1,15 @@
 # Local config and secrets
 config.json
+agent.json
 .env
 data/
+data-server/
+data-agent/
 
 # Built binaries
 /piu-yt-uploader
 /piu-yt-uploader.exe
+/piu-yt-agent
+/piu-yt-agent.exe
+/server
 /dist/

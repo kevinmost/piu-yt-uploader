@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0e14" />
+  <title>PIU Replay Uploader</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <main class="shell">
+    <header class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <span class="step tl"></span>
+        <span class="step tr"></span>
+        <span class="step center"></span>
+        <span class="step bl"></span>
+        <span class="step br"></span>
+      </div>
+      <div>
+        <h1>PIU Replay Uploader</h1>
+        <p class="subtitle">Preview 5-min time-lapses &amp; upload replays to your YouTube</p>
+      </div>
+    </header>
+
+    <div id="alert-banner" class="alert hidden" role="alert"></div>
+
+    <!-- Signed-out view -->
+    <section id="signed-out-view" class="card hero-card hidden">
+      <h2>Upload your arcade runs to YouTube Studio</h2>
+      <p class="muted">
+        Sign in once with Google. Approved club regulars can preview 5-minute time-lapses of saved
+        Pump It Up replays and upload their clip directly as an <strong>Unlisted</strong> video to
+        their personal YouTube channel.
+      </p>
+      <a class="btn btn-google" href="/auth/google/login">
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+          <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/>
+          <path fill="#4285F4" d="M23.49 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58l3.73 2.9c2.18-2.01 3.69-4.97 3.69-8.72z"/>
+          <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l3.66-2.84z"/>
+          <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.73-2.9c-1.02.68-2.32 1.09-3.55 1.09-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
+        </svg>
+        Sign in with Google
+      </a>
+    </section>
+
+    <!-- Signed-in view -->
+    <section id="signed-in-view" class="hidden">
+      <div class="card user-bar">
+        <div class="user-info">
+          <img id="user-avatar" class="avatar hidden" alt="" referrerpolicy="no-referrer" />
+          <div class="user-meta">
+            <div id="user-name" class="user-name"></div>
+            <div id="user-email" class="user-email"></div>
+          </div>
+        </div>
+        <div class="user-actions">
+          <button id="admin-toggle-btn" class="btn btn-secondary btn-sm hidden" type="button">Admin</button>
+          <button id="logout-btn" class="btn btn-ghost btn-sm" type="button">Sign out</button>
+        </div>
+      </div>
+
+      <div id="reconnect-card" class="card warning-card hidden">
+        <p>Your Google YouTube permission needs to be refreshed before uploading.</p>
+        <a class="btn btn-secondary" href="/auth/google/login">Reconnect Google</a>
+      </div>
+
+      <!-- Not on any cab allowlist -->
+      <section id="no-access-view" class="card empty-card hidden">
+        <h2 style="margin:0 0 8px;font-size:1.05rem;color:var(--text)">Waiting for Cab Access</h2>
+        <p class="muted" style="margin:0">
+          Your account (<strong id="no-access-email"></strong>) isn't on any cab's allowlist yet.
+          Ask your club admin to add your email.
+        </p>
+      </section>
+
+      <!-- Main Player View -->
+      <section id="player-view" class="hidden">
+        <!-- Multi-cab selector + status -->
+        <div class="cab-bar">
+          <select id="cab-select" class="cab-select hidden" aria-label="Select cab"></select>
+          <div id="cab-status-pill" class="obs-pill obs-offline" role="status">
+            <span class="dot" aria-hidden="true"></span>
+            <span id="cab-status-text">Checking cab…</span>
+          </div>
+        </div>
+
+        <!-- Gated Trigger Save button (only visible to trigger_emails / admins) -->
+        <div id="trigger-zone" class="trigger-zone hidden">
+          <button id="trigger-btn" class="btn btn-trigger" type="button">
+            <span id="trigger-label">Save Replay Now</span>
+            <span id="trigger-sub" class="trigger-sub">Triggers OBS Replay Buffer on this cab</span>
+          </button>
+        </div>
+
+        <!-- Active / recent uploads -->
+        <section id="uploads-section" class="section hidden">
+          <div class="section-head">
+            <h2>Your Recent Uploads</h2>
+          </div>
+          <div id="jobs-list" class="jobs-list"></div>
+        </section>
+
+        <!-- Saved Replays -->
+        <section class="section">
+          <div class="section-head">
+            <h2>Saved Replays</h2>
+            <button id="refresh-btn" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+          </div>
+          <div id="replays-empty" class="card empty-card hidden"></div>
+          <div id="replays-list" class="replays-list"></div>
+        </section>
+      </section>
+
+      <!-- Admin View (cabs, live daemon health, separate allowlists, token rotation) -->
+      <section id="admin-view" class="section hidden">
+        <div class="section-head admin-head">
+          <div>
+            <h2>Cab Management</h2>
+            <div id="admin-last-updated" class="admin-updated">Auto-refreshing every 5s</div>
+          </div>
+          <button id="admin-refresh-btn" class="btn btn-secondary btn-sm" type="button">Refresh Status</button>
+        </div>
+
+        <div id="token-reveal-card" class="card token-card hidden">
+          <div class="token-title">Cab Agent Token (shown once!)</div>
+          <p class="muted" style="margin:4px 0 10px">
+            Paste this into <code>piu-yt-agent.exe setup</code> on the Windows OBS PC. It will not be shown again.
+          </p>
+          <code id="token-reveal-value" class="token-box"></code>
+          <button id="token-copy-btn" class="btn btn-secondary btn-sm" type="button" style="margin-top:10px">Copy Token</button>
+        </div>
+
+        <div id="create-cab-card" class="card hidden" style="margin-bottom:14px">
+          <h3 style="margin:0 0 10px;font-size:1rem">Add New Cab</h3>
+          <div class="form-row">
+            <input id="new-cab-id" class="input" type="text" placeholder="cab-id (e.g. club-cab-1)" />
+            <input id="new-cab-name" class="input" type="text" placeholder="Display name (e.g. Club PIU Cab #1)" />
+          </div>
+          <button id="create-cab-btn" class="btn btn-primary btn-sm" type="button" style="margin-top:10px">Create Cab &amp; Generate Token</button>
+        </div>
+
+        <div id="admin-cabs-list" class="admin-cabs-list"></div>
+
+        <div class="card" style="margin-top:14px">
+          <h3 style="margin:0 0 8px;font-size:0.95rem">Recently Signed-In Users</h3>
+          <p class="muted" style="margin:0 0 10px;font-size:0.82rem">
+            Players who signed in appear here so you can easily copy their Google email into a cab allowlist (or edit directly in GCP Firestore Console).
+          </p>
+          <div id="admin-users-list" class="admin-users-list"></div>
+        </div>
+      </section>
+    </section>
+
+    <footer class="footer">
+      <a href="/privacy">Privacy Policy</a>
+    </footer>
+  </main>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

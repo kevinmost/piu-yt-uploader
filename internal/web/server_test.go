@@ -15,27 +15,27 @@ import (
 	"github.com/kevinmost/piu-yt-uploader/internal/auth"
 	"github.com/kevinmost/piu-yt-uploader/internal/crypto"
 	"github.com/kevinmost/piu-yt-uploader/internal/jobs"
+	"github.com/kevinmost/piu-yt-uploader/internal/media"
 	"github.com/kevinmost/piu-yt-uploader/internal/obs"
 	"github.com/kevinmost/piu-yt-uploader/internal/store"
 	"github.com/kevinmost/piu-yt-uploader/internal/youtube"
 )
 
-type fakeOBS struct {
-	savedPath string
-}
+type fakeOBSStatus struct{}
 
-func (f *fakeOBS) SaveReplayBuffer(ctx context.Context) (string, error) {
-	return f.savedPath, nil
-}
-
-func (f *fakeOBS) Status() obs.Status {
+func (fakeOBSStatus) Status() obs.Status {
 	return obs.Status{Connected: true, ReplayBufferActive: true}
 }
 
-func TestEndToEndLoginExportAndUpload(t *testing.T) {
+func TestEndToEndLoginBrowsePreviewAndUpload(t *testing.T) {
 	dir := t.TempDir()
-	replayFile := filepath.Join(dir, "Replay-test.mkv")
-	if err := os.WriteFile(replayFile, []byte("fake-piu-replay-video-content"), 0o644); err != nil {
+	replayDir := filepath.Join(dir, "replays")
+	if err := os.MkdirAll(replayDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	replayBytes := []byte("fake-piu-replay-mp4-video-content")
+	replayFile := filepath.Join(replayDir, "Replay-test.mp4")
+	if err := os.WriteFile(replayFile, replayBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -100,15 +100,15 @@ func TestEndToEndLoginExportAndUpload(t *testing.T) {
 		UploadInitURL: mockGoogle.URL + "/yt-upload",
 		ChunkSize:     1024 * 1024,
 	}
-	obsFake := &fakeOBS{savedPath: replayFile}
+	lib := media.NewLibrary(replayDir, 48*time.Hour, 20, filepath.Join(dir, "thumbs"), filepath.Join(dir, "preview"), "nonexistent-ffmpeg", "nonexistent-ffprobe", nil)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	jobMgr := jobs.NewManager(st, googleClient, obsFake, nil, uploader, "PIU Replay", time.UTC, 1, nil)
+	jobMgr := jobs.NewManager(st, googleClient, nil, uploader, "PIU Replay", time.UTC, 1, nil)
 	jobMgr.Start(ctx)
 
-	webSrv := NewServer(st, googleClient, jobMgr, obsFake, 24*time.Hour, false, nil)
+	webSrv := NewServer(st, googleClient, jobMgr, lib, fakeOBSStatus{}, 24*time.Hour, false, nil)
 	appSrv := httptest.NewServer(webSrv)
 	defer appSrv.Close()
 
@@ -132,14 +132,14 @@ func TestEndToEndLoginExportAndUpload(t *testing.T) {
 		}
 	}
 
-	// 2. Unauthenticated export must be rejected.
-	resp, err := client.Post(appSrv.URL+"/api/export", "application/json", nil)
+	// 2. Unauthenticated replay listing must be rejected (and old /api/export no longer exists).
+	resp, err := client.Get(appSrv.URL + "/api/replays")
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("unauthenticated POST /api/export = %d, want 401", resp.StatusCode)
+		t.Fatalf("unauthenticated GET /api/replays = %d, want 401", resp.StatusCode)
 	}
 
 	// 3. Complete Google OAuth login -> callback.
@@ -163,15 +163,46 @@ func TestEndToEndLoginExportAndUpload(t *testing.T) {
 		t.Fatalf("callback redirect = %d %q, want 302 /", cbResp.StatusCode, cbResp.Header.Get("Location"))
 	}
 
-	// 4. Trigger Export Replay and wait for background YouTube upload to finish.
-	expResp, err := client.Post(appSrv.URL+"/api/export", "application/json", nil)
+	// 4. List saved replays.
+	listResp, err := client.Get(appSrv.URL + "/api/replays")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer expResp.Body.Close()
-	if expResp.StatusCode != http.StatusAccepted {
-		body, _ := io.ReadAll(expResp.Body)
-		t.Fatalf("POST /api/export = %d (%s), want 202", expResp.StatusCode, string(body))
+	var listPayload struct {
+		Replays []media.Replay `json:"replays"`
+	}
+	_ = json.NewDecoder(listResp.Body).Decode(&listPayload)
+	_ = listResp.Body.Close()
+	if len(listPayload.Replays) != 1 {
+		t.Fatalf("got %d replays, want 1", len(listPayload.Replays))
+	}
+	replayID := listPayload.Replays[0].ID
+
+	// 5. Stream preview video via HTTP Range request.
+	rangeReq, _ := http.NewRequest(http.MethodGet, appSrv.URL+"/api/replays/"+replayID+"/video", nil)
+	rangeReq.Header.Set("Range", "bytes=0-9")
+	vidResp, err := client.Do(rangeReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vidBody, _ := io.ReadAll(vidResp.Body)
+	_ = vidResp.Body.Close()
+	if vidResp.StatusCode != http.StatusPartialContent || string(vidBody) != string(replayBytes[:10]) {
+		t.Fatalf("preview Range response = %d %q, want 206 %q", vidResp.StatusCode, string(vidBody), string(replayBytes[:10]))
+	}
+	if vidResp.Header.Get("Cache-Control") != "private, no-store" {
+		t.Fatalf("preview Cache-Control = %q, want private, no-store", vidResp.Header.Get("Cache-Control"))
+	}
+
+	// 6. Upload selected replay and wait for background YouTube upload to finish.
+	upResp, err := client.Post(appSrv.URL+"/api/replays/"+replayID+"/upload", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upResp.Body.Close()
+	if upResp.StatusCode != http.StatusAccepted {
+		body, _ := io.ReadAll(upResp.Body)
+		t.Fatalf("POST /api/replays/{id}/upload = %d (%s), want 202", upResp.StatusCode, string(body))
 	}
 
 	deadline := time.Now().Add(3 * time.Second)

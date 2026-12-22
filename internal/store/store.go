@@ -133,11 +133,35 @@ CREATE TABLE IF NOT EXISTS jobs (
 	updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_user_created ON jobs(user_sub, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS meta (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+);
 `
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("migrate sqlite schema: %w", err)
 	}
 	return nil
+}
+
+// GetMeta retrieves a persisted key-value setting (returns "", nil if unset).
+func (s *Store) GetMeta(ctx context.Context, key string) (string, error) {
+	var val string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, key).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return val, err
+}
+
+// SetMeta stores a key-value setting persistently in SQLite.
+func (s *Store) SetMeta(ctx context.Context, key, value string) error {
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO meta (key, value) VALUES (?, ?)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value
+`, key, value)
+	return err
 }
 
 // UpsertUser inserts or updates a user. If u.RefreshToken is empty on an existing user,

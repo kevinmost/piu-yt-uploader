@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (e.g. v0.1.0)"
+        description: "Release tag to publish (e.g. v0.2.0)"
         required: true
         type: string
 
@@ -37,6 +37,7 @@ jobs:
       - name: Vet and test
         run: |
           go vet ./...
+          GOOS=windows GOARCH=amd64 go vet ./...
           go test -race ./...
 
       - name: Build release binaries
@@ -46,10 +47,14 @@ jobs:
         run: |
           mkdir -p dist
           GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${TAG}" \
+            -o dist/piu-yt-agent-windows-amd64.exe ./cmd/agent
+          GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${TAG}" \
+            -o dist/piu-yt-agent-linux-amd64 ./cmd/agent
+          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${TAG}" \
             -o dist/piu-yt-uploader-windows-amd64.exe ./cmd/piu-yt-uploader
           GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${TAG}" \
             -o dist/piu-yt-uploader-linux-amd64 ./cmd/piu-yt-uploader
-          (cd dist && sha256sum piu-yt-uploader-windows-amd64.exe piu-yt-uploader-linux-amd64 > checksums.txt)
+          (cd dist && sha256sum piu-yt-* > checksums.txt)
           cat dist/checksums.txt
 
       - name: Publish GitHub Release

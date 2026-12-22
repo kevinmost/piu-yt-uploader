@@ -28,6 +28,8 @@ import (
 // Overridden at release build time via -ldflags "-X main.version=vX.Y.Z".
 var version = "dev"
 
+const metaOBSRecordDir = "obs_record_dir"
+
 func main() {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
@@ -83,21 +85,6 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// Periodically prune expired sessions.
-	go func() {
-		_ = st.PruneExpiredSessions(ctx)
-		ticker := time.NewTicker(6 * time.Hour)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				_ = st.PruneExpiredSessions(ctx)
-			}
-		}
-	}()
-
 	// Optional managed Cloudflare Tunnel daemon (auto-downloads and supervises cloudflared).
 	if cfg.CloudflareTunnelToken != "" {
 		sup := &tunnel.Supervisor{
@@ -110,7 +97,40 @@ func main() {
 	}
 
 	googleClient := auth.NewGoogleClient(cfg.GoogleClientID, cfg.GoogleClientSecret, cfg.RedirectURL())
-	obsClient := obs.NewClient(cfg.OBSWsURL, cfg.OBSWsPassword, time.Duration(cfg.OBSSaveTimeoutSec)*time.Second, logger)
+	obsClient := obs.NewClient(cfg.OBSWsURL, cfg.OBSWsPassword, logger)
+
+	library := media.NewLibrary(
+		cfg.ReplayDir,
+		time.Duration(cfg.ReplayMaxAgeHours)*time.Hour,
+		cfg.ReplayMaxFiles,
+		cfg.ThumbsDir(),
+		cfg.PreviewDir(),
+		cfg.FFmpegPath,
+		cfg.FFprobePath,
+		logger,
+	)
+	// Restore last-known OBS recording directory so saved replays remain browsable even if OBS is closed.
+	if cachedDir, err := st.GetMeta(ctx, metaOBSRecordDir); err == nil && cachedDir != "" {
+		library.SetDetectedDir(cachedDir)
+	}
+
+	// Periodic maintenance: prune expired sessions and stale thumbnail/preview caches.
+	go func() {
+		_ = st.PruneExpiredSessions(ctx)
+		library.PruneCaches()
+		ticker := time.NewTicker(6 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_ = st.PruneExpiredSessions(ctx)
+				library.PruneCaches()
+			}
+		}
+	}()
+
 	trimmer := &media.Trimmer{
 		FFmpegPath:     cfg.FFmpegPath,
 		FFprobePath:    cfg.FFprobePath,
@@ -123,7 +143,6 @@ func main() {
 	jobMgr := jobs.NewManager(
 		st,
 		googleClient,
-		obsClient,
 		trimmer,
 		uploader,
 		cfg.TitlePrefix,
@@ -131,19 +150,32 @@ func main() {
 		cfg.UploadWorkers,
 		logger,
 	)
+
 	obsClient.OnStatusChange(jobMgr.BroadcastOBSStatus)
+	obsClient.OnRecordDirectory(func(dir string) {
+		library.SetDetectedDir(dir)
+		_ = st.SetMeta(ctx, metaOBSRecordDir, dir)
+		jobMgr.BroadcastReplaysChanged()
+	})
+	obsClient.OnReplaySaved(func(savedPath string) {
+		// Brief settle wait so Windows finishes flushing the file before phones request thumbnails.
+		go func() {
+			time.Sleep(400 * time.Millisecond)
+			jobMgr.BroadcastReplaysChanged()
+		}()
+	})
 
 	go obsClient.Run(ctx)
 	jobMgr.Start(ctx)
 
 	sessionTTL := time.Duration(cfg.SessionTTLDays) * 24 * time.Hour
-	handler := web.NewServer(st, googleClient, jobMgr, obsClient, sessionTTL, cfg.UseSecureCookies(), logger)
+	handler := web.NewServer(st, googleClient, jobMgr, library, obsClient, sessionTTL, cfg.UseSecureCookies(), logger)
 
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
-		// WriteTimeout intentionally omitted so /api/events SSE streams stay open.
+		// WriteTimeout intentionally omitted so /api/events SSE streams and video previews stay open.
 	}
 
 	go func() {
@@ -160,6 +192,7 @@ func main() {
 		"public_url", cfg.PublicBaseURL,
 		"oauth_callback", cfg.RedirectURL(),
 		"obs_ws_url", cfg.OBSWsURL,
+		"replay_dir", library.Dir(),
 		"managed_tunnel", cfg.CloudflareTunnelToken != "",
 		"max_duration_sec", cfg.MaxDurationSec,
 	)

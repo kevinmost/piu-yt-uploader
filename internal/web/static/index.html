@@ -19,7 +19,7 @@
       </div>
       <div>
         <h1>PIU Replay Uploader</h1>
-        <p class="subtitle">Export the OBS replay buffer straight to your YouTube</p>
+        <p class="subtitle">Preview &amp; upload button-saved replays to your YouTube</p>
       </div>
     </header>
 
@@ -32,10 +32,11 @@
 
     <!-- Signed-out view -->
     <section id="signed-out-view" class="card hero-card hidden">
-      <h2>Send your run straight to YouTube Studio</h2>
+      <h2>Upload your saved runs to YouTube Studio</h2>
       <p class="muted">
-        Sign in with your Google account once. After a set, tap one button and the arcade PC uploads
-        the last 15 minutes as an <strong>Unlisted</strong> video to your personal YouTube channel.
+        Press the physical replay button at the Pump It Up cab after your set to save the last 15 minutes.
+        Sign in with Google here to preview recent replays and upload yours as an <strong>Unlisted</strong> video
+        straight to your personal channel.
       </p>
       <a class="btn btn-google" href="/auth/google/login">
         <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
@@ -66,21 +67,22 @@
         <a class="btn btn-secondary" href="/auth/google/login">Reconnect Google</a>
       </div>
 
-      <div class="export-zone">
-        <button id="export-btn" class="btn btn-export" type="button" disabled>
-          <span id="export-btn-label" class="export-label">Export Replay</span>
-          <span id="export-btn-sub" class="export-sub">Uploads last 15 min · Unlisted</span>
-        </button>
-      </div>
-
-      <section class="uploads-section">
+      <!-- Recent uploads (pinned near top when active/present) -->
+      <section id="uploads-section" class="section hidden">
         <div class="section-head">
           <h2>Your Recent Uploads</h2>
         </div>
-        <div id="jobs-empty" class="card empty-card">
-          No uploads yet. Finish your set and tap <strong>Export Replay</strong>.
-        </div>
         <div id="jobs-list" class="jobs-list"></div>
+      </section>
+
+      <!-- Saved replays picker -->
+      <section class="section">
+        <div class="section-head">
+          <h2>Saved Replays</h2>
+          <button id="refresh-btn" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+        </div>
+        <div id="replays-empty" class="card empty-card hidden"></div>
+        <div id="replays-list" class="replays-list"></div>
       </section>
     </section>
 
