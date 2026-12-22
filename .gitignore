@@ -2,6 +2,11 @@
 config.json
 agent.json
 .env
+.gcloud/
+fnox.local.toml
+.fnox.local.toml
+mise.local.toml
+.mise.local.toml
 data/
 data-server/
 data-agent/
@@ -12,4 +17,5 @@ data-agent/
 /piu-yt-agent
 /piu-yt-agent.exe
 /server
+/installer
 /dist/

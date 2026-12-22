@@ -1,0 +1,58 @@
+name: Deploy Installer
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "cmd/installer/**"
+      - "internal/installer/**"
+      - "internal/logging/**"
+      - "Dockerfile.installer"
+      - "deploy/deploy-installer.sh"
+      - "deploy/oauth-setup.sh"
+      - "mise.toml"
+      - "fnox.toml"
+      - "go.mod"
+      - "go.sum"
+      - ".github/workflows/deploy-installer.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-installer
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check whether FNOX_AGE_KEY is configured
+        id: check
+        env:
+          HAS_KEY: ${{ secrets.FNOX_AGE_KEY != '' }}
+        run: |
+          if [ "${HAS_KEY}" = "true" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping installer deploy: repository secret FNOX_AGE_KEY is not configured yet."
+            echo "See docs/installer.md to set up age-encrypted fnox secrets for automatic deploys."
+          fi
+
+      - if: steps.check.outputs.enabled == 'true'
+        uses: actions/checkout@v7
+
+      - if: steps.check.outputs.enabled == 'true'
+        uses: jdx/mise-action@v5
+        with:
+          cache: true
+
+      - if: steps.check.outputs.enabled == 'true'
+        name: Run tests
+        run: mise run test
+
+      - if: steps.check.outputs.enabled == 'true'
+        name: Deploy hosted web installer
+        env:
+          CI: "true"
+          FNOX_AGE_KEY: ${{ secrets.FNOX_AGE_KEY }}
+        run: mise run installer:deploy

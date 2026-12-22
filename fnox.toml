@@ -1,0 +1,39 @@
+#:schema https://fnox.jdx.dev/schema.json
+#
+# Age-encrypted project secrets managed by fnox (https://fnox.jdx.dev).
+# Ciphertext stored by `fnox set` is safe to commit in this public repository;
+# only holders of the matching age private key (1Password / ~/.config/fnox/age.txt
+# / GitHub Actions secret FNOX_AGE_KEY) can decrypt it.
+#
+# Personal unencrypted/local overrides belong in `fnox.local.toml` (gitignored).
+
+root = true
+default_provider = "age"
+if_missing = "warn"
+env = "exec"
+redact_exec = true
+
+[providers.age]
+type = "age"
+# Run `mise run secrets:keygen`, store the private key in 1Password and as
+# GitHub Actions secret `FNOX_AGE_KEY`, then add your public recipient key
+# (`age1...` or `age1pq1...`) below before running `fnox set`.
+recipients = []
+
+[secrets]
+# Host GCP project & Cloud Run config for cmd/installer.
+# Encrypt personal values with `fnox set <KEY>` so neither your project ID nor
+# your domain appears in plaintext in git.
+INSTALLER_GCP_PROJECT_ID = { description = "Host GCP project ID for the web installer", if_missing = "warn" }
+INSTALLER_GCP_REGION = { default = "us-central1", description = "Host GCP region for the web installer" }
+INSTALLER_SERVICE_NAME = { default = "piu-yt-installer", description = "Cloud Run service name for the web installer" }
+INSTALLER_PUBLIC_BASE_URL = { description = "Public base URL for the web installer (e.g. https://piu-yt-installer.example.com)", if_missing = "warn" }
+INSTALLER_GOOGLE_CLIENT_ID = { description = "OAuth 2.0 Web Client ID for the hosted web installer", if_missing = "warn" }
+INSTALLER_GOOGLE_CLIENT_SECRET = { description = "OAuth 2.0 Web Client Secret for the hosted web installer", if_missing = "warn" }
+
+# Hermetic gcloud deployer credentials (service account JSON or ADC JSON).
+# Store via `mise run installer:bootstrap-sa` or:
+#   fnox set GOOGLE_APPLICATION_CREDENTIALS --from-file /path/to/key.json
+# `as_file = true` materializes a private temp file only for `fnox exec` and
+# deletes it immediately on exit.
+GOOGLE_APPLICATION_CREDENTIALS = { as_file = true, description = "GCP deployer credentials JSON (service account or ADC)", if_missing = "ignore" }

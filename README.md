@@ -2,8 +2,6 @@
 
 A multi-cab Pump It Up OBS replay uploader for arcade clubs and communities. Players sign in on their phone with Google, preview recent replays as short 30× time-lapses, and send their own run directly to their personal YouTube account as an unlisted video—without storing any Google OAuth credentials on the arcade PC.
 
-[![Run on Google Cloud](https://deploy.cloud.run/button.svg)](https://deploy.cloud.run?git_repo=https://github.com/kevinmost/piu-yt-uploader.git&revision=main)
-
 See [DESIGN.md](DESIGN.md) for the full architecture and design notes.
 
 ## How It Works
@@ -30,7 +28,7 @@ Windows OBS PC (piu-yt-agent.exe)
 
 ## Features
 
-- **One-click Cloud Run deployment:** Click **Run on Google Cloud** above to provision Firestore, the auto-expiring Cloud Storage bucket, Secret Manager, nightly updates, and Cloud Run with an automatic `https://<service>.run.app` URL—then finish Google OAuth in a single pass with your exact callback URL already printed.
+- **Simple Cloud Run deployment:** Deploy via a self-hosted browser installer ([`cmd/installer`](cmd/installer)), a hermetic `mise` + `gcloud` local deploy, or the optional Cloud Run Button—then finish Google OAuth in a single pass with your exact callback URL already printed.
 - **Multi-cab with granular allowlists:** Manage `allowed_emails`, `trigger_emails`, and `admin_emails` per cabinet in the in-app **Admin** tab or directly in **Firestore Studio** (`cabs/<cab-id>`).
 - **Admin live health dashboard:** Inspect daemon online status, agent version, OBS WebSocket connection, Replay Buffer state, and 48-hour replay count in real time—plus run a live **Test Trigger OBS Save** check right from each cab card.
 - **Fast mobile previews:** Each saved replay generates an end-of-clip JPEG thumbnail (results screen / player) and a ~1 MB silent 480p 30× time-lapse of the last 5 minutes so players can find their run quickly on cellular data.
@@ -45,19 +43,30 @@ Windows OBS PC (piu-yt-agent.exe)
 
 ### 1. Deploy to Google Cloud Run (Single-Pass OAuth Setup)
 
-Click the button below to deploy directly from Google Cloud Shell—no local `gcloud` or Docker required:
-
-[![Run on Google Cloud](https://deploy.cloud.run/button.svg)](https://deploy.cloud.run?git_repo=https://github.com/kevinmost/piu-yt-uploader.git&revision=main)
-
-When prompted (defined in [`app.json`](app.json)), enter your admin email(s) (`ADMIN_EMAILS`), plus optional `TIMEZONE`, `CUSTOM_DOMAIN`, and `AUTO_UPDATE`.
-
-Because Cloud Run deploys **first** (in setup-pending mode), the post-create hook already knows your live URL and prints:
+Cloud Run deploys **first** (in setup-pending mode), so your live URL is already known before you configure Google OAuth:
 1. Direct links to **Google Auth Platform** for your project (`Consent Screen` + `Create OAuth 2.0 Web Client`).
    - Scopes: `openid`, `email`, `profile`, `https://www.googleapis.com/auth/youtube.upload` (*Note:* YouTube allows `unlisted` uploads from unverified projects with 100 uploads/day default quota; publish to **Production** or complete free Sensitive Scope verification to lift the 100-user cap.)
 2. Your exact **Authorized JavaScript origin** and **Authorized redirect URI** (`https://<service>.run.app/auth/google/callback`) to paste in one visit.
-3. A prompt to paste your **Client ID & Secret**—or simply drop the path to the downloaded `client_secret_*.json` file. Everything is stored straight in Secret Manager (reused automatically on any future re-run).
+3. Paste your **Client ID & Secret**—or drop the downloaded `client_secret_*.json` file. Everything is stored straight in Secret Manager (reused automatically on any future re-run).
 
-*Tip:* If Google's Cloud Run Button launcher ever hits a transient `429` rate limit, run the exact same flow directly in Cloud Shell or locally:
+#### Option A — Hosted Web Installer (zero local installs, zero Cloud Shell)
+
+Use a hosted instance of the stateless Go web installer ([`cmd/installer`](cmd/installer)) to sign in with Google, pick your GCP project, stream deployment progress in the browser, and drop `client_secret_*.json` straight into your project's Secret Manager.
+
+To self-host an installer instance for your community using hermetic `mise` + `fnox` (`age`-encrypted secrets), see [`docs/installer.md`](docs/installer.md).
+
+#### Option B — Local CLI (`mise` or `bash deploy/gcp-deploy.sh`)
+
+Deploy directly from your machine with no Cloud Shell limits:
+
+```bash
+# Hermetic toolchain (installs pinned go, fnox, age, gcloud isolated in .gcloud/)
+mise install
+mise run gcloud:auth
+mise run server:deploy
+```
+
+Or run the script directly with your own `gcloud`:
 
 ```bash
 bash deploy/gcp-deploy.sh
@@ -76,6 +85,12 @@ export GOOGLE_OAUTH_JSON="$HOME/Downloads/client_secret_xxx.json" # optional
 
 bash deploy/gcp-deploy.sh
 ```
+
+#### Option C (Optional) — Run on Google Cloud Button
+
+[![Run on Google Cloud](https://deploy.cloud.run/button.svg)](https://deploy.cloud.run?git_repo=https://github.com/kevinmost/piu-yt-uploader.git&revision=main)
+
+Uses [`app.json`](app.json) inside Google Cloud Shell with no local setup. *(Note: Google's shared Cloud Run Button launcher occasionally hits `429` rate limits or Cloud Shell session caps; use Option A or Option B if that happens.)*
 
 ### 2. Register Your Cab & Install the Windows Agent
 

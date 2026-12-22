@@ -1,0 +1,127 @@
+[tools]
+go = "1.26.0"
+fnox = "latest"
+age = "latest"
+gcloud = "latest"
+
+[env]
+# Hermetic project-local gcloud configuration, isolated from ~/.config/gcloud.
+CLOUDSDK_CONFIG = "{{config_root}}/.gcloud"
+CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK = "true"
+
+[tasks.vet]
+description = "Run go vet for Linux and Windows"
+run = """
+go vet ./...
+GOOS=windows GOARCH=amd64 go vet ./...
+"""
+
+[tasks.test]
+description = "Run Go test suite with race detector"
+run = "go test -race ./..."
+
+[tasks.lint]
+description = "Run vet, JS syntax checks, and shell syntax checks"
+depends = ["vet"]
+run = """
+node --check internal/cloudserver/static/app.js
+node --check internal/installer/static/app.js
+bash -n deploy/*.sh
+"""
+
+[tasks.build]
+description = "Build static binaries for server, installer, and Windows agent"
+run = """
+mkdir -p dist
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/server ./cmd/server
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/installer ./cmd/installer
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/piu-yt-agent-windows-amd64.exe ./cmd/agent
+"""
+
+[tasks."secrets:keygen"]
+description = "Generate an age identity at ~/.config/fnox/age.txt if missing and print its public recipient"
+run = """
+set -euo pipefail
+KEY_PATH="${HOME}/.config/fnox/age.txt"
+mkdir -p "$(dirname "${KEY_PATH}")"
+if [ -f "${KEY_PATH}" ]; then
+  echo "Existing age identity found at ${KEY_PATH} (not overwriting)."
+else
+  age-keygen -o "${KEY_PATH}"
+  chmod 600 "${KEY_PATH}"
+  echo "Created new age identity at ${KEY_PATH}."
+fi
+echo ""
+echo "Public recipient (paste into recipients = [...] in fnox.toml):"
+echo "  $(age-keygen -y "${KEY_PATH}")"
+echo ""
+echo "Next steps:"
+echo "  1. Save the contents of ${KEY_PATH} in 1Password."
+echo "  2. Add the same private key as GitHub Actions secret FNOX_AGE_KEY."
+echo "  3. Add the public recipient above to [providers.age].recipients in fnox.toml."
+"""
+
+[tasks."secrets:list"]
+description = "List declared fnox secrets"
+run = "fnox list"
+
+[tasks."secrets:check"]
+description = "Verify fnox secrets resolve cleanly"
+run = "fnox check --all"
+
+[tasks."gcloud:auth"]
+description = "Sign into Google Cloud interactively inside the hermetic .gcloud/ dir"
+run = "gcloud auth login"
+
+[tasks."gcloud:info"]
+description = "Show active gcloud auth and config inside the hermetic environment"
+run = """
+fnox exec -- sh -c '
+  if [ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" ] && [ -f "${GOOGLE_APPLICATION_CREDENTIALS}" ]; then
+    export CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE="${GOOGLE_APPLICATION_CREDENTIALS}"
+  fi
+  gcloud auth list
+  gcloud config list
+'
+"""
+
+[tasks."installer:bootstrap-sa"]
+description = "Create a deployer service account and store its JSON key encrypted in fnox.toml"
+run = "fnox exec -- bash deploy/bootstrap-installer-sa.sh"
+
+[tasks."installer:dev"]
+description = "Run the web installer locally using fnox secrets"
+run = """
+fnox exec -- sh -c '
+  export PUBLIC_BASE_URL="http://localhost:${PORT:-8080}"
+  export GOOGLE_CLIENT_ID="${INSTALLER_GOOGLE_CLIENT_ID:-${GOOGLE_CLIENT_ID:-}}"
+  export GOOGLE_CLIENT_SECRET="${INSTALLER_GOOGLE_CLIENT_SECRET:-${GOOGLE_CLIENT_SECRET:-}}"
+  exec go run ./cmd/installer
+'
+"""
+
+[tasks."installer:deploy"]
+description = "Deploy the hosted web installer to Cloud Run using fnox secrets and hermetic gcloud"
+run = "fnox exec -- bash deploy/deploy-installer.sh"
+
+[tasks."installer:logs"]
+description = "Read recent Cloud Run logs for the hosted web installer"
+run = """
+fnox exec -- sh -c '
+  if [ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" ] && [ -f "${GOOGLE_APPLICATION_CREDENTIALS}" ]; then
+    export CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE="${GOOGLE_APPLICATION_CREDENTIALS}"
+  fi
+  gcloud run services logs read "${INSTALLER_SERVICE_NAME:-piu-yt-installer}" \
+    --region="${INSTALLER_GCP_REGION:-us-central1}" \
+    --project="${INSTALLER_GCP_PROJECT_ID:?Set INSTALLER_GCP_PROJECT_ID in fnox.toml}" \
+    --limit=100
+'
+"""
+
+[tasks."server:dev"]
+description = "Run the main Cloud Run server locally (SQLite fallback)"
+run = "go run ./cmd/server"
+
+[tasks."server:deploy"]
+description = "Deploy the main multi-cab server to Cloud Run"
+run = "bash deploy/gcp-deploy.sh"
