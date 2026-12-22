@@ -186,6 +186,29 @@ gcloud run deploy "${SERVICE_NAME}" \
   ${SECRET_ARGS[@]+"${SECRET_ARGS[@]}"} \
   --quiet
 
+PUBLIC_ACCESS_BLOCKED=false
+PUBLIC_ACCESS_ERR=""
+iam_json="$(gcloud run services get-iam-policy "${SERVICE_NAME}" \
+  --region="${REGION}" \
+  --project="${PROJECT_ID}" \
+  --format=json 2>/dev/null || true)"
+has_public="$(printf '%s' "${iam_json}" | jq -r 'any(.bindings[]?; .role == "roles/run.invoker" and ((.members // []) | index("allUsers") != null))' 2>/dev/null || echo "false")"
+if [ "${has_public}" = "true" ]; then
+  echo "==> Public access verified (allUsers -> roles/run.invoker)."
+else
+  if bind_out="$(gcloud run services add-iam-policy-binding "${SERVICE_NAME}" \
+    --region="${REGION}" \
+    --project="${PROJECT_ID}" \
+    --member="allUsers" \
+    --role="roles/run.invoker" \
+    --quiet 2>&1)"; then
+    echo "==> Granted public access (allUsers -> roles/run.invoker)."
+  else
+    PUBLIC_ACCESS_BLOCKED=true
+    PUBLIC_ACCESS_ERR="${bind_out}"
+  fi
+fi
+
 RUN_URL="$(gcloud run services describe "${SERVICE_NAME}" \
   --region="${REGION}" \
   --project="${PROJECT_ID}" \
@@ -494,4 +517,36 @@ if [ -n "${ADMIN_BASE_URL}" ]; then
   echo ""
   echo "OAuth Authorized redirect URI for ${SERVICE_NAME}:"
   echo "  ${ADMIN_BASE_URL}/auth/google/callback"
+fi
+
+if [ "${PUBLIC_ACCESS_BLOCKED}" = "true" ]; then
+  echo "" >&2
+  if printf '%s' "${PUBLIC_ACCESS_ERR}" | grep -Eiq 'allowedPolicyMemberDomains|permitted customer|FAILED_PRECONDITION'; then
+    cat >&2 <<EOF
+ERROR: Google Workspace's Domain Restricted Sharing org policy
+       (constraints/iam.allowedPolicyMemberDomains) blocked granting
+       allUsers -> roles/run.invoker on ${SERVICE_NAME}.
+       Until relaxed for project '${PROJECT_ID}', the Hub will return HTTP 403 Forbidden.
+
+       Fix in Google Cloud Console:
+         https://console.cloud.google.com/iam-admin/orgpolicies/iam-allowedPolicyMemberDomains?project=${PROJECT_ID}
+
+         1. Click "Manage policy" (if greyed out, grant yourself Organization Policy Administrator on the org node first).
+         2. Select "Override parent's policy" -> "Allow all" -> "Save".
+         3. Re-run:
+              mise x -- gcloud run services add-iam-policy-binding ${SERVICE_NAME} --region=${REGION} --project=${PROJECT_ID} --member=allUsers --role=roles/run.invoker
+            (or re-run 'mise run hub:deploy').
+EOF
+  else
+    cat >&2 <<EOF
+ERROR: Could not grant public access (allUsers -> roles/run.invoker) on ${SERVICE_NAME}.
+       The Hub will return HTTP 403 Forbidden until public access is granted.
+
+${PUBLIC_ACCESS_ERR}
+
+       Retry manually with:
+         mise x -- gcloud run services add-iam-policy-binding ${SERVICE_NAME} --region=${REGION} --project=${PROJECT_ID} --member=allUsers --role=roles/run.invoker
+EOF
+  fi
+  exit 1
 fi
