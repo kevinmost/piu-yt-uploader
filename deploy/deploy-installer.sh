@@ -218,6 +218,10 @@ if [[ -n "${INSTALLER_DOMAIN}" ]]; then
       echo "WARNING: Could not create Cloud Run domain mapping for ${INSTALLER_DOMAIN}."
       echo "         If ${ROOT_DOMAIN} is not verified with Google yet, verify ownership once with:"
       echo "           gcloud domains verify ${ROOT_DOMAIN}"
+      echo "         When deploying via a service account, either add the service account as a"
+      echo "         verified owner of ${ROOT_DOMAIN} in Google Search Console, or run this"
+      echo "         one-time command as your signed-in user account:"
+      echo "           mise x -- gcloud beta run domain-mappings create --service=${SERVICE_NAME} --domain=${INSTALLER_DOMAIN} --region=${GCP_REGION} --project=${GCP_PROJECT_ID}"
       echo "         Then re-run mise run installer:deploy."
     fi
   fi

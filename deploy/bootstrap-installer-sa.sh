@@ -52,11 +52,13 @@ fi
 SA_NAME="${DEPLOYER_SA_NAME:-piu-installer-deployer}"
 SA_EMAIL="${SA_NAME}@${GCP_PROJECT_ID}.iam.gserviceaccount.com"
 
-echo "=== Enabling IAM, Resource Manager & Service Usage APIs on ${GCP_PROJECT_ID} ==="
+echo "=== Enabling required bootstrap APIs on ${GCP_PROJECT_ID} ==="
 gcloud services enable \
   iam.googleapis.com \
   cloudresourcemanager.googleapis.com \
   serviceusage.googleapis.com \
+  compute.googleapis.com \
+  cloudbuild.googleapis.com \
   --project="${GCP_PROJECT_ID}"
 
 echo "=== Ensuring deployer service account ${SA_EMAIL} ==="
@@ -86,13 +88,14 @@ ROLES=(
 )
 
 bind_project_role() {
-  local role="$1"
+  local member_sa="$1"
+  local role="$2"
   local max_attempts=6
   local attempt=1
   local output=""
   while true; do
     if output="$(gcloud projects add-iam-policy-binding "${GCP_PROJECT_ID}" \
-      --member="serviceAccount:${SA_EMAIL}" \
+      --member="serviceAccount:${member_sa}" \
       --role="${role}" \
       --condition=None 2>&1)"; then
       return 0
@@ -110,7 +113,20 @@ bind_project_role() {
 
 echo "=== Granting deployer IAM roles to ${SA_EMAIL} ==="
 for role in "${ROLES[@]}"; do
-  bind_project_role "${role}"
+  bind_project_role "${SA_EMAIL}" "${role}"
+done
+
+PROJECT_NUM="$(gcloud projects describe "${GCP_PROJECT_ID}" --format='value(projectNumber)')"
+COMPUTE_SA="${PROJECT_NUM}-compute@developer.gserviceaccount.com"
+CLOUD_BUILD_ROLES=(
+  roles/cloudbuild.builds.builder
+  roles/storage.objectViewer
+  roles/artifactregistry.writer
+  roles/logging.logWriter
+)
+echo "=== Granting Cloud Build execution roles to ${COMPUTE_SA} ==="
+for role in "${CLOUD_BUILD_ROLES[@]}"; do
+  bind_project_role "${COMPUTE_SA}" "${role}"
 done
 
 TMP_KEY=""
