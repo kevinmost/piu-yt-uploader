@@ -37,7 +37,7 @@ Windows OBS PC (stream-cab-daemon.exe)
 - **Private 24-hour MP4 clips:** Drag Start/End handles (or tap **Last 2m / 5m / 15m / 30m** presets) to extract a lossless MP4 clip stored privately in Cloudflare R2 with automatic 24-hour expiration.
 - **No length cap:** Extract and download clips of any length inside your cab's retention window; the UI shows an amber warning above `14:55` because unverified YouTube accounts cap uploads at 15 minutes.
 - **Optional direct YouTube upload:** Connect `youtube.upload` only when you want to send a clip directly to your channel as `unlisted`. Raw video streams directly from the arcade PC to YouTube using a short-lived upload token minted per job.
-- **One-time invite codes & Join PINs:** Operators create arcades and invite co-admins with single-use invite codes, and protect cabinets with an optional Join PIN plus manual display-name approval.
+- **One-time invite codes & admin approvals:** Operators create arcades and invite co-admins with single-use invite codes, and approve players by self-chosen display name.
 - **Minimal arcade PC footprint:** Only a revocable `cab_token` and local OBS WebSocket password live on the Windows PC, encrypted with Windows DPAPI (`CryptProtectData`).
 
 ---
@@ -48,7 +48,7 @@ No app install or arcade PC login is required—everything runs in your phone's 
 
 1. **Open your arcade's link:** Visit `https://stream.cab/<slug>` (shared by your arcade or club organizer), or enter the slug at `https://stream.cab`. Your browser remembers recently visited arcades locally for quick access next time.
 2. **Sign in with Google:** Tap **Sign in with Google**. Stream Cab requests `openid` **only**—zero email address, display name, or profile photo is shared with Stream Cab or your arcade.
-3. **Select a cabinet & request access:** Pick the cabinet you are playing on, enter a **display name** (what the arcade admin will recognize), and enter the **Cab Join PIN** if one is posted on the machine.
+3. **Select a cabinet & request access:** Pick the cabinet you are playing on and enter a **display name** (what the arcade admin will recognize).
 4. **Wait for arcade admin approval:** An arcade admin approves your display name once for that cabinet (Arcade Admins automatically have full access to every cab).
 5. **Scrub the timeline:** Browse the **6-hour** timeline of **5-second** sprite sheets. If your set just finished and hasn't rolled over yet, tap **Flush Live Now** to split the live `.mkv` chunk and index it right away.
 6. **Extract a private MP4 clip:** Drag the **Start** and **End** handles (or tap the **Last 2m**, **Last 5m**, **Last 15m**, or **Last 30m** presets) and extract your clip. There is **no length cap**—clips longer than **14:55** show an amber warning in case your YouTube account isn't verified for uploads over 15 minutes.
@@ -60,7 +60,7 @@ No app install or arcade PC login is required—everything runs in your phone's 
 
 ## For Arcade Operators
 
-A single arcade supports **multiple cabinets**, each with its own display name, optional Join PIN, per-cab member approvals, revocable daemon token, and live health dashboard.
+A single arcade supports **multiple cabinets**, each with its own display name, per-cab member approvals, revocable daemon token, and live health dashboard.
 
 ### 1. Create Your Arcade & Invite Co-Admins
 
@@ -74,7 +74,7 @@ A single arcade supports **multiple cabinets**, each with its own display name, 
 
 Repeat these steps for each cabinet:
 
-1. In **`https://stream.cab/admin`**, create a cabinet and optionally set a **Join PIN** (post it on or near the machine so only players in the room request access).
+1. In **`https://stream.cab/admin`**, create a cabinet.
 2. Copy the one-time **Cab Daemon Token** (you can rotate it anytime).
 3. On that cabinet's Windows OBS PC, run the installer one-liner in PowerShell:
 

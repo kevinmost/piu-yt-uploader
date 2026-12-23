@@ -121,7 +121,7 @@ func assertNoPII(t *testing.T, label, payload string) {
 	}
 }
 
-func TestZeroPIIAuthInvitesJoinPINAndPrivateClips(t *testing.T) {
+func TestZeroPIIAuthInvitesAndPrivateClips(t *testing.T) {
 	dir := t.TempDir()
 	mockGoogle := newMockGoogleServer(t)
 
@@ -229,9 +229,9 @@ func TestZeroPIIAuthInvitesJoinPINAndPrivateClips(t *testing.T) {
 		t.Fatalf("reuse invite = %d, want 403", reuseResp.StatusCode)
 	}
 
-	// 3. Operator creates cab with optional PIN.
+	// 3. Operator creates cab.
 	cabResp, err := ownerCl.Post(ts.URL+"/api/arcades/club-arcade/admin/cabs", "application/json",
-		bytes.NewBufferString(`{"id":"club-cab-1","name":"Club Cab #1","join_pin":"4242"}`))
+		bytes.NewBufferString(`{"id":"club-cab-1","name":"Club Cab #1"}`))
 	if err != nil || cabResp.StatusCode != http.StatusCreated {
 		t.Fatalf("create cab failed: status=%v err=%v", cabResp.StatusCode, err)
 	}
@@ -244,7 +244,7 @@ func TestZeroPIIAuthInvitesJoinPINAndPrivateClips(t *testing.T) {
 		t.Fatal("expected cab_token")
 	}
 
-	// 4. Alice sees has_join_pin=true, membership_status="none", and zero PII in /me.
+	// 4. Alice sees membership_status="none" and zero PII in /me.
 	meResp, _ := aliceCl.Get(ts.URL + "/api/arcades/club-arcade/me")
 	meRaw, _ := io.ReadAll(meResp.Body)
 	_ = meResp.Body.Close()
@@ -257,7 +257,7 @@ func TestZeroPIIAuthInvitesJoinPINAndPrivateClips(t *testing.T) {
 		Cabs []cabView `json:"cabs"`
 	}
 	_ = json.Unmarshal(meRaw, &meData)
-	if meData.User.Sub != "sub-alice" || len(meData.Cabs) != 1 || !meData.Cabs[0].HasJoinPIN || meData.Cabs[0].MembershipStatus != "none" {
+	if meData.User.Sub != "sub-alice" || len(meData.Cabs) != 1 || meData.Cabs[0].MembershipStatus != "none" {
 		t.Fatalf("unexpected arcade/me: %s", string(meRaw))
 	}
 
@@ -268,29 +268,23 @@ func TestZeroPIIAuthInvitesJoinPINAndPrivateClips(t *testing.T) {
 		t.Fatalf("unjoined timeline = %d, want 403", tlUnauth.StatusCode)
 	}
 
-	// 5. Join validation: bad display name -> 400, wrong PIN -> 403, valid PIN -> pending.
+	// 5. Join validation: bad display name -> 400, valid display name -> pending.
 	badName, _ := aliceCl.Post(ts.URL+"/api/arcades/club-arcade/cabs/club-cab-1/join", "application/json",
-		bytes.NewBufferString(`{"display_name":"   ","pin":"4242"}`))
+		bytes.NewBufferString(`{"display_name":"   "}`))
 	_ = badName.Body.Close()
 	if badName.StatusCode != http.StatusBadRequest {
 		t.Fatalf("blank display_name join = %d, want 400", badName.StatusCode)
 	}
 	longName := strings.Repeat("a", 41)
 	tooLong, _ := aliceCl.Post(ts.URL+"/api/arcades/club-arcade/cabs/club-cab-1/join", "application/json",
-		bytes.NewBufferString(`{"display_name":"`+longName+`","pin":"4242"}`))
+		bytes.NewBufferString(`{"display_name":"`+longName+`"}`))
 	_ = tooLong.Body.Close()
 	if tooLong.StatusCode != http.StatusBadRequest {
 		t.Fatalf("41-rune display_name join = %d, want 400", tooLong.StatusCode)
 	}
-	wrongPIN, _ := aliceCl.Post(ts.URL+"/api/arcades/club-arcade/cabs/club-cab-1/join", "application/json",
-		bytes.NewBufferString(`{"display_name":"Alice","pin":"0000"}`))
-	_ = wrongPIN.Body.Close()
-	if wrongPIN.StatusCode != http.StatusForbidden {
-		t.Fatalf("wrong PIN join = %d, want 403", wrongPIN.StatusCode)
-	}
 
 	joinOK, _ := aliceCl.Post(ts.URL+"/api/arcades/club-arcade/cabs/club-cab-1/join", "application/json",
-		bytes.NewBufferString(`{"display_name":"Alice","pin":"4242"}`))
+		bytes.NewBufferString(`{"display_name":"Alice"}`))
 	var joinOut struct {
 		Membership cloudstore.CabMember `json:"membership"`
 	}
@@ -309,7 +303,7 @@ func TestZeroPIIAuthInvitesJoinPINAndPrivateClips(t *testing.T) {
 
 	// Bob also joins.
 	bobJoin, _ := bobCl.Post(ts.URL+"/api/arcades/club-arcade/cabs/club-cab-1/join", "application/json",
-		bytes.NewBufferString(`{"display_name":"Bob","pin":"4242"}`))
+		bytes.NewBufferString(`{"display_name":"Bob"}`))
 	_ = bobJoin.Body.Close()
 	if bobJoin.StatusCode != http.StatusOK {
 		t.Fatalf("bob join = %d, want 200", bobJoin.StatusCode)
@@ -690,7 +684,7 @@ func TestZeroPIIAuthInvitesJoinPINAndPrivateClips(t *testing.T) {
 		t.Fatalf("blocked timeline = %d, want 403", blkTL.StatusCode)
 	}
 	blkJoin, _ := aliceCl.Post(ts.URL+"/api/arcades/club-arcade/cabs/club-cab-1/join", "application/json",
-		bytes.NewBufferString(`{"display_name":"Alice Back","pin":"4242"}`))
+		bytes.NewBufferString(`{"display_name":"Alice Back"}`))
 	_ = blkJoin.Body.Close()
 	if blkJoin.StatusCode != http.StatusForbidden {
 		t.Fatalf("blocked rejoin = %d, want 403", blkJoin.StatusCode)

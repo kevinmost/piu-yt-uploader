@@ -753,16 +753,16 @@ func (s *SQLiteStore) UpsertCab(ctx context.Context, c Cab) error {
 	}
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO cabs (
-	id, arcade_slug, name, daemon_token_hash, join_pin_hash,
+	id, arcade_slug, name, daemon_token_hash,
 	obs_connected, recording_active, split_supported, recording_error,
 	dvr_retention_hours, dvr_chunk_count, dvr_span_sec,
 	obs_version, daemon_version, last_seen_at, active_until, last_split_at, created_at, updated_at
 )
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
 	arcade_slug=excluded.arcade_slug, name=excluded.name, daemon_token_hash=excluded.daemon_token_hash,
-	join_pin_hash=excluded.join_pin_hash, updated_at=excluded.updated_at`,
-		c.ID, c.ArcadeSlug, c.Name, c.DaemonTokenHash, c.JoinPINHash,
+	updated_at=excluded.updated_at`,
+		c.ID, c.ArcadeSlug, c.Name, c.DaemonTokenHash,
 		boolToInt(c.OBSConnected), boolToInt(c.RecordingActive), boolToInt(c.SplitSupported), c.RecordingError,
 		c.DVRRetentionHours, c.DVRChunkCount, c.DVRSpanSec,
 		c.OBSVersion, c.DaemonVersion, unixNanoOrZero(c.LastSeenAt), unixNanoOrZero(c.ActiveUntil), unixNanoOrZero(c.LastSplitAt),
@@ -770,7 +770,7 @@ ON CONFLICT(id) DO UPDATE SET
 	return err
 }
 
-const cabSelectCols = `id, arcade_slug, name, daemon_token_hash, join_pin_hash,
+const cabSelectCols = `id, arcade_slug, name, daemon_token_hash,
 	obs_connected, recording_active, split_supported, recording_error,
 	dvr_retention_hours, dvr_chunk_count, dvr_span_sec,
 	obs_version, daemon_version, last_seen_at, active_until, last_split_at, created_at, updated_at`
@@ -1594,7 +1594,7 @@ func scanSQLiteCab(sc rowScanner) (Cab, error) {
 		lastSeen, activeUntil, lastSplit, created, updated int64
 	)
 	err := sc.Scan(
-		&c.ID, &c.ArcadeSlug, &c.Name, &c.DaemonTokenHash, &c.JoinPINHash,
+		&c.ID, &c.ArcadeSlug, &c.Name, &c.DaemonTokenHash,
 		&obsConn, &recAct, &splitSup, &c.RecordingError,
 		&c.DVRRetentionHours, &c.DVRChunkCount, &c.DVRSpanSec,
 		&c.OBSVersion, &c.DaemonVersion, &lastSeen, &activeUntil, &lastSplit, &created, &updated,

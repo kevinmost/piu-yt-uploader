@@ -335,7 +335,7 @@ func TestSQLiteCabsMembersAndTimeline(t *testing.T) {
 	ctx := context.Background()
 	st := openTestSQLite(t)
 
-	c1 := Cab{ID: "cab-1", ArcadeSlug: "arcade-a", Name: "Cab A1", DaemonTokenHash: "hash-1", JoinPINHash: "pinhash-1"}
+	c1 := Cab{ID: "cab-1", ArcadeSlug: "arcade-a", Name: "Cab A1", DaemonTokenHash: "hash-1"}
 	c2 := Cab{ID: "cab-2", ArcadeSlug: "arcade-b", Name: "Cab B1", DaemonTokenHash: "hash-2"}
 	if err := st.UpsertCab(ctx, c1); err != nil {
 		t.Fatalf("UpsertCab c1: %v", err)
@@ -345,12 +345,12 @@ func TestSQLiteCabsMembersAndTimeline(t *testing.T) {
 	}
 
 	got1, err := st.GetCabByTokenHash(ctx, "hash-1")
-	if err != nil || !got1.HasJoinPIN() {
-		t.Fatalf("GetCabByTokenHash = (%+v, %v), want HasJoinPIN=true", got1, err)
+	if err != nil || got1.ID != "cab-1" {
+		t.Fatalf("GetCabByTokenHash = (%+v, %v), want cab-1", got1, err)
 	}
 	got2, err := st.GetCab(ctx, "cab-2")
-	if err != nil || got2.HasJoinPIN() {
-		t.Fatalf("GetCab cab-2 = (%+v, %v), want HasJoinPIN=false", got2, err)
+	if err != nil || got2.ID != "cab-2" {
+		t.Fatalf("GetCab cab-2 = (%+v, %v), want cab-2", got2, err)
 	}
 
 	now := time.Now().UTC()

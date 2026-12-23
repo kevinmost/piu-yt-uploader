@@ -356,7 +356,7 @@ func TestMultiTenantAdminIsolationAndCabMembers(t *testing.T) {
 	if code := h.createArcade(adminBCl, `{"invite_code":"`+createInv()+`","name":"Arcade B","slug":"arcade-b"}`); code != http.StatusCreated {
 		t.Fatalf("create arcade-b = %d", code)
 	}
-	_, oldTok := h.createCab(opCl, "arcade-a", `{"id":"cab-a","name":"Cab A","join_pin":"1111"}`)
+	_, oldTok := h.createCab(opCl, "arcade-a", `{"id":"cab-a","name":"Cab A"}`)
 	_, _ = h.createCab(adminBCl, "arcade-b", `{"id":"cab-b","name":"Cab B"}`)
 
 	// Arcade B mints a co-admin invite; Arcade A cannot delete it (404).
@@ -386,9 +386,9 @@ func TestMultiTenantAdminIsolationAndCabMembers(t *testing.T) {
 	}
 
 	// Join cab-a as cabadmin & player-a; operator approves cabadmin as role=admin, player-a as role=member.
-	j1, _ := cabAdminCl.Post(h.server.URL+"/api/arcades/arcade-a/cabs/cab-a/join", "application/json", bytes.NewBufferString(`{"display_name":"Cab Boss","pin":"1111"}`))
+	j1, _ := cabAdminCl.Post(h.server.URL+"/api/arcades/arcade-a/cabs/cab-a/join", "application/json", bytes.NewBufferString(`{"display_name":"Cab Boss"}`))
 	_ = j1.Body.Close()
-	j2, _ := playerACl.Post(h.server.URL+"/api/arcades/arcade-a/cabs/cab-a/join", "application/json", bytes.NewBufferString(`{"display_name":"Player One","pin":"1111"}`))
+	j2, _ := playerACl.Post(h.server.URL+"/api/arcades/arcade-a/cabs/cab-a/join", "application/json", bytes.NewBufferString(`{"display_name":"Player One"}`))
 	_ = j2.Body.Close()
 
 	appCabAdm, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/arcades/arcade-a/admin/cabs/cab-a/members/sub-cabadmin",
@@ -447,15 +447,15 @@ func TestMultiTenantAdminIsolationAndCabMembers(t *testing.T) {
 	}
 
 	updCab, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/arcades/arcade-a/admin/cabs/cab-a",
-		bytes.NewBufferString(`{"name":"Cab A Renamed","clear_join_pin":true}`))
+		bytes.NewBufferString(`{"name":"Cab A Renamed"}`))
 	updCabResp, _ := cabAdminCl.Do(updCab)
 	_ = updCabResp.Body.Close()
 	if updCabResp.StatusCode != http.StatusOK {
 		t.Fatalf("arcade admin PUT cab = %d, want 200", updCabResp.StatusCode)
 	}
 	_, ovAfter, _ := h.getOverview(opCl, "arcade-a")
-	if ovAfter.Cabs[0].Name != "Cab A Renamed" || ovAfter.Cabs[0].HasJoinPIN {
-		t.Fatalf("cab update/clear PIN unexpected: %+v", ovAfter.Cabs[0])
+	if ovAfter.Cabs[0].Name != "Cab A Renamed" {
+		t.Fatalf("cab update unexpected: %+v", ovAfter.Cabs[0])
 	}
 
 	rotResp, _ := cabAdminCl.Post(h.server.URL+"/api/arcades/arcade-a/admin/cabs/cab-a/rotate-token", "application/json", nil)

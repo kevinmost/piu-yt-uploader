@@ -123,7 +123,6 @@ export interface CabView {
   dvr_retention_hours: number;
   dvr_span_sec: number;
   last_seen_at: string;
-  has_join_pin: boolean;
   membership_status: MembershipStatus;
   membership_role: MembershipRole;
   display_name: string;
@@ -146,7 +145,6 @@ export interface CabMemberView {
 
 export interface JoinCabRequest {
   display_name: string;
-  pin: string;
 }
 
 export interface JoinCabResponse {
@@ -273,7 +271,6 @@ export interface AdminCabSummary {
   obs_version?: string;
   daemon_version?: string;
   last_seen_at: string;
-  has_join_pin: boolean;
   can_delete: boolean;
   members: CabMemberView[];
 }
@@ -309,7 +306,6 @@ export interface UpdateArcadeSettingsResponse {
 export interface CreateCabRequest {
   id: string;
   name: string;
-  join_pin?: string;
 }
 
 export interface CreateCabResponse {
@@ -319,8 +315,6 @@ export interface CreateCabResponse {
 
 export interface UpdateCabRequest {
   name: string;
-  join_pin?: string;
-  clear_join_pin?: boolean;
 }
 
 export interface UpdateCabResponse {

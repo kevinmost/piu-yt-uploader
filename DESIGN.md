@@ -53,10 +53,9 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
    - Players choose a per-cab `display_name` when requesting access; cab admins approve/block/promote members by display name without seeing any Google account data.
    - `https://www.googleapis.com/auth/youtube.upload` is requested incrementally only when a user opts to send a clip directly to YouTube.
 
-3. **Invite Codes & Optional Cab Join PINs:**
+3. **Invite Codes & Admin Approvals:**
    - One-time `invite_codes` support `super_admin` (bootstrap or minted by existing super-admins), `arcade_create` (minted by super-admins), and `arcade_coadmin` (minted by arcade owners/admins).
    - Redemption runs inside a transaction (`RunTransaction` in Firestore, SQL transaction in SQLite) to prevent double-redemption races; removing the last remaining super-admin is rejected.
-   - Cabinets support an optional Join PIN (hashed at rest) to gate join requests to players physically at the machine.
 
 4. **Continuous OBS `.mkv` DVR & Safe Pruning:**
    - OBS records continuously to Matroska Video (`.mkv`) with Automatic File Splitting enabled (avoiding known time-split issues in Hybrid MP4) and `(Use stream encoder)` when streaming for zero extra encoding overhead.

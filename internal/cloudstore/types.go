@@ -171,7 +171,6 @@ type Cab struct {
 	ArcadeSlug        string    `json:"arcade_slug" firestore:"arcade_slug"`
 	Name              string    `json:"name" firestore:"name"`
 	DaemonTokenHash   string    `json:"-" firestore:"daemon_token_hash"`
-	JoinPINHash       string    `json:"-" firestore:"join_pin_hash"`
 	OBSConnected      bool      `json:"obs_connected" firestore:"obs_connected"`
 	RecordingActive   bool      `json:"recording_active" firestore:"recording_active"`
 	SplitSupported    bool      `json:"split_supported" firestore:"split_supported"`
@@ -191,11 +190,6 @@ type Cab struct {
 // Online reports whether the cab daemon checked in within the last 45 seconds.
 func (c Cab) Online(now time.Time) bool {
 	return !c.LastSeenAt.IsZero() && now.Sub(c.LastSeenAt) < 45*time.Second
-}
-
-// HasJoinPIN reports whether joining this cab requires a PIN.
-func (c Cab) HasJoinPIN() bool {
-	return strings.TrimSpace(c.JoinPINHash) != ""
 }
 
 // DVRChunkMeta describes one completed local recording chunk and its R2 sprite sheet metadata.

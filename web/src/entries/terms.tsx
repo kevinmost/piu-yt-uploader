@@ -69,7 +69,7 @@ function TermsPage() {
               <strong className="font-semibold text-ink">Arcade operators:</strong> You are solely
               responsible for your cabinet capture hardware and software, continuous recording
               storage and retention, camera placement, and arcade-level administration (including
-              arcade settings, co-admins, optional cabinet Join PINs, and approving or moderating
+              arcade settings, co-admins, and approving or moderating
               cabinet membership requests).
             </li>
           </ul>
@@ -96,7 +96,7 @@ function TermsPage() {
           <p>
             Stream Cab is provided &ldquo;as is&rdquo; and &ldquo;as available&rdquo; without
             warranties of any kind, express or implied. Features may change or be discontinued at
-            any time. Arcade administrators may revoke player access, change Join PINs, or disconnect
+            any time. Arcade administrators may revoke player access or disconnect
             cabinets at any time, and instance administrators may remove abusive or inactive
             arcades. You may stop using Stream Cab and revoke its access to your Google account at
             any time via{" "}

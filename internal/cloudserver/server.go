@@ -1736,7 +1736,6 @@ type cabView struct {
 	DVRRetentionHours int       `json:"dvr_retention_hours"`
 	DVRSpanSec        float64   `json:"dvr_span_sec"`
 	LastSeenAt        time.Time `json:"last_seen_at"`
-	HasJoinPIN        bool      `json:"has_join_pin"`
 	MembershipStatus  string    `json:"membership_status"`
 	MembershipRole    string    `json:"membership_role"`
 	DisplayName       string    `json:"display_name"`
@@ -1775,7 +1774,6 @@ func (s *Server) toCabView(c cloudstore.Cab, member cloudstore.CabMember, hasMem
 		DVRRetentionHours: c.DVRRetentionHours,
 		DVRSpanSec:        c.DVRSpanSec,
 		LastSeenAt:        c.LastSeenAt,
-		HasJoinPIN:        c.HasJoinPIN(),
 		MembershipStatus:  status,
 		MembershipRole:    role,
 		DisplayName:       displayName,
@@ -2053,7 +2051,6 @@ func (s *Server) handleCabJoin(w http.ResponseWriter, r *http.Request) {
 
 	var req struct {
 		DisplayName string `json:"display_name"`
-		PIN         string `json:"pin"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
@@ -2098,14 +2095,6 @@ func (s *Server) handleCabJoin(w http.ResponseWriter, r *http.Request) {
 			existing.DisplayName = profile.DisplayName
 			existing.UpdatedAt = now
 			writeJSON(w, http.StatusOK, map[string]any{"membership": existing})
-			return
-		}
-	}
-
-	if cab.HasJoinPIN() {
-		gotHash := crypto.HashToken(strings.TrimSpace(req.PIN))
-		if subtle.ConstantTimeCompare([]byte(gotHash), []byte(cab.JoinPINHash)) != 1 {
-			writeJSON(w, http.StatusForbidden, map[string]any{"error": "Incorrect cabinet PIN."})
 			return
 		}
 	}
@@ -2744,7 +2733,6 @@ type adminCabView struct {
 	OBSVersion        string                 `json:"obs_version,omitempty"`
 	DaemonVersion     string                 `json:"daemon_version,omitempty"`
 	LastSeenAt        time.Time              `json:"last_seen_at"`
-	HasJoinPIN        bool                   `json:"has_join_pin"`
 	CanDelete         bool                   `json:"can_delete"`
 	Members           []cloudstore.CabMember `json:"members"`
 }
@@ -2819,7 +2807,6 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 			OBSVersion:        c.OBSVersion,
 			DaemonVersion:     c.DaemonVersion,
 			LastSeenAt:        c.LastSeenAt,
-			HasJoinPIN:        c.HasJoinPIN(),
 			CanDelete:         isArcadeAdmin,
 			Members:           members,
 		})
@@ -3145,7 +3132,6 @@ func (s *Server) handleAdminCreateCab(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ID      string `json:"id"`
 		Name    string `json:"name"`
-		JoinPIN string `json:"join_pin"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
 		s.cfg.Logger.Warn("Invalid JSON in create cab", "arcade", arcade.Slug, "err", err)
@@ -3177,17 +3163,11 @@ func (s *Server) handleAdminCreateCab(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	joinPINHash := ""
-	if pin := strings.TrimSpace(req.JoinPIN); pin != "" {
-		joinPINHash = crypto.HashToken(pin)
-	}
-
 	cab := cloudstore.Cab{
 		ID:              req.ID,
 		ArcadeSlug:      arcade.Slug,
 		Name:            req.Name,
 		DaemonTokenHash: crypto.HashToken(rawToken),
-		JoinPINHash:     joinPINHash,
 	}
 	if err := s.store.UpsertCab(r.Context(), cab); err != nil {
 		s.cfg.Logger.Error("UpsertCab failed on create", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
@@ -3235,9 +3215,7 @@ func (s *Server) handleAdminUpdateCab(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name         string `json:"name"`
-		JoinPIN      string `json:"join_pin"`
-		ClearJoinPIN bool   `json:"clear_join_pin"`
+		Name string `json:"name"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
 		s.cfg.Logger.Warn("Invalid JSON in update cab", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
@@ -3250,11 +3228,6 @@ func (s *Server) handleAdminUpdateCab(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		cab.Name = name
-	}
-	if req.ClearJoinPIN {
-		cab.JoinPINHash = ""
-	} else if pin := strings.TrimSpace(req.JoinPIN); pin != "" {
-		cab.JoinPINHash = crypto.HashToken(pin)
 	}
 	if err := s.store.UpsertCab(r.Context(), cab); err != nil {
 		s.cfg.Logger.Error("UpsertCab failed on update", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)

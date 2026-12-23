@@ -30,8 +30,6 @@ export interface AdminViewProps {
 
 interface CabDraft {
   name: string;
-  joinPin: string;
-  clearJoinPin: boolean;
   dirty: boolean;
 }
 
@@ -64,8 +62,6 @@ function sleep(ms: number): Promise<void> {
 function draftFromCab(cab: AdminCabSummary): CabDraft {
   return {
     name: cab.name || "",
-    joinPin: "",
-    clearJoinPin: false,
     dirty: false,
   };
 }
@@ -188,7 +184,6 @@ export function AdminView({
   // Create cab state
   const [newCabID, setNewCabID] = useState("");
   const [newCabName, setNewCabName] = useState("");
-  const [newCabPin, setNewCabPin] = useState("");
   const [creatingCab, setCreatingCab] = useState(false);
 
   // Per-cab transient UI state
@@ -406,7 +401,6 @@ export function AdminView({
     onAlert("");
     const id = newCabID.trim().toLowerCase();
     const name = newCabName.trim();
-    const pin = newCabPin.trim();
     if (!id) {
       onAlert("Enter a Cab ID (e.g. main-cab-1).");
       return;
@@ -416,12 +410,10 @@ export function AdminView({
       const data = await api.createCab({
         id,
         name: name || id,
-        ...(pin ? { join_pin: pin } : {}),
       });
       if (!mountedRef.current) return;
       setNewCabID("");
       setNewCabName("");
-      setNewCabPin("");
       if (data.cab_token) revealToken(data.cab_token);
       await loadOverview(true);
       onCabsChanged?.();
@@ -450,13 +442,11 @@ export function AdminView({
 
   const handleSaveCab = async (cab: AdminCabSummary) => {
     const draft = drafts[cab.id] || draftFromCab(cab);
-    const cleanPin = draft.joinPin.trim();
     onAlert("");
     setSavingCabs((prev) => ({ ...prev, [cab.id]: "saving" }));
     try {
       const res = await api.updateCab(cab.id, {
         name: draft.name.trim() || cab.id,
-        ...(draft.clearJoinPin ? { clear_join_pin: true } : cleanPin ? { join_pin: cleanPin } : {}),
       });
       if (!mountedRef.current) return;
       const updatedCab = res.cab;
@@ -1279,14 +1269,6 @@ export function AdminView({
               placeholder="Display name (e.g. Cab #1)"
               className="rounded-xl border border-border bg-bg px-3 py-2 text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
             />
-            <input
-              type="text"
-              autoComplete="off"
-              value={newCabPin}
-              onChange={(e) => setNewCabPin(e.target.value)}
-              placeholder="Optional Join PIN"
-              className="rounded-xl border border-border bg-bg px-3 py-2 font-mono text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
-            />
           </div>
           <button
             type="button"
@@ -1408,7 +1390,6 @@ export function AdminView({
 
                   <HealthBadge kind="info" label={bufferSummary} />
 
-                  {cab.has_join_pin ? <HealthBadge kind="info" label="PIN Protected" /> : null}
                 </div>
 
                 {/* Prominent recording error warning */}
@@ -1459,9 +1440,9 @@ export function AdminView({
                   ) : null}
                 </div>
 
-                {/* Editable cab name + Join PIN */}
-                <div className="grid grid-cols-1 gap-3 rounded-xl border border-border bg-bg/50 p-3.5 sm:grid-cols-2">
-                  <label className="block space-y-1">
+                {/* Editable cab name */}
+                <div className="flex flex-col gap-3 rounded-xl border border-border bg-bg/50 p-3.5 sm:flex-row sm:items-end">
+                  <label className="block min-w-0 flex-1 space-y-1">
                     <span className="text-xs font-medium text-muted">Display Name</span>
                     <input
                       type="text"
@@ -1471,49 +1452,7 @@ export function AdminView({
                     />
                   </label>
 
-                  <div className="space-y-1.5">
-                    <label className="block space-y-1">
-                      <span className="text-xs font-medium text-muted">
-                        {cab.has_join_pin ? "Replace Join PIN" : "Set Join PIN (Optional)"}
-                      </span>
-                      <input
-                        type="text"
-                        autoComplete="off"
-                        disabled={draft.clearJoinPin}
-                        value={draft.joinPin}
-                        onChange={(e) =>
-                          updateCabDraft(cab.id, cab, {
-                            joinPin: e.target.value,
-                            clearJoinPin: false,
-                          })
-                        }
-                        placeholder={
-                          cab.has_join_pin
-                            ? "Leave blank to keep current PIN"
-                            : "Optional PIN players enter to join"
-                        }
-                        className="w-full rounded-xl border border-border bg-surface px-3 py-2 font-mono text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30 disabled:opacity-50"
-                      />
-                    </label>
-                    {cab.has_join_pin ? (
-                      <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-muted">
-                        <input
-                          type="checkbox"
-                          checked={draft.clearJoinPin}
-                          onChange={(e) =>
-                            updateCabDraft(cab.id, cab, {
-                              clearJoinPin: e.target.checked,
-                              joinPin: e.target.checked ? "" : draft.joinPin,
-                            })
-                          }
-                          className="h-3.5 w-3.5 rounded border-border accent-accent"
-                        />
-                        <span>Clear existing Join PIN</span>
-                      </label>
-                    ) : null}
-                  </div>
-
-                  <div className="flex flex-wrap gap-2 sm:col-span-2">
+                  <div className="flex flex-wrap gap-2">
                     <button
                       type="button"
                       disabled={saveState === "saving"}

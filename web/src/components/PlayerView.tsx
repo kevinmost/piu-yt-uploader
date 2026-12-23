@@ -81,7 +81,7 @@ function cabOptionSuffix(cab: CabView): string {
     case "blocked":
       return " · Blocked";
     default:
-      return cab.has_join_pin ? " · 🔒 PIN" : " · Request Access";
+      return " · Request Access";
   }
 }
 
@@ -187,7 +187,6 @@ export function PlayerView({
   // Join request form state
   const [displayName, setDisplayName] = useState(() => arcadeDisplayName);
   const displayNameEditedRef = useRef(false);
-  const [joinPin, setJoinPin] = useState("");
   const [joining, setJoining] = useState(false);
   const [joinError, setJoinError] = useState("");
 
@@ -467,7 +466,6 @@ export function PlayerView({
     }
     setSplitStatus(null);
     setJoinError("");
-    setJoinPin("");
     setSelectedCabID(cabID);
     writeStoredCabID(slug, cabID);
   };
@@ -485,7 +483,6 @@ export function PlayerView({
     try {
       const { membership } = await api.joinCab(selectedCab.id, {
         display_name: cleanName,
-        pin: joinPin.trim(),
       });
       if (!mountedRef.current) return;
       if (onCabsUpdated && membership) {
@@ -502,7 +499,6 @@ export function PlayerView({
           ),
         );
       }
-      setJoinPin("");
       await onRefreshMe();
     } catch (err) {
       if (mountedRef.current) {
@@ -701,11 +697,6 @@ export function PlayerView({
         ) : (
           <div className="flex items-center gap-2">
             <span className="text-sm font-semibold text-ink">{selectedCab.name}</span>
-            {selectedCab.has_join_pin && !approvedForSelected ? (
-              <span className="rounded-full border border-border-strong bg-elevated px-2 py-0.5 text-[10px] font-medium text-muted">
-                🔒 PIN
-              </span>
-            ) : null}
           </div>
         )}
 
@@ -756,24 +747,6 @@ export function PlayerView({
                 className="w-full rounded-xl border border-border-strong bg-bg px-3.5 py-2.5 text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
               />
             </label>
-
-            {selectedCab.has_join_pin ? (
-              <label className="block space-y-1.5">
-                <span className="text-xs font-medium text-muted">Cab Join PIN</span>
-                <input
-                  type="text"
-                  value={joinPin}
-                  onChange={(e) => setJoinPin(e.target.value)}
-                  placeholder="Enter the PIN posted on the cabinet"
-                  autoComplete="off"
-                  className="w-full rounded-xl border border-border-strong bg-bg px-3.5 py-2.5 font-mono text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
-                />
-                <span className="block text-[11px] text-subtle">
-                  This cabinet is PIN-protected. Enter the PIN posted on the machine or ask a cab
-                  admin.
-                </span>
-              </label>
-            ) : null}
 
             <button
               type="submit"
