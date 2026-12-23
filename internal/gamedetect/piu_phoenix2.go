@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
+	"math"
 	"sort"
 	"strings"
 	"unicode"
@@ -32,6 +33,11 @@ var piuPhoenix2Regions = struct {
 	P2Hearts: RegionSpec{Key: "p2_hearts", Label: "P2 Hearts", X: 0.535, Y: 0.048, W: 0.105, H: 0.025},
 }
 
+const (
+	p1TagCodeKey = "p1_tag_code"
+	p2TagCodeKey = "p2_tag_code"
+)
+
 func (piuPhoenix2Detector) ID() string          { return GamePIUPhoenix2 }
 func (piuPhoenix2Detector) DisplayName() string { return "Pump It Up Phoenix 2" }
 
@@ -42,20 +48,33 @@ func (piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, ocr OC
 
 	ocrSpecs := []struct {
 		spec       RegionSpec
-		autoInvert bool
+		isTagPlate bool
+		codeKey    string
 	}{
-		{spec: piuPhoenix2Regions.P1Banner, autoInvert: true},
-		{spec: piuPhoenix2Regions.P1Tag, autoInvert: false},
-		{spec: piuPhoenix2Regions.P2Banner, autoInvert: true},
-		{spec: piuPhoenix2Regions.P2Tag, autoInvert: false},
+		{spec: piuPhoenix2Regions.P1Banner},
+		{spec: piuPhoenix2Regions.P1Tag, isTagPlate: true, codeKey: p1TagCodeKey},
+		{spec: piuPhoenix2Regions.P2Banner},
+		{spec: piuPhoenix2Regions.P2Tag, isTagPlate: true, codeKey: p2TagCodeKey},
 	}
 
 	rawCrops := make(map[string]image.Image, 6)
-	ocrCrops := make(map[string]image.Image, len(ocrSpecs))
+	ocrCrops := make(map[string]image.Image, 6)
 	for _, entry := range ocrSpecs {
 		cropped := cropNormalized(frame, entry.spec)
 		rawCrops[entry.spec.Key] = cropped
-		ocrCrops[entry.spec.Key] = preprocessForOCR(cropped, entry.autoInvert)
+		if entry.isTagPlate {
+			plate, ok := isolateTagPlate(cropped)
+			if ok {
+				ocrCrops[entry.spec.Key] = enhanceGrayForOCR(plate, 3, 1.8, 24)
+				if codeCrop := extractTagCodeCrop(plate); codeCrop != nil {
+					ocrCrops[entry.codeKey] = enhanceGrayForOCR(codeCrop, 4, 1.6, 24)
+				}
+			} else {
+				ocrCrops[entry.spec.Key] = preprocessForOCR(cropped, false)
+			}
+		} else {
+			ocrCrops[entry.spec.Key] = preprocessForOCR(cropped, true)
+		}
 	}
 	rawCrops[piuPhoenix2Regions.P1Hearts.Key] = cropNormalized(frame, piuPhoenix2Regions.P1Hearts)
 	rawCrops[piuPhoenix2Regions.P2Hearts.Key] = cropNormalized(frame, piuPhoenix2Regions.P2Hearts)
@@ -67,20 +86,34 @@ func (piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, ocr OC
 
 	tagSet := make(map[string]struct{}, 2)
 	rivalSet := make(map[string]struct{}, 2)
-	bannerDebugNotes := make(map[string]string, 2)
+	regionDebugNotes := make(map[string]string, 4)
 
-	processSide := func(bannerKey, tagKey, heartsKey string) {
+	processSide := func(bannerKey, tagKey, tagCodeKey, heartsKey string) {
 		bannerRaw := strings.TrimSpace(texts[bannerKey])
-		tagText := strings.TrimSpace(texts[tagKey])
-		tag := ExtractGameTag(tagText)
+		tagRaw := strings.TrimSpace(texts[tagKey])
+		codeRaw := strings.TrimSpace(texts[tagCodeKey])
+		tag, usedCode := extractTagWithFallback(tagRaw, codeRaw)
+		if usedCode && tag != "" {
+			if tagRaw == "" {
+				regionDebugNotes[tagKey] = "[code: " + codeRaw + "] → " + tag
+			} else {
+				regionDebugNotes[tagKey] = tagRaw + " [code: " + codeRaw + "] → " + tag
+			}
+		} else if tag == "" && codeRaw != "" {
+			if tagRaw == "" {
+				regionDebugNotes[tagKey] = "[code: " + codeRaw + "]"
+			} else {
+				regionDebugNotes[tagKey] = tagRaw + " [code: " + codeRaw + "]"
+			}
+		}
 		ocrRival := isRivalBannerText(bannerRaw)
 		visualRival := isVisualRivalBar(rawCrops[bannerKey], rawCrops[tagKey], rawCrops[heartsKey])
 		if ocrRival || visualRival {
 			if visualRival && !ocrRival {
 				if bannerRaw == "" {
-					bannerDebugNotes[bannerKey] = "[visual: RIVAL]"
+					regionDebugNotes[bannerKey] = "[visual: RIVAL]"
 				} else {
-					bannerDebugNotes[bannerKey] = bannerRaw + " [visual: RIVAL]"
+					regionDebugNotes[bannerKey] = bannerRaw + " [visual: RIVAL]"
 				}
 			}
 			if tag != "" {
@@ -93,8 +126,8 @@ func (piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, ocr OC
 		}
 	}
 
-	processSide(piuPhoenix2Regions.P1Banner.Key, piuPhoenix2Regions.P1Tag.Key, piuPhoenix2Regions.P1Hearts.Key)
-	processSide(piuPhoenix2Regions.P2Banner.Key, piuPhoenix2Regions.P2Tag.Key, piuPhoenix2Regions.P2Hearts.Key)
+	processSide(piuPhoenix2Regions.P1Banner.Key, piuPhoenix2Regions.P1Tag.Key, p1TagCodeKey, piuPhoenix2Regions.P1Hearts.Key)
+	processSide(piuPhoenix2Regions.P2Banner.Key, piuPhoenix2Regions.P2Tag.Key, p2TagCodeKey, piuPhoenix2Regions.P2Hearts.Key)
 
 	tags := make([]string, 0, len(tagSet))
 	for tag := range tagSet {
@@ -124,7 +157,7 @@ func (piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, ocr OC
 				}
 			}
 			ocrText := strings.TrimSpace(texts[spec.Key])
-			if note, ok := bannerDebugNotes[spec.Key]; ok {
+			if note, ok := regionDebugNotes[spec.Key]; ok {
 				ocrText = note
 			}
 			res.Regions = append(res.Regions, DebugRegion{
@@ -252,6 +285,269 @@ func regionColorStats(img image.Image, darkMaxLuma, brightMinLuma int) (darkFrac
 	return float64(dark) * inv, float64(bright) * inv, float64(red) * inv
 }
 
+func isNeutralWhitePixel(c color.Color) bool {
+	r, g, b, _ := c.RGBA()
+	r8 := int(r >> 8)
+	g8 := int(g >> 8)
+	b8 := int(b >> 8)
+	if r8 <= 205 || g8 <= 205 || b8 <= 205 {
+		return false
+	}
+	hi := max(r8, max(g8, b8))
+	lo := min(r8, min(g8, b8))
+	return (hi - lo) < 25
+}
+
+// isolateTagPlate trims the colored top banner border and dark angled side borders
+// around the PIU Phoenix 2 white AMPass name plate, returning a clean grayscale image.
+func isolateTagPlate(src image.Image) (*image.Gray, bool) {
+	b := src.Bounds()
+	w := b.Dx()
+	h := b.Dy()
+	if w < 12 || h < 8 {
+		return nil, false
+	}
+
+	whiteRowMin := -1
+	whiteRowMax := -1
+	for y := 0; y < h; y++ {
+		white := 0
+		for x := 0; x < w; x++ {
+			if isNeutralWhitePixel(src.At(b.Min.X+x, b.Min.Y+y)) {
+				white++
+			}
+		}
+		if float64(white) > float64(w)*0.45 {
+			if whiteRowMin < 0 {
+				whiteRowMin = y
+			}
+			whiteRowMax = y
+		}
+	}
+	if whiteRowMin < 0 || whiteRowMax-whiteRowMin+1 < 6 {
+		return nil, false
+	}
+
+	ry0, ry1 := whiteRowMin, whiteRowMax
+	nonWhiteRow := func(y int) bool {
+		bad := 0
+		for x := 0; x < w; x++ {
+			if !isNeutralWhitePixel(src.At(b.Min.X+x, b.Min.Y+y)) {
+				bad++
+			}
+		}
+		return float64(bad) > float64(w)*0.40
+	}
+	for ry0 < ry1 && nonWhiteRow(ry0) {
+		ry0++
+	}
+	for ry1 > ry0 && nonWhiteRow(ry1) {
+		ry1--
+	}
+	if ry1-ry0+1 >= 16 {
+		ry0++
+		ry1--
+	}
+	if ry1-ry0+1 < 6 {
+		return nil, false
+	}
+
+	rowSpan := ry1 - ry0 + 1
+	isEdgeCol := func(x int) bool {
+		white := 0
+		for y := ry0; y <= ry1; y++ {
+			if isNeutralWhitePixel(src.At(b.Min.X+x, b.Min.Y+y)) {
+				white++
+			}
+		}
+		return float64(white) < math.Max(1, float64(rowSpan)*0.45)
+	}
+	rx0 := 0
+	for rx0 < w && isEdgeCol(rx0) {
+		rx0++
+	}
+	rx1 := w - 1
+	for rx1 > rx0 && isEdgeCol(rx1) {
+		rx1--
+	}
+	cw := rx1 - rx0 + 1
+	ch := ry1 - ry0 + 1
+	if cw < 12 || ch < 6 {
+		return nil, false
+	}
+
+	out := image.NewGray(image.Rect(0, 0, cw, ch))
+	for y := 0; y < ch; y++ {
+		for x := 0; x < cw; x++ {
+			r, g, bl, _ := src.At(b.Min.X+rx0+x, b.Min.Y+ry0+y).RGBA()
+			luma := uint8((299*(r>>8) + 587*(g>>8) + 114*(bl>>8)) / 1000)
+			out.SetGray(x, y, color.Gray{Y: luma})
+		}
+	}
+
+	// Clear tiny outer border slivers touching the far left/right edges.
+	edgePad := min(4, cw/8)
+	for y := 0; y < ch; y++ {
+		for x := 0; x < edgePad; x++ {
+			out.SetGray(x, y, color.Gray{Y: 255})
+			out.SetGray(cw-1-x, y, color.Gray{Y: 255})
+		}
+	}
+	return out, true
+}
+
+// extractTagCodeCrop isolates the shorter right-hand #NNNN discriminator suffix
+// inside a cleaned white AMPass tag plate so OCR can read it without the taller
+// player name competing on the same line.
+func extractTagCodeCrop(plate *image.Gray) *image.Gray {
+	if plate == nil {
+		return nil
+	}
+	b := plate.Bounds()
+	w := b.Dx()
+	h := b.Dy()
+	if w < 24 || h < 8 {
+		return nil
+	}
+
+	type inkRun struct {
+		x0, x1 int
+		y0, y1 int
+		h      int
+	}
+	const inkThresh = 210
+	inkCols := make([]bool, w)
+	for x := 0; x < w; x++ {
+		dark := 0
+		for y := 0; y < h; y++ {
+			if plate.GrayAt(b.Min.X+x, b.Min.Y+y).Y < inkThresh {
+				dark++
+			}
+		}
+		inkCols[x] = dark >= 2
+	}
+
+	var runs []inkRun
+	for i := 0; i < w; {
+		if !inkCols[i] {
+			i++
+			continue
+		}
+		s := i
+		for i < w && inkCols[i] {
+			i++
+		}
+		minY, maxY := h, -1
+		for x := s; x < i; x++ {
+			for y := 0; y < h; y++ {
+				if plate.GrayAt(b.Min.X+x, b.Min.Y+y).Y < inkThresh {
+					if y < minY {
+						minY = y
+					}
+					if y > maxY {
+						maxY = y
+					}
+				}
+			}
+		}
+		if maxY >= minY && (maxY-minY+1) >= 3 {
+			runs = append(runs, inkRun{x0: s, x1: i, y0: minY, y1: maxY, h: maxY - minY + 1})
+		}
+	}
+	if len(runs) < 2 {
+		return nil
+	}
+
+	maxH := 0
+	for _, r := range runs {
+		if r.h > maxH {
+			maxH = r.h
+		}
+	}
+	split := len(runs)
+	for idx := len(runs) - 1; idx >= 0; idx-- {
+		if float64(runs[idx].h) <= float64(maxH)*0.84 {
+			split = idx
+		} else {
+			break
+		}
+	}
+	if split <= 0 || split >= len(runs) {
+		return nil
+	}
+
+	cs := max(0, runs[split].x0-2)
+	ce := min(w, runs[len(runs)-1].x1+2)
+	cty := h
+	cby := 0
+	for _, r := range runs[split:] {
+		if r.y0 < cty {
+			cty = r.y0
+		}
+		if r.y1 > cby {
+			cby = r.y1
+		}
+	}
+	cty = max(0, cty-2)
+	cby = min(h, cby+2)
+	if ce-cs < 12 || cby-cty < 6 {
+		return nil
+	}
+
+	out := image.NewGray(image.Rect(0, 0, ce-cs, cby-cty))
+	for y := cty; y < cby; y++ {
+		for x := cs; x < ce; x++ {
+			out.SetGray(x-cs, y-cty, plate.GrayAt(b.Min.X+x, b.Min.Y+y))
+		}
+	}
+	return out
+}
+
+// enhanceGrayForOCR stretches contrast between the darkest ink and the 88th-percentile
+// white background, applies a gentle gamma curve to darken thin gray characters without
+// clipping anti-aliased loops, upscales with bilinear interpolation, and adds a white border.
+func enhanceGrayForOCR(src *image.Gray, scale int, gamma float64, pad int) image.Image {
+	b := src.Bounds()
+	sw := b.Dx()
+	sh := b.Dy()
+	if sw <= 0 || sh <= 0 {
+		return image.NewGray(image.Rect(0, 0, 1, 1))
+	}
+	vals := make([]uint8, 0, sw*sh)
+	raw := make([]uint8, sw*sh)
+	for y := 0; y < sh; y++ {
+		for x := 0; x < sw; x++ {
+			v := src.GrayAt(b.Min.X+x, b.Min.Y+y).Y
+			raw[y*sw+x] = v
+			vals = append(vals, v)
+		}
+	}
+	sort.Slice(vals, func(i, j int) bool { return vals[i] < vals[j] })
+	lo := float64(vals[0])
+	hiIdx := int(float64(len(vals)-1) * 0.88)
+	hi := float64(vals[hiIdx])
+	if hi <= lo+10 {
+		lo = 0
+		hi = 255
+	}
+
+	gray := make([]uint8, sw*sh)
+	invSpan := 1.0 / (hi - lo)
+	for i, v := range raw {
+		norm := (float64(v) - lo) * invSpan
+		if norm < 0 {
+			norm = 0
+		} else if norm > 1 {
+			norm = 1
+		}
+		if gamma > 0 && gamma != 1 {
+			norm = math.Pow(norm, gamma)
+		}
+		gray[i] = uint8(norm*255.0 + 0.5)
+	}
+	return bilinearUpscaleWithBorder(gray, sw, sh, scale, pad)
+}
+
 func cropNormalized(src image.Image, spec RegionSpec) image.Image {
 	b := src.Bounds()
 	w := b.Dx()
@@ -292,7 +588,7 @@ func cropNormalized(src image.Image, spec RegionSpec) image.Image {
 
 // preprocessForOCR converts to BT.601 grayscale with contrast stretching, optionally
 // inverts predominantly dark banners so white-on-black text becomes black-on-white,
-// upscales 3x with bilinear interpolation, and adds a 16px white quiet-zone border.
+// upscales 3x with bilinear interpolation, and adds a 24px white quiet-zone border.
 func preprocessForOCR(src image.Image, autoInvertDarkBG bool) image.Image {
 	b := src.Bounds()
 	sw := b.Dx()
@@ -344,16 +640,19 @@ func preprocessForOCR(src image.Image, autoInvertDarkBG bool) image.Image {
 		}
 	}
 
-	const scale = 3
-	const pad = 16
+	return bilinearUpscaleWithBorder(gray, sw, sh, 3, 24)
+}
+
+func bilinearUpscaleWithBorder(gray []uint8, sw, sh, scale, pad int) image.Image {
 	upW := sw * scale
 	upH := sh * scale
 	dst := image.NewGray(image.Rect(0, 0, upW+2*pad, upH+2*pad))
 	for i := range dst.Pix {
 		dst.Pix[i] = 255
 	}
+	fScale := float64(scale)
 	for y := 0; y < upH; y++ {
-		sy := (float64(y) + 0.5)/scale - 0.5
+		sy := (float64(y)+0.5)/fScale - 0.5
 		if sy < 0 {
 			sy = 0
 		} else if sy > float64(sh-1) {
@@ -366,7 +665,7 @@ func preprocessForOCR(src image.Image, autoInvertDarkBG bool) image.Image {
 		}
 		fy := sy - float64(y0)
 		for x := 0; x < upW; x++ {
-			sx := (float64(x) + 0.5)/scale - 0.5
+			sx := (float64(x)+0.5)/fScale - 0.5
 			if sx < 0 {
 				sx = 0
 			} else if sx > float64(sw-1) {

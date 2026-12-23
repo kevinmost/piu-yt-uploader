@@ -61,7 +61,16 @@ type Detector interface {
 }
 
 var (
-	gameTagRe = regexp.MustCompile(`(?i)([A-Z0-9][A-Z0-9_.-]{0,15})\s*#\s*([0-9OILSBZ]{3,5})`)
+	gameTagRe       = regexp.MustCompile(`(?i)([A-Z0-9][A-Z0-9_.-]{0,15})\s*#\s*([0-9OILSBZ]{3,5})`)
+	gameTagNoHashRe = regexp.MustCompile(`(?i)^\s*([A-Z0-9][A-Z0-9_.-]{0,15})\s+([0-9OILSBZ]{4})\s*$`)
+	tagNameTokenRe  = regexp.MustCompile(`(?i)([A-Z0-9][A-Z0-9_.-]{0,15})`)
+	tagCodeHashRe   = regexp.MustCompile(`(?i)#\s*([0-9OILSBZ](?:\s*[0-9OILSBZ]){2,4})`)
+
+	reservedTagWords = map[string]struct{}{
+		"FREE": {}, "PLAY": {}, "GUEST": {}, "INSERT": {}, "COIN": {},
+		"PRESS": {}, "START": {}, "STAGE": {}, "SELECT": {}, "SONG": {},
+		"RESULT": {}, "RIVAL": {},
+	}
 
 	registeredDetectors = map[string]Detector{
 		GamePIUPhoenix2: piuPhoenix2Detector{},
@@ -113,6 +122,92 @@ func ExtractGameTag(raw string) string {
 		return ""
 	}
 	return strings.ToUpper(m[1]) + "#" + digits
+}
+
+// extractTagWithFallback resolves an AMPass tag from a full tag-plate OCR read and an
+// optional isolated #NNNN discriminator crop OCR read (used when OCR reads the larger
+// player name cleanly but drops the smaller gray #NNNN suffix).
+func extractTagWithFallback(fullText, codeText string) (tag string, usedCode bool) {
+	if t := ExtractGameTag(fullText); t != "" {
+		return t, false
+	}
+	if m := gameTagNoHashRe.FindStringSubmatch(strings.TrimSpace(fullText)); len(m) == 3 {
+		name := strings.ToUpper(m[1])
+		if isValidTagName(name) {
+			if digits := normalizeOCRDigits(m[2]); digits != "" {
+				return name + "#" + digits, false
+			}
+		}
+	}
+	if name := extractTagName(fullText); name != "" {
+		if disc := extractTagDiscriminator(codeText); disc != "" {
+			return name + "#" + disc, true
+		}
+	}
+	return "", false
+}
+
+func isValidTagName(name string) bool {
+	if name == "" {
+		return false
+	}
+	if _, reserved := reservedTagWords[name]; reserved {
+		return false
+	}
+	hasLetter := false
+	for _, r := range name {
+		if r >= 'A' && r <= 'Z' {
+			hasLetter = true
+			break
+		}
+	}
+	return hasLetter
+}
+
+func extractTagName(raw string) string {
+	for _, m := range tagNameTokenRe.FindAllString(strings.TrimSpace(raw), -1) {
+		up := strings.ToUpper(m)
+		if isValidTagName(up) {
+			return up
+		}
+	}
+	return ""
+}
+
+func extractTagDiscriminator(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if m := tagCodeHashRe.FindStringSubmatch(s); len(m) == 2 {
+		compact := strings.ReplaceAll(strings.ReplaceAll(m[1], " ", ""), "\t", "")
+		if digits := normalizeOCRDigits(compact); len(digits) >= 3 && len(digits) <= 5 {
+			return digits
+		}
+	}
+	// Strip whitespace when OCR drops '#' or reads it as a single leading symbol.
+	var b strings.Builder
+	for _, r := range s {
+		if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	compact := b.String()
+	if len(compact) == 4 {
+		if digits := normalizeOCRDigits(compact); len(digits) == 4 {
+			return digits
+		}
+	}
+	if len(compact) == 5 {
+		switch compact[0] {
+		case '#', '+', '*', 't', 'T', 'f', 'F', 'H', 'h', '/', '|', 'I', 'l', '-', ':':
+			if digits := normalizeOCRDigits(compact[1:]); len(digits) == 4 {
+				return digits
+			}
+		}
+	}
+	return ""
 }
 
 func normalizeOCRDigits(s string) string {
