@@ -42,13 +42,78 @@ func TestBuildStoryboardFilterAndEvenDims(t *testing.T) {
 	if SpriteTileWidth%2 != 0 || SpriteTileHeight%2 != 0 {
 		t.Fatalf("sprite tile dimensions must be even for yuv420p, got %dx%d", SpriteTileWidth, SpriteTileHeight)
 	}
-	vf := buildStoryboardFilter(10, 6)
-	want := "fps=1/5,scale=w=480:h=270:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1,pad=w=480:h=270:x=(ow-iw)/2:y=(oh-ih)/2:color=black,tile=10x6"
-	if vf != want {
-		t.Fatalf("buildStoryboardFilter(10, 6) = %q, want %q", vf, want)
+	if PreviewFrameWidth%2 != 0 || PreviewFrameHeight%2 != 0 {
+		t.Fatalf("preview frame dimensions must be even for yuv420p, got %dx%d", PreviewFrameWidth, PreviewFrameHeight)
 	}
-	if !strings.Contains(vf, "force_divisible_by=2") || !strings.Contains(vf, "setsar=1") {
-		t.Fatalf("expected force_divisible_by=2 and setsar=1 in filter %q", vf)
+	fc := buildPackedStoryboardFilter(10, 6)
+	for _, want := range []string{
+		"fps=1/5",
+		"scale=w=1280:h=720:force_original_aspect_ratio=decrease:force_divisible_by=2",
+		"pad=w=1280:h=720",
+		"split=2[hd][sd_in]",
+		"scale=w=240:h=136:force_original_aspect_ratio=decrease:force_divisible_by=2",
+		"pad=w=240:h=136",
+		"tile=10x6[sheet]",
+		"setsar=1",
+	} {
+		if !strings.Contains(fc, want) {
+			t.Fatalf("buildPackedStoryboardFilter(10, 6) missing %q in %q", want, fc)
+		}
+	}
+}
+
+func TestAssemblePreviewPackAndReadCache(t *testing.T) {
+	dir := t.TempDir()
+	workDir := filepath.Join(dir, "work")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sheetBytes := []byte("FAKE-FILMSTRIP-SHEET")
+	frame1Bytes := []byte("FAKE-720P-FRAME-1")
+	frame2Bytes := []byte("FAKE-720P-FRAME-2222")
+
+	sheetPath := filepath.Join(workDir, "sheet.jpg")
+	if err := os.WriteFile(sheetPath, sheetBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "frame_0001.jpg"), frame1Bytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "frame_0002.jpg"), frame2Bytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	packPath := filepath.Join(dir, "chunk1.pack")
+	metaPath := packPath + ".json"
+	res, err := assemblePreviewPack(workDir, sheetPath, packPath, metaPath, 10, 1)
+	if err != nil {
+		t.Fatalf("assemblePreviewPack: %v", err)
+	}
+	if res.SpriteByteLen != int64(len(sheetBytes)) {
+		t.Fatalf("SpriteByteLen = %d, want %d", res.SpriteByteLen, len(sheetBytes))
+	}
+	if len(res.FrameSizes) != 2 || res.FrameSizes[0] != len(frame1Bytes) || res.FrameSizes[1] != len(frame2Bytes) {
+		t.Fatalf("FrameSizes = %v, want [%d %d]", res.FrameSizes, len(frame1Bytes), len(frame2Bytes))
+	}
+	if res.Frames != 2 {
+		t.Fatalf("Frames = %d, want 2", res.Frames)
+	}
+
+	raw, err := os.ReadFile(packPath)
+	if err != nil {
+		t.Fatalf("read pack file: %v", err)
+	}
+	wantRaw := string(sheetBytes) + string(frame1Bytes) + string(frame2Bytes)
+	if string(raw) != wantRaw {
+		t.Fatalf("pack bytes = %q, want %q", string(raw), wantRaw)
+	}
+
+	cached, ok := readCachedPack(packPath, metaPath)
+	if !ok {
+		t.Fatal("readCachedPack returned ok=false, want true")
+	}
+	if cached.SpriteByteLen != res.SpriteByteLen || len(cached.FrameSizes) != 2 || cached.FrameSizes[1] != len(frame2Bytes) {
+		t.Fatalf("readCachedPack mismatch: %+v", cached)
 	}
 }
 

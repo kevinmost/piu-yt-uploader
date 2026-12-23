@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -664,5 +665,75 @@ func TestSQLiteArcadeProfiles(t *testing.T) {
 	}
 	if err := st.ClearArcadeProfileYouTubeTokens(ctx, "missing-arcade", "sub-1"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("clear missing = %v, want ErrNotFound", err)
+	}
+}
+
+func TestDiskBlobStoreOpenRangeAndPackedTimeline(t *testing.T) {
+	ctx := context.Background()
+	st := openTestSQLite(t)
+	blobs, err := OpenDiskBlobStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenDiskBlobStore: %v", err)
+	}
+	defer blobs.Close()
+
+	payload := "SHEET_DATA|FRAME_0_DATA|FRAME_1_LONGER"
+	if err := blobs.Put(ctx, "arc/cabs/cab1/sprites/c1.pack", "application/octet-stream", strings.NewReader(payload)); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+
+	rc, _, n, err := blobs.OpenRange(ctx, "arc/cabs/cab1/sprites/c1.pack", 0, 9)
+	if err != nil {
+		t.Fatalf("OpenRange sheet: %v", err)
+	}
+	gotSheet, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	if string(gotSheet) != "SHEET_DATA" || n != 10 {
+		t.Fatalf("OpenRange sheet = (%q, %d), want (%q, 10)", string(gotSheet), n, "SHEET_DATA")
+	}
+
+	rc2, _, n2, err := blobs.OpenRange(ctx, "arc/cabs/cab1/sprites/c1.pack", 11, 22)
+	if err != nil {
+		t.Fatalf("OpenRange frame0: %v", err)
+	}
+	gotFrame0, _ := io.ReadAll(rc2)
+	_ = rc2.Close()
+	if string(gotFrame0) != "FRAME_0_DATA" || n2 != 12 {
+		t.Fatalf("OpenRange frame0 = (%q, %d), want (%q, 12)", string(gotFrame0), n2, "FRAME_0_DATA")
+	}
+
+	if _, _, _, err := blobs.OpenRange(ctx, "arc/cabs/cab1/sprites/c1.pack", 999, 1010); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("OpenRange past EOF = %v, want ErrNotFound", err)
+	}
+
+	if err := st.UpsertCab(ctx, Cab{ID: "cab1", ArcadeSlug: "arc", Name: "Cab 1", DaemonTokenHash: "h1"}); err != nil {
+		t.Fatalf("UpsertCab: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := st.UpsertCabTimeline(ctx, CabTimeline{
+		CabID:      "cab1",
+		ArcadeSlug: "arc",
+		Chunks: []DVRChunkMeta{
+			{
+				ID:            "c1",
+				Filename:      "c1.mkv",
+				StartTime:     now.Add(-time.Minute),
+				EndTime:       now,
+				DurationSec:   60,
+				SpriteBlobKey: "arc/cabs/cab1/sprites/c1.pack",
+				SpriteByteLen: 10,
+				FrameSizes:    []int{12, 14},
+			},
+		},
+		UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("UpsertCabTimeline: %v", err)
+	}
+	tl, err := st.GetCabTimeline(ctx, "cab1")
+	if err != nil || len(tl.Chunks) != 1 {
+		t.Fatalf("GetCabTimeline = (%+v, %v)", tl, err)
+	}
+	if tl.Chunks[0].SpriteByteLen != 10 || len(tl.Chunks[0].FrameSizes) != 2 || tl.Chunks[0].FrameSizes[0] != 12 || tl.Chunks[0].FrameSizes[1] != 14 {
+		t.Fatalf("packed metadata mismatch after SQLite round-trip: %+v", tl.Chunks[0])
 	}
 }

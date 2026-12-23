@@ -1160,6 +1160,8 @@ type sqliteDVRChunkMeta struct {
 	SpriteTileH       int       `json:"sprite_tile_h"`
 	SpriteIntervalSec  int       `json:"sprite_interval_sec"`
 	SpriteFrames       int       `json:"sprite_frames"`
+	SpriteByteLen      int64     `json:"sprite_byte_len,omitempty"`
+	FrameSizes         []int     `json:"frame_sizes,omitempty"`
 	WaveformPeaks      string    `json:"waveform_peaks,omitempty"`
 	WaveformIntervalMs int       `json:"waveform_interval_ms,omitempty"`
 }
@@ -1185,6 +1187,8 @@ func (s *SQLiteStore) UpsertCabTimeline(ctx context.Context, tl CabTimeline) err
 			SpriteTileH:        ch.SpriteTileH,
 			SpriteIntervalSec:  ch.SpriteIntervalSec,
 			SpriteFrames:       ch.SpriteFrames,
+			SpriteByteLen:      ch.SpriteByteLen,
+			FrameSizes:         ch.FrameSizes,
 			WaveformPeaks:      ch.WaveformPeaks,
 			WaveformIntervalMs: ch.WaveformIntervalMs,
 		}
@@ -1242,6 +1246,8 @@ FROM cab_timelines WHERE cab_id = ?`, cabID).Scan(&tl.CabID, &tl.ArcadeSlug, &ch
 			SpriteTileH:        ch.SpriteTileH,
 			SpriteIntervalSec:  ch.SpriteIntervalSec,
 			SpriteFrames:       ch.SpriteFrames,
+			SpriteByteLen:      ch.SpriteByteLen,
+			FrameSizes:         ch.FrameSizes,
 			WaveformPeaks:      ch.WaveformPeaks,
 			WaveformIntervalMs: ch.WaveformIntervalMs,
 		}

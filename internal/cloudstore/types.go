@@ -207,6 +207,8 @@ type DVRChunkMeta struct {
 	SpriteTileH       int       `json:"sprite_tile_h" firestore:"sprite_tile_h"`
 	SpriteIntervalSec  int       `json:"sprite_interval_sec" firestore:"sprite_interval_sec"`
 	SpriteFrames       int       `json:"sprite_frames" firestore:"sprite_frames"`
+	SpriteByteLen      int64     `json:"-" firestore:"sprite_byte_len,omitempty"`
+	FrameSizes         []int     `json:"-" firestore:"frame_sizes,omitempty"`
 	WaveformPeaks      string    `json:"waveform_peaks,omitempty" firestore:"waveform_peaks,omitempty"`
 	WaveformIntervalMs int       `json:"waveform_interval_ms,omitempty" firestore:"waveform_interval_ms,omitempty"`
 }
@@ -404,6 +406,12 @@ type BlobStore interface {
 type DeletingBlobStore interface {
 	BlobStore
 	Delete(ctx context.Context, key string) error
+}
+
+// RangeBlobStore extends BlobStore with inclusive byte-range reads [start, end] for packed previews.
+type RangeBlobStore interface {
+	BlobStore
+	OpenRange(ctx context.Context, key string, start, end int64) (io.ReadCloser, string, int64, error)
 }
 
 // PresigningBlobStore extends BlobStore with presigned GET/PUT URL generation for direct object access.

@@ -57,7 +57,7 @@ const (
 	autoFlushStaleThreshold = 20 * time.Second
 	clipRetention           = 24 * time.Hour
 	inviteTTL            = 14 * 24 * time.Hour
-	maxSpriteBytes       = 8 << 20
+	maxSpriteBytes       = 24 << 20
 	maxFallbackReadBytes = 64 << 20
 	releaseCacheTTL      = 10 * time.Minute
 	releaseErrCacheTTL   = 5 * time.Minute
@@ -347,6 +347,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/arcades/{slug}/cabs/{cabId}/join", s.handleCabJoin)
 	s.mux.HandleFunc("GET /api/arcades/{slug}/cabs/{cabId}/dvr/timeline", s.handleDVRTimeline)
 	s.mux.HandleFunc("GET /api/arcades/{slug}/cabs/{cabId}/dvr/chunks/{chunkId}/sprite", s.handleDVRChunkSprite)
+	s.mux.HandleFunc("GET /api/arcades/{slug}/cabs/{cabId}/dvr/chunks/{chunkId}/frames/{frameIdx}", s.handleDVRChunkFrame)
 	s.mux.HandleFunc("POST /api/arcades/{slug}/cabs/{cabId}/dvr/split", s.handleDVRSplit)
 	s.mux.HandleFunc("GET /api/arcades/{slug}/commands/{cmdId}", s.handleGetCommand)
 	s.mux.HandleFunc("POST /api/arcades/{slug}/cabs/{cabId}/clips", s.handleCreateClip)
@@ -1744,7 +1745,9 @@ type cabView struct {
 
 type dvrChunkView struct {
 	cloudstore.DVRChunkMeta
-	SpriteURL string `json:"sprite_url,omitempty"`
+	SpriteURL        string `json:"sprite_url,omitempty"`
+	FrameURLTemplate string `json:"frame_url_template,omitempty"`
+	HDFrames         int    `json:"hd_frames,omitempty"`
 }
 
 type clipView struct {
@@ -2161,6 +2164,14 @@ func (s *Server) handleDVRTimeline(w http.ResponseWriter, r *http.Request) {
 				url.PathEscape(authRes.cab.ID),
 				url.PathEscape(ch.ID),
 			)
+			if ch.SpriteByteLen > 0 && len(ch.FrameSizes) > 0 {
+				v.FrameURLTemplate = fmt.Sprintf("/api/arcades/%s/cabs/%s/dvr/chunks/%s/frames/{index}",
+					url.PathEscape(authRes.arcade.Slug),
+					url.PathEscape(authRes.cab.ID),
+					url.PathEscape(ch.ID),
+				)
+				v.HDFrames = len(ch.FrameSizes)
+			}
 		}
 		chunks = append(chunks, v)
 	}
@@ -2230,11 +2241,102 @@ func (s *Server) handleDVRChunkSprite(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, ch := range tl.Chunks {
 		if ch.ID == chunkID && ch.SpriteBlobKey != "" {
+			if ch.SpriteByteLen > 0 {
+				s.serveBlobRange(w, r, ch.SpriteBlobKey, "image/jpeg", 0, ch.SpriteByteLen-1)
+				return
+			}
 			s.serveOrRedirectBlob(w, r, ch.SpriteBlobKey, "image/jpeg", ch.EndTime, "")
 			return
 		}
 	}
 	http.NotFound(w, r)
+}
+
+func (s *Server) handleDVRChunkFrame(w http.ResponseWriter, r *http.Request) {
+	authRes := s.authorizeCabAccess(r)
+	if authRes.statusCode != http.StatusOK {
+		http.Error(w, authRes.errMsg, authRes.statusCode)
+		return
+	}
+	chunkID := r.PathValue("chunkId")
+	frameIdx, err := strconv.Atoi(r.PathValue("frameIdx"))
+	if err != nil || frameIdx < 0 {
+		http.NotFound(w, r)
+		return
+	}
+	tl, err := s.store.GetCabTimeline(r.Context(), authRes.cab.ID)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	for _, ch := range tl.Chunks {
+		if ch.ID != chunkID {
+			continue
+		}
+		if ch.SpriteBlobKey == "" || ch.SpriteByteLen <= 0 || frameIdx >= len(ch.FrameSizes) {
+			http.NotFound(w, r)
+			return
+		}
+		frameLen := int64(ch.FrameSizes[frameIdx])
+		if frameLen <= 0 {
+			http.NotFound(w, r)
+			return
+		}
+		offset := ch.SpriteByteLen
+		for i := 0; i < frameIdx; i++ {
+			offset += int64(ch.FrameSizes[i])
+		}
+		s.serveBlobRange(w, r, ch.SpriteBlobKey, "image/jpeg", offset, offset+frameLen-1)
+		return
+	}
+	http.NotFound(w, r)
+}
+
+func (s *Server) serveBlobRange(w http.ResponseWriter, r *http.Request, key, contentType string, start, end int64) {
+	if start < 0 || end < start {
+		http.NotFound(w, r)
+		return
+	}
+	length := end - start + 1
+	if rs, ok := s.blobs.(cloudstore.RangeBlobStore); ok {
+		rc, _, n, err := rs.OpenRange(r.Context(), key, start, end)
+		if err != nil {
+			if errors.Is(err, cloudstore.ErrNotFound) {
+				http.NotFound(w, r)
+				return
+			}
+			s.cfg.Logger.Error("OpenRange failed for preview blob", "key", key, "start", start, "end", end, "err", err)
+			http.Error(w, "failed to load media", http.StatusInternalServerError)
+			return
+		}
+		defer rc.Close()
+		w.Header().Set("Content-Type", contentType)
+		if n > 0 {
+			w.Header().Set("Content-Length", strconv.FormatInt(n, 10))
+		} else {
+			w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+		}
+		w.Header().Set("Cache-Control", "private, max-age=86400, immutable")
+		_, _ = io.Copy(w, rc)
+		return
+	}
+
+	rc, _, _, err := s.blobs.Open(r.Context(), key)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer rc.Close()
+	if start > 0 {
+		if _, err := io.CopyN(io.Discard, rc, start); err != nil {
+			http.NotFound(w, r)
+			return
+		}
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+	w.Header().Set("Cache-Control", "private, max-age=86400, immutable")
+	_, _ = io.CopyN(w, rc, length)
 }
 
 func (s *Server) handleDVRSplit(w http.ResponseWriter, r *http.Request) {
@@ -3450,7 +3552,13 @@ func (s *Server) handleDaemonPresignDVRChunk(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid chunk ID."})
 		return
 	}
-	key := fmt.Sprintf("%s/sprites/%s.jpg", cabBlobPrefix(cab), chunkID)
+	ext := "jpg"
+	contentType := "image/jpeg"
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("format")), "pack") {
+		ext = "pack"
+		contentType = "application/octet-stream"
+	}
+	key := fmt.Sprintf("%s/sprites/%s.%s", cabBlobPrefix(cab), chunkID, ext)
 	ps, ok := s.blobs.(cloudstore.PresigningBlobStore)
 	if !ok {
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -3459,7 +3567,7 @@ func (s *Server) handleDaemonPresignDVRChunk(w http.ResponseWriter, r *http.Requ
 		})
 		return
 	}
-	putURL, err := ps.PresignPut(r.Context(), key, "image/jpeg", presignPutTTL)
+	putURL, err := ps.PresignPut(r.Context(), key, contentType, presignPutTTL)
 	if err != nil {
 		s.cfg.Logger.Error("PresignPut failed for DVR sprite", "cab_id", cab.ID, "chunk_id", chunkID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to presign sprite upload."})
@@ -3490,11 +3598,17 @@ func (s *Server) handleDaemonUploadDVRChunkSprite(w http.ResponseWriter, r *http
 		return
 	}
 	if len(data) > maxSpriteBytes {
-		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "Sprite image exceeds 5 MiB limit."})
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "Preview blob exceeds 24 MiB limit."})
 		return
 	}
-	key := fmt.Sprintf("%s/sprites/%s.jpg", cabBlobPrefix(cab), chunkID)
-	if err := s.blobs.Put(r.Context(), key, "image/jpeg", bytes.NewReader(data)); err != nil {
+	ext := "jpg"
+	contentType := "image/jpeg"
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("format")), "pack") {
+		ext = "pack"
+		contentType = "application/octet-stream"
+	}
+	key := fmt.Sprintf("%s/sprites/%s.%s", cabBlobPrefix(cab), chunkID, ext)
+	if err := s.blobs.Put(r.Context(), key, contentType, bytes.NewReader(data)); err != nil {
 		s.cfg.Logger.Error("Failed to store DVR sprite", "cab_id", cab.ID, "chunk_id", chunkID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to store sprite."})
 		return
@@ -3503,19 +3617,21 @@ func (s *Server) handleDaemonUploadDVRChunkSprite(w http.ResponseWriter, r *http
 }
 
 type daemonChunkInput struct {
-	ID                string    `json:"id"`
-	Filename          string    `json:"filename"`
-	StartTime         time.Time `json:"start_time"`
-	EndTime           time.Time `json:"end_time"`
-	DurationSec       float64   `json:"duration_sec"`
-	SizeBytes         int64     `json:"size_bytes"`
-	SpriteBlobKey     string    `json:"sprite_blob_key"`
-	SpriteCols        int       `json:"sprite_cols"`
-	SpriteRows        int       `json:"sprite_rows"`
-	SpriteTileW       int       `json:"sprite_tile_w"`
-	SpriteTileH       int       `json:"sprite_tile_h"`
+	ID                 string    `json:"id"`
+	Filename           string    `json:"filename"`
+	StartTime          time.Time `json:"start_time"`
+	EndTime            time.Time `json:"end_time"`
+	DurationSec        float64   `json:"duration_sec"`
+	SizeBytes          int64     `json:"size_bytes"`
+	SpriteBlobKey      string    `json:"sprite_blob_key"`
+	SpriteCols         int       `json:"sprite_cols"`
+	SpriteRows         int       `json:"sprite_rows"`
+	SpriteTileW        int       `json:"sprite_tile_w"`
+	SpriteTileH        int       `json:"sprite_tile_h"`
 	SpriteIntervalSec  int       `json:"sprite_interval_sec"`
 	SpriteFrames       int       `json:"sprite_frames"`
+	SpriteByteLen      int64     `json:"sprite_byte_len,omitempty"`
+	FrameSizes         []int     `json:"frame_sizes,omitempty"`
 	WaveformPeaks      string    `json:"waveform_peaks,omitempty"`
 	WaveformIntervalMs int       `json:"waveform_interval_ms,omitempty"`
 }
@@ -3555,6 +3671,24 @@ func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Re
 		} else if waveformPeaks != "" && waveformIntervalMs <= 0 {
 			waveformIntervalMs = 500
 		}
+		spriteByteLen := in.SpriteByteLen
+		frameSizes := in.FrameSizes
+		if spriteByteLen <= 0 || len(frameSizes) == 0 || len(frameSizes) > 300 {
+			spriteByteLen = 0
+			frameSizes = nil
+		} else {
+			validFrames := true
+			for _, sz := range frameSizes {
+				if sz <= 0 || sz > 4<<20 {
+					validFrames = false
+					break
+				}
+			}
+			if !validFrames {
+				spriteByteLen = 0
+				frameSizes = nil
+			}
+		}
 		chunks = append(chunks, cloudstore.DVRChunkMeta{
 			ID:                 id,
 			Filename:           in.Filename,
@@ -3569,6 +3703,8 @@ func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Re
 			SpriteTileH:        in.SpriteTileH,
 			SpriteIntervalSec:  in.SpriteIntervalSec,
 			SpriteFrames:       in.SpriteFrames,
+			SpriteByteLen:      spriteByteLen,
+			FrameSizes:         frameSizes,
 			WaveformPeaks:      waveformPeaks,
 			WaveformIntervalMs: waveformIntervalMs,
 		})

@@ -1787,3 +1787,185 @@ func TestSecurityHeadersAndSecurityTxt(t *testing.T) {
 		t.Fatalf("robots.txt missing security.txt Allow line: %q", string(rbody))
 	}
 }
+
+func TestPackedPreviewEndpoints(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	mockGoogle := newMockGoogleServer(t)
+	defer mockGoogle.Close()
+
+	key, _ := crypto.LoadOrCreateKey("", filepath.Join(dir, "secret.key"))
+	box, _ := crypto.NewBox(key)
+	st, err := cloudstore.OpenSQLite(filepath.Join(dir, "cloud.db"), box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	blobs, err := cloudstore.OpenDiskBlobStore(filepath.Join(dir, "blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blobs.Close()
+
+	googleClient := &auth.GoogleClient{
+		ClientID:     "cid",
+		ClientSecret: "csec",
+		RedirectURL:  "http://cloud.local/auth/google/callback",
+		HTTPClient:   mockGoogle.Client(),
+		AuthURL:      mockGoogle.URL + "/auth",
+		TokenURL:     mockGoogle.URL + "/token",
+		UserInfoURL:  mockGoogle.URL + "/userinfo",
+	}
+	srv := New(st, blobs, googleClient, Config{
+		PublicBaseURL: "http://cloud.local",
+		SessionTTL:    24 * time.Hour,
+	})
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	if err := st.CreateArcade(ctx, cloudstore.Arcade{
+		Slug:     "pack-arc",
+		Name:     "Pack Arcade",
+		OwnerSub: "sub-owner-a",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const daemonTok = "pack-daemon-token"
+	if err := st.UpsertCab(ctx, cloudstore.Cab{
+		ID:              "cab-1",
+		ArcadeSlug:      "pack-arc",
+		Name:            "Cab 1",
+		DaemonTokenHash: crypto.HashToken(daemonTok),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sheetBytes := []byte("FILMSTRIP_JPEG_BYTES")
+	frame0Bytes := []byte("HD_720P_FRAME_ZERO")
+	frame1Bytes := []byte("HD_720P_FRAME_ONE_EXTRA")
+	packBytes := append(append(append([]byte{}, sheetBytes...), frame0Bytes...), frame1Bytes...)
+
+	// 1. Daemon uploads packed preview via ?format=pack
+	putReq, err := http.NewRequest(http.MethodPut, ts.URL+"/daemon/v1/dvr/chunks/chunk-hd/sprite?format=pack", bytes.NewReader(packBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	putReq.Header.Set("Authorization", "Bearer "+daemonTok)
+	putReq.Header.Set("Content-Type", "application/octet-stream")
+	putResp, err := http.DefaultClient.Do(putReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var putOut struct {
+		SpriteBlobKey string `json:"sprite_blob_key"`
+	}
+	if err := json.NewDecoder(putResp.Body).Decode(&putOut); err != nil {
+		t.Fatal(err)
+	}
+	_ = putResp.Body.Close()
+	if putResp.StatusCode != http.StatusOK || !strings.HasSuffix(putOut.SpriteBlobKey, "/sprites/chunk-hd.pack") {
+		t.Fatalf("pack upload = (%d, %q)", putResp.StatusCode, putOut.SpriteBlobKey)
+	}
+
+	// 2. Daemon publishes timeline with sprite_byte_len and frame_sizes
+	now := time.Now().UTC().Truncate(time.Second)
+	tlBody, _ := json.Marshal(map[string]any{
+		"chunks": []map[string]any{
+			{
+				"id":                  "chunk-hd",
+				"filename":            "chunk-hd.mkv",
+				"start_time":          now.Add(-10 * time.Second),
+				"end_time":            now,
+				"duration_sec":        10,
+				"size_bytes":          1024,
+				"sprite_blob_key":     putOut.SpriteBlobKey,
+				"sprite_cols":         10,
+				"sprite_rows":         1,
+				"sprite_tile_w":       240,
+				"sprite_tile_h":       136,
+				"sprite_interval_sec": 5,
+				"sprite_frames":       2,
+				"sprite_byte_len":     len(sheetBytes),
+				"frame_sizes":         []int{len(frame0Bytes), len(frame1Bytes)},
+			},
+		},
+	})
+	tlReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/daemon/v1/dvr/timeline", bytes.NewReader(tlBody))
+	tlReq.Header.Set("Authorization", "Bearer "+daemonTok)
+	tlReq.Header.Set("Content-Type", "application/json")
+	tlResp, err := http.DefaultClient.Do(tlReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = tlResp.Body.Close()
+	if tlResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT timeline status = %d, want 200", tlResp.StatusCode)
+	}
+
+	// 3. Unauthenticated frame fetch is rejected
+	unauthResp, err := http.Get(ts.URL + "/api/arcades/pack-arc/cabs/cab-1/dvr/chunks/chunk-hd/frames/0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated frame status = %d, want 401", unauthResp.StatusCode)
+	}
+
+	// 4. Authenticated owner fetches timeline and verifies frame_url_template + hd_frames
+	ownerCl, _ := loginClient(t, ts.URL, "owner-a", "return_to=/pack-arc")
+	getTLResp, err := ownerCl.Get(ts.URL + "/api/arcades/pack-arc/cabs/cab-1/dvr/timeline")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tlOut struct {
+		Chunks []struct {
+			SpriteURL        string `json:"sprite_url"`
+			FrameURLTemplate string `json:"frame_url_template"`
+			HDFrames         int    `json:"hd_frames"`
+		} `json:"chunks"`
+	}
+	if err := json.NewDecoder(getTLResp.Body).Decode(&tlOut); err != nil {
+		t.Fatal(err)
+	}
+	_ = getTLResp.Body.Close()
+	if len(tlOut.Chunks) != 1 || tlOut.Chunks[0].HDFrames != 2 ||
+		tlOut.Chunks[0].FrameURLTemplate != "/api/arcades/pack-arc/cabs/cab-1/dvr/chunks/chunk-hd/frames/{index}" {
+		t.Fatalf("unexpected timeline chunk: %+v", tlOut.Chunks)
+	}
+
+	// 5. GET .../sprite returns exact filmstrip slice
+	fetchBytes := func(path string) (int, []byte, http.Header) {
+		t.Helper()
+		resp, err := ownerCl.Get(ts.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, b, resp.Header
+	}
+	code, gotSheet, hdr := fetchBytes(tlOut.Chunks[0].SpriteURL)
+	if code != http.StatusOK || string(gotSheet) != string(sheetBytes) {
+		t.Fatalf("GET sprite = (%d, %q), want (200, %q)", code, string(gotSheet), string(sheetBytes))
+	}
+	if hdr.Get("Content-Type") != "image/jpeg" || !strings.Contains(hdr.Get("Cache-Control"), "immutable") {
+		t.Fatalf("unexpected sprite headers: CT=%q CC=%q", hdr.Get("Content-Type"), hdr.Get("Cache-Control"))
+	}
+
+	// 6. GET .../frames/0 and .../frames/1 return exact 720p slices
+	code0, got0, _ := fetchBytes(strings.ReplaceAll(tlOut.Chunks[0].FrameURLTemplate, "{index}", "0"))
+	if code0 != http.StatusOK || string(got0) != string(frame0Bytes) {
+		t.Fatalf("GET frame 0 = (%d, %q), want (200, %q)", code0, string(got0), string(frame0Bytes))
+	}
+	code1, got1, _ := fetchBytes(strings.ReplaceAll(tlOut.Chunks[0].FrameURLTemplate, "{index}", "1"))
+	if code1 != http.StatusOK || string(got1) != string(frame1Bytes) {
+		t.Fatalf("GET frame 1 = (%d, %q), want (200, %q)", code1, string(got1), string(frame1Bytes))
+	}
+
+	// 7. Out-of-bounds frame index returns 404
+	codeOOB, _, _ := fetchBytes(strings.ReplaceAll(tlOut.Chunks[0].FrameURLTemplate, "{index}", "2"))
+	if codeOOB != http.StatusNotFound {
+		t.Fatalf("GET frame 2 (OOB) = %d, want 404", codeOOB)
+	}
+}

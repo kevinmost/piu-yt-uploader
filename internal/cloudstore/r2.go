@@ -197,6 +197,49 @@ func (r *R2BlobStore) Open(ctx context.Context, key string) (io.ReadCloser, stri
 	return resp.Body, resp.Header.Get("Content-Type"), resp.ContentLength, nil
 }
 
+// OpenRange fetches an inclusive byte range [start, end] via a SigV4-signed GET with a Range header.
+func (r *R2BlobStore) OpenRange(ctx context.Context, key string, start, end int64) (io.ReadCloser, string, int64, error) {
+	if start < 0 || end < start {
+		return nil, "", 0, ErrNotFound
+	}
+	clean := cleanBlobKey(key)
+	if clean == "" {
+		return nil, "", 0, ErrNotFound
+	}
+	canonURI := r.canonicalURI(clean)
+	targetURL := r.scheme + "://" + r.host + canonURI
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return nil, "", 0, err
+	}
+	req.Host = r.host
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+	req.Header.Set("x-amz-content-sha256", emptyPayloadHash)
+
+	ts := r.now().UTC()
+	r.signRequest(req, canonURI, "", emptyPayloadHash, ts, []string{
+		"host",
+		"range",
+		"x-amz-content-sha256",
+		"x-amz-date",
+	})
+
+	resp, err := r.httpClient.Do(req)
+	if err != nil {
+		return nil, "", 0, fmt.Errorf("R2 GET range %q: %w", clean, err)
+	}
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+		_ = resp.Body.Close()
+		return nil, "", 0, ErrNotFound
+	}
+	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		return nil, "", 0, fmt.Errorf("R2 GET range %q HTTP %d: %s", clean, resp.StatusCode, strings.TrimSpace(string(snippet)))
+	}
+	return resp.Body, resp.Header.Get("Content-Type"), resp.ContentLength, nil
+}
+
 // Delete removes an object via a SigV4-signed DELETE, returning ErrNotFound on HTTP 404.
 func (r *R2BlobStore) Delete(ctx context.Context, key string) error {
 	clean := cleanBlobKey(key)

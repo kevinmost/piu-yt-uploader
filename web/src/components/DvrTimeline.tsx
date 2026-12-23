@@ -178,6 +178,21 @@ function spriteStyleFromParsed(tsMs: number, parsed: ParsedChunk[]): CSSProperti
   };
 }
 
+function previewFrameURLFromParsed(tsMs: number, parsed: ParsedChunk[]): string | null {
+  const match = findChunkMatch(tsMs, parsed);
+  if (!match) return null;
+
+  const { chunk } = match.item;
+  if (!chunk.frame_url_template || !chunk.hd_frames || chunk.hd_frames <= 0) {
+    return null;
+  }
+
+  const intervalSec = chunk.sprite_interval_sec > 0 ? chunk.sprite_interval_sec : 5;
+  const offsetSec = Math.max(0, (match.clampedMs - match.item.startMs) / 1000);
+  const idx = Math.max(0, Math.min(chunk.hd_frames - 1, Math.floor(offsetSec / intervalSec)));
+  return chunk.frame_url_template.replace("{index}", String(idx));
+}
+
 /**
  * Returns crisp CSS background-slicing styles for a 16:9 viewport displaying
  * the 5-second sprite tile matching wall-clock timestamp `tsMs`.
@@ -611,16 +626,39 @@ export function DvrTimeline({
     [parsedChunks, previewTsMs],
   );
   const previewSprite = useMemo(
-    () => spriteStyle(previewTsMs, chunks),
-    [chunks, previewTsMs],
+    () => spriteStyleFromParsed(previewTsMs, parsedChunks),
+    [parsedChunks, previewTsMs],
   );
+  const desiredHDFrameURL = useMemo(
+    () => previewFrameURLFromParsed(previewTsMs, parsedChunks),
+    [parsedChunks, previewTsMs],
+  );
+  const [activeHDFrameURL, setActiveHDFrameURL] = useState<string | null>(null);
+  const [loadedHDFrameURL, setLoadedHDFrameURL] = useState<string | null>(null);
+  const isScrubbingPreview = activeDrag !== null || hoverMs !== null;
+
+  useEffect(() => {
+    if (!desiredHDFrameURL) {
+      setActiveHDFrameURL(null);
+      return;
+    }
+    if (!isScrubbingPreview) {
+      setActiveHDFrameURL(desiredHDFrameURL);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setActiveHDFrameURL(desiredHDFrameURL);
+    }, 75);
+    return () => window.clearTimeout(timer);
+  }, [desiredHDFrameURL, isScrubbingPreview]);
+
   const startSprite = useMemo(
-    () => spriteStyle(effectiveStartMs, chunks),
-    [chunks, effectiveStartMs],
+    () => spriteStyleFromParsed(effectiveStartMs, parsedChunks),
+    [parsedChunks, effectiveStartMs],
   );
   const endSprite = useMemo(
-    () => spriteStyle(effectiveEndMs, chunks),
-    [chunks, effectiveEndMs],
+    () => spriteStyleFromParsed(effectiveEndMs, parsedChunks),
+    [parsedChunks, effectiveEndMs],
   );
 
   const timeFromClientX = (clientX: number): number => {
@@ -866,6 +904,24 @@ export function DvrTimeline({
                   Sprite preview unavailable for this timestamp
                 </div>
               )}
+
+              {activeHDFrameURL ? (
+                <img
+                  src={activeHDFrameURL}
+                  alt=""
+                  aria-hidden="true"
+                  decoding="async"
+                  onLoad={() => setLoadedHDFrameURL(activeHDFrameURL)}
+                  onError={() => {
+                    if (loadedHDFrameURL === activeHDFrameURL) setLoadedHDFrameURL(null);
+                  }}
+                  className={`pointer-events-none absolute inset-0 h-full w-full object-contain transition-opacity duration-75 ${
+                    loadedHDFrameURL === desiredHDFrameURL && activeHDFrameURL === desiredHDFrameURL
+                      ? "opacity-100"
+                      : "opacity-0"
+                  }`}
+                />
+              ) : null}
 
               <div className="pointer-events-none absolute top-2.5 left-2.5 flex flex-wrap items-center gap-1.5">
                 <span

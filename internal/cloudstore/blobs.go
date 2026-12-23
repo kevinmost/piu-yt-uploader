@@ -84,6 +84,45 @@ func (d *DiskBlobStore) Open(ctx context.Context, key string) (io.ReadCloser, st
 	return f, ct, info.Size(), nil
 }
 
+func (d *DiskBlobStore) OpenRange(ctx context.Context, key string, start, end int64) (io.ReadCloser, string, int64, error) {
+	if start < 0 || end < start {
+		return nil, "", 0, ErrNotFound
+	}
+	full, err := d.pathFor(key)
+	if err != nil {
+		return nil, "", 0, ErrNotFound
+	}
+	f, err := os.Open(full)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, "", 0, ErrNotFound
+	}
+	if err != nil {
+		return nil, "", 0, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, "", 0, err
+	}
+	if start >= info.Size() {
+		_ = f.Close()
+		return nil, "", 0, ErrNotFound
+	}
+	if end >= info.Size() {
+		end = info.Size() - 1
+	}
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		_ = f.Close()
+		return nil, "", 0, err
+	}
+	length := end - start + 1
+	type limitedFile struct {
+		io.Reader
+		io.Closer
+	}
+	return limitedFile{Reader: io.LimitReader(f, length), Closer: f}, "application/octet-stream", length, nil
+}
+
 func (d *DiskBlobStore) Delete(ctx context.Context, key string) error {
 	full, err := d.pathFor(key)
 	if err != nil {

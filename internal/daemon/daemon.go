@@ -57,13 +57,15 @@ type Config struct {
 }
 
 type uploadedSprite struct {
-	blobKey     string
-	cols        int
-	rows        int
-	tileW       int
-	tileH       int
-	intervalSec int
-	frames      int
+	blobKey       string
+	cols          int
+	rows          int
+	tileW         int
+	tileH         int
+	intervalSec   int
+	frames        int
+	spriteByteLen int64
+	frameSizes    []int
 }
 
 // Daemon runs on the Windows OBS PC, communicating exclusively outbound via HTTPS to Cloud Run.
@@ -355,12 +357,15 @@ type timelineChunkPayload struct {
 	SpriteTileH        int       `json:"sprite_tile_h"`
 	SpriteIntervalSec  int       `json:"sprite_interval_sec"`
 	SpriteFrames       int       `json:"sprite_frames"`
+	SpriteByteLen      int64     `json:"sprite_byte_len,omitempty"`
+	FrameSizes         []int     `json:"frame_sizes,omitempty"`
 	WaveformPeaks      string    `json:"waveform_peaks,omitempty"`
 	WaveformIntervalMs int       `json:"waveform_interval_ms,omitempty"`
 }
 
-// SyncDVR scans finalized local DVR chunks, generates/uploads missing 5-second JPEG sprite sheets
-// and compact audio waveform peaks, and pushes the full rolling chunk manifest to Cloud Run.
+// SyncDVR scans finalized local DVR chunks, generates/uploads missing 5-second preview packs
+// (compact filmstrip sprite + 720p HD frames) and audio waveform peaks, and pushes the rolling
+// chunk manifest to Cloud Run.
 func (d *Daemon) SyncDVR(ctx context.Context) {
 	if d.dvr == nil {
 		return
@@ -414,18 +419,21 @@ func (d *Daemon) SyncDVR(ctx context.Context) {
 				d.mu.Lock()
 				delete(d.spriteFailUntil, chunk.ID)
 				d.mu.Unlock()
-				blobKey, upErr := d.uploadChunkSprite(ctx, chunk.ID, sb.Path)
+				isPack := sb.SpriteByteLen > 0 && len(sb.FrameSizes) > 0
+				blobKey, upErr := d.uploadChunkSprite(ctx, chunk.ID, sb.Path, isPack)
 				if upErr != nil {
 					d.logger.Warn("Failed to upload chunk storyboard", "chunk_id", chunk.ID, "file", chunk.Filename, "err", upErr)
 				} else {
 					sp = uploadedSprite{
-						blobKey:     blobKey,
-						cols:        sb.Cols,
-						rows:        sb.Rows,
-						tileW:       sb.TileW,
-						tileH:       sb.TileH,
-						intervalSec: sb.IntervalSec,
-						frames:      sb.Frames,
+						blobKey:       blobKey,
+						cols:          sb.Cols,
+						rows:          sb.Rows,
+						tileW:         sb.TileW,
+						tileH:         sb.TileH,
+						intervalSec:   sb.IntervalSec,
+						frames:        sb.Frames,
+						spriteByteLen: sb.SpriteByteLen,
+						frameSizes:    sb.FrameSizes,
 					}
 					d.mu.Lock()
 					d.spriteCache[chunk.ID] = sp
@@ -464,6 +472,8 @@ func (d *Daemon) SyncDVR(ctx context.Context) {
 			SpriteTileH:        sp.tileH,
 			SpriteIntervalSec:  sp.intervalSec,
 			SpriteFrames:       sp.frames,
+			SpriteByteLen:      sp.spriteByteLen,
+			FrameSizes:         sp.frameSizes,
 			WaveformPeaks:      wf.PeaksBase64,
 			WaveformIntervalMs: wf.IntervalMs,
 		})
@@ -498,13 +508,17 @@ func (d *Daemon) SyncDVR(ctx context.Context) {
 	d.mu.Unlock()
 }
 
-func (d *Daemon) uploadChunkSprite(ctx context.Context, chunkID, spritePath string) (string, error) {
-	presign, err := d.presignChunkSprite(ctx, chunkID)
+func (d *Daemon) uploadChunkSprite(ctx context.Context, chunkID, spritePath string, isPack bool) (string, error) {
+	contentType := "image/jpeg"
+	if isPack {
+		contentType = "application/octet-stream"
+	}
+	presign, err := d.presignChunkSprite(ctx, chunkID, isPack)
 	if err != nil {
 		return "", err
 	}
 	if presign.DirectUpload && presign.SpritePutURL != "" {
-		if err := d.putFileDirect(ctx, presign.SpritePutURL, "image/jpeg", spritePath, nil); err != nil {
+		if err := d.putFileDirect(ctx, presign.SpritePutURL, contentType, spritePath, nil); err != nil {
 			return "", fmt.Errorf("direct sprite PUT: %w", err)
 		}
 		if presign.SpriteBlobKey == "" {
@@ -512,7 +526,7 @@ func (d *Daemon) uploadChunkSprite(ctx context.Context, chunkID, spritePath stri
 		}
 		return presign.SpriteBlobKey, nil
 	}
-	blobKey, err := d.putChunkSpriteToServer(ctx, chunkID, spritePath)
+	blobKey, err := d.putChunkSpriteToServer(ctx, chunkID, spritePath, isPack)
 	if err != nil {
 		return "", err
 	}
@@ -522,8 +536,12 @@ func (d *Daemon) uploadChunkSprite(ctx context.Context, chunkID, spritePath stri
 	return blobKey, nil
 }
 
-func (d *Daemon) presignChunkSprite(ctx context.Context, chunkID string) (spritePresignResponse, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.ServerURL+"/daemon/v1/dvr/chunks/"+chunkID+"/presign", bytes.NewReader([]byte("{}")))
+func (d *Daemon) presignChunkSprite(ctx context.Context, chunkID string, isPack bool) (spritePresignResponse, error) {
+	endpoint := d.cfg.ServerURL + "/daemon/v1/dvr/chunks/" + chunkID + "/presign"
+	if isPack {
+		endpoint += "?format=pack"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader([]byte("{}")))
 	if err != nil {
 		return spritePresignResponse{}, err
 	}
@@ -546,7 +564,7 @@ func (d *Daemon) presignChunkSprite(ctx context.Context, chunkID string) (sprite
 	return out, nil
 }
 
-func (d *Daemon) putChunkSpriteToServer(ctx context.Context, chunkID, spritePath string) (string, error) {
+func (d *Daemon) putChunkSpriteToServer(ctx context.Context, chunkID, spritePath string, isPack bool) (string, error) {
 	f, err := os.Open(spritePath)
 	if err != nil {
 		return "", err
@@ -557,13 +575,19 @@ func (d *Daemon) putChunkSpriteToServer(ctx context.Context, chunkID, spritePath
 		return "", err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, d.cfg.ServerURL+"/daemon/v1/dvr/chunks/"+chunkID+"/sprite", f)
+	endpoint := d.cfg.ServerURL + "/daemon/v1/dvr/chunks/" + chunkID + "/sprite"
+	contentType := "image/jpeg"
+	if isPack {
+		endpoint += "?format=pack"
+		contentType = "application/octet-stream"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint, f)
 	if err != nil {
 		return "", err
 	}
 	req.ContentLength = info.Size()
 	req.Header.Set("Authorization", "Bearer "+d.cfg.CabToken)
-	req.Header.Set("Content-Type", "image/jpeg")
+	req.Header.Set("Content-Type", contentType)
 
 	resp, err := d.http.Do(req)
 	if err != nil {
