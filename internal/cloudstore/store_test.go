@@ -597,4 +597,58 @@ func TestSQLiteArcadeProfiles(t *testing.T) {
 	if err != nil || len(list) != 2 || list[0].DisplayName != "Alpha" || list[1].DisplayName != "Renamed" {
 		t.Fatalf("ListArcadeProfiles = (%+v, %v)", list, err)
 	}
+
+	// Per-arcade YouTube token storage preserves DisplayName & CreatedAt and isolates arcades.
+	exp1 := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	if err := st.UpdateArcadeProfileYouTubeTokens(ctx, "GOOG", "sub-1", "yt-acc-1", "yt-ref-1", exp1); err != nil {
+		t.Fatalf("UpdateArcadeProfileYouTubeTokens goog: %v", err)
+	}
+	gotYT, err := st.GetArcadeProfile(ctx, "goog", "sub-1")
+	if err != nil || gotYT.DisplayName != "Renamed" || !gotYT.CreatedAt.Equal(createdAt) || gotYT.YouTubeAccessToken != "yt-acc-1" || gotYT.YouTubeRefreshToken != "yt-ref-1" {
+		t.Fatalf("GetArcadeProfile after YT update = (%+v, %v)", gotYT, err)
+	}
+
+	// Empty refresh token preserves existing refresh token.
+	exp2 := exp1.Add(30 * time.Minute)
+	if err := st.UpdateArcadeProfileYouTubeTokens(ctx, "goog", "sub-1", "yt-acc-2", "", exp2); err != nil {
+		t.Fatalf("UpdateArcadeProfileYouTubeTokens preserve refresh: %v", err)
+	}
+	gotYT2, err := st.GetArcadeProfile(ctx, "goog", "sub-1")
+	if err != nil || gotYT2.YouTubeAccessToken != "yt-acc-2" || gotYT2.YouTubeRefreshToken != "yt-ref-1" {
+		t.Fatalf("GetArcadeProfile after refresh = (%+v, %v)", gotYT2, err)
+	}
+
+	// Updating display name must NOT wipe stored YouTube tokens.
+	if err := st.UpsertArcadeProfile(ctx, ArcadeProfile{ArcadeSlug: "goog", UserSub: "sub-1", DisplayName: "RenamedAgain"}); err != nil {
+		t.Fatalf("UpsertArcadeProfile rename with YT: %v", err)
+	}
+	gotRenamed, err := st.GetArcadeProfile(ctx, "goog", "sub-1")
+	if err != nil || gotRenamed.DisplayName != "RenamedAgain" || gotRenamed.YouTubeAccessToken != "yt-acc-2" || gotRenamed.YouTubeRefreshToken != "yt-ref-1" {
+		t.Fatalf("rename wiped YouTube tokens: (%+v, %v)", gotRenamed, err)
+	}
+
+	// Token on another arcade creates a profile independently and does not affect goog.
+	if err := st.UpdateArcadeProfileYouTubeTokens(ctx, "nyc", "sub-1", "nyc-acc", "nyc-ref", exp1); err != nil {
+		t.Fatalf("UpdateArcadeProfileYouTubeTokens nyc: %v", err)
+	}
+	nycProf, err := st.GetArcadeProfile(ctx, "nyc", "sub-1")
+	if err != nil || nycProf.YouTubeAccessToken != "nyc-acc" || nycProf.YouTubeRefreshToken != "nyc-ref" {
+		t.Fatalf("nyc profile unexpected: (%+v, %v)", nycProf, err)
+	}
+
+	// Clear removes only goog's tokens, leaving DisplayName and nyc intact.
+	if err := st.ClearArcadeProfileYouTubeTokens(ctx, "GOOG", "sub-1"); err != nil {
+		t.Fatalf("ClearArcadeProfileYouTubeTokens goog: %v", err)
+	}
+	cleared, err := st.GetArcadeProfile(ctx, "goog", "sub-1")
+	if err != nil || cleared.DisplayName != "RenamedAgain" || cleared.YouTubeAccessToken != "" || cleared.YouTubeRefreshToken != "" || !cleared.YouTubeTokenExpiry.IsZero() {
+		t.Fatalf("cleared goog profile unexpected: (%+v, %v)", cleared, err)
+	}
+	nycStill, err := st.GetArcadeProfile(ctx, "nyc", "sub-1")
+	if err != nil || nycStill.YouTubeRefreshToken != "nyc-ref" {
+		t.Fatalf("clearing goog affected nyc: (%+v, %v)", nycStill, err)
+	}
+	if err := st.ClearArcadeProfileYouTubeTokens(ctx, "missing-arcade", "sub-1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("clear missing = %v, want ErrNotFound", err)
+	}
 }

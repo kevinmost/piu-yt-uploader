@@ -21,6 +21,9 @@ const AUTH_ERROR_MESSAGES: Record<string, string> = {
   expired_state: "Login session expired — please tap Sign in with Google again.",
   invalid_state: "Login verification failed — please try signing in again.",
   exchange_failed: "Could not complete Google sign-in. Check the server OAuth configuration.",
+  signin_required: "Please sign in with Google before connecting YouTube for this arcade.",
+  session_mismatch: "Your Stream Cab session changed while connecting YouTube — please try again.",
+  invalid_arcade: "Could not determine which arcade to connect YouTube for.",
 };
 
 function hasActiveClips(clips: ClipItem[]): boolean {

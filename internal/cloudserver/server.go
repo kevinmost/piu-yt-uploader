@@ -301,6 +301,7 @@ func (s *Server) registerRoutes() {
 	// Arcade Player APIs (multi-tenant, strictly scoped by slug).
 	s.mux.HandleFunc("GET /api/arcades/{slug}/me", s.handleArcadeMe)
 	s.mux.HandleFunc("PUT /api/arcades/{slug}/profile", s.handleUpdateArcadeProfile)
+	s.mux.HandleFunc("DELETE /api/arcades/{slug}/youtube", s.handleDisconnectArcadeYouTube)
 	s.mux.HandleFunc("POST /api/arcades/{slug}/cabs/{cabId}/join", s.handleCabJoin)
 	s.mux.HandleFunc("GET /api/arcades/{slug}/cabs/{cabId}/dvr/timeline", s.handleDVRTimeline)
 	s.mux.HandleFunc("GET /api/arcades/{slug}/cabs/{cabId}/dvr/chunks/{chunkId}/sprite", s.handleDVRChunkSprite)
@@ -638,6 +639,8 @@ type oauthStatePayload struct {
 	PKCEVerifier string `json:"pkce_verifier"`
 	ReturnTo     string `json:"return_to"`
 	ScopeMode    string `json:"scope_mode"` // "signin" or "youtube"
+	LinkUserSub  string `json:"link_user_sub,omitempty"`
+	ArcadeSlug   string `json:"arcade_slug,omitempty"`
 	ExpiresAt    int64  `json:"exp"`
 }
 
@@ -727,6 +730,45 @@ func (s *Server) handleGoogleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var (
+		linkUserSub string
+		arcadeSlug  string
+	)
+	scopes := auth.ScopeSignIn
+	forceConsent := false
+	if scopeMode == "youtube" {
+		u, authed := s.currentUser(r)
+		if !authed {
+			s.redirectAuthError(w, r, returnTo, "signin_required")
+			return
+		}
+		arcadeSlug = strings.ToLower(strings.TrimSpace(q.Get("arcade")))
+		if arcadeSlug == "" {
+			if uParsed, parseErr := url.Parse(returnTo); parseErr == nil {
+				trimmed := strings.TrimPrefix(uParsed.Path, "/")
+				if seg, _, _ := strings.Cut(trimmed, "/"); seg != "" && !cloudstore.IsReservedSlug(strings.ToLower(seg)) {
+					arcadeSlug = strings.ToLower(seg)
+				}
+			}
+		}
+		if arcadeSlug == "" || cloudstore.IsReservedSlug(arcadeSlug) {
+			s.redirectAuthError(w, r, returnTo, "invalid_arcade")
+			return
+		}
+		if _, err := s.store.GetArcade(r.Context(), arcadeSlug); err != nil {
+			if errors.Is(err, cloudstore.ErrNotFound) {
+				s.redirectAuthError(w, r, returnTo, "invalid_arcade")
+				return
+			}
+			s.cfg.Logger.Error("GetArcade failed during YouTube OAuth start", "arcade", arcadeSlug, "err", err)
+			s.redirectAuthError(w, r, returnTo, "store_failed")
+			return
+		}
+		linkUserSub = u.GoogleSub
+		scopes = auth.ScopeYouTubeUploadOnly
+		forceConsent = true
+	}
+
 	nonce, err := crypto.RandomToken(24)
 	if err != nil {
 		s.cfg.Logger.Error("Failed to generate OAuth state nonce", "err", err)
@@ -745,6 +787,8 @@ func (s *Server) handleGoogleLogin(w http.ResponseWriter, r *http.Request) {
 		PKCEVerifier: verifier,
 		ReturnTo:     returnTo,
 		ScopeMode:    scopeMode,
+		LinkUserSub:  linkUserSub,
+		ArcadeSlug:   arcadeSlug,
 		ExpiresAt:    time.Now().UTC().Add(oauthStateTTL).Unix(),
 	})
 	if err != nil {
@@ -763,12 +807,6 @@ func (s *Server) handleGoogleLogin(w http.ResponseWriter, r *http.Request) {
 		MaxAge:   int(oauthStateTTL.Seconds()),
 	})
 
-	scopes := auth.ScopeSignIn
-	forceConsent := false
-	if scopeMode == "youtube" {
-		scopes = auth.ScopeYouTubeUpload
-		forceConsent = true
-	}
 	http.Redirect(w, r, s.google.AuthCodeURLWithScopes(nonce, verifier, scopes, forceConsent), http.StatusFound)
 }
 
@@ -832,6 +870,27 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 		s.redirectAuthError(w, r, returnTo, "exchange_failed")
 		return
 	}
+
+	if saved.ScopeMode == "youtube" {
+		if saved.LinkUserSub == "" || saved.ArcadeSlug == "" {
+			s.redirectAuthError(w, r, returnTo, "invalid_state")
+			return
+		}
+		u, authed := s.currentUser(r)
+		if !authed || u.GoogleSub != saved.LinkUserSub {
+			s.redirectAuthError(w, r, returnTo, "session_mismatch")
+			return
+		}
+		expiry := time.Now().UTC().Add(time.Duration(tokens.ExpiresIn) * time.Second)
+		if err := s.store.UpdateArcadeProfileYouTubeTokens(ctx, saved.ArcadeSlug, saved.LinkUserSub, tokens.AccessToken, tokens.RefreshToken, expiry); err != nil {
+			s.cfg.Logger.Error("Failed to persist per-arcade YouTube OAuth token", "arcade", saved.ArcadeSlug, "err", err)
+			s.redirectAuthError(w, r, returnTo, "store_failed")
+			return
+		}
+		http.Redirect(w, r, returnTo, http.StatusFound)
+		return
+	}
+
 	info, err := s.google.FetchUserInfo(ctx, tokens.AccessToken)
 	if err != nil {
 		s.cfg.Logger.Warn("OAuth userinfo failed", "err", err)
@@ -845,15 +904,6 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 		s.cfg.Logger.Error("Failed to upsert user", "err", err)
 		s.redirectAuthError(w, r, returnTo, "store_failed")
 		return
-	}
-
-	if saved.ScopeMode == "youtube" {
-		expiry := time.Now().UTC().Add(time.Duration(tokens.ExpiresIn) * time.Second)
-		if err := s.store.UpdateUserTokens(ctx, info.Sub, tokens.AccessToken, tokens.RefreshToken, expiry); err != nil {
-			s.cfg.Logger.Error("Failed to persist YouTube OAuth token", "err", err)
-			s.redirectAuthError(w, r, returnTo, "store_failed")
-			return
-		}
 	}
 
 	rawSession, err := s.store.CreateSession(ctx, info.Sub, s.cfg.SessionTTL)
@@ -1676,18 +1726,18 @@ func (s *Server) loadArcade(w http.ResponseWriter, r *http.Request) (cloudstore.
 	return arcade, true
 }
 
-func (s *Server) youtubeTokenStatus(ctx context.Context, googleSub string, now time.Time) (connected bool, needsReconnect bool) {
-	u, err := s.store.GetUser(ctx, googleSub)
+func (s *Server) youtubeTokenStatus(ctx context.Context, arcadeSlug, googleSub string, now time.Time) (connected bool, needsReconnect bool) {
+	p, err := s.store.GetArcadeProfile(ctx, arcadeSlug, googleSub)
 	if err != nil {
 		return false, false
 	}
-	if u.RefreshToken != "" {
+	if p.YouTubeRefreshToken != "" {
 		return true, false
 	}
-	if u.AccessToken != "" && now.Before(u.TokenExpiry) {
+	if p.YouTubeAccessToken != "" && now.Before(p.YouTubeTokenExpiry) {
 		return true, false
 	}
-	if u.AccessToken != "" {
+	if p.YouTubeAccessToken != "" {
 		return false, true
 	}
 	return false, false
@@ -1776,7 +1826,7 @@ func (s *Server) handleArcadeMe(w http.ResponseWriter, r *http.Request) {
 		userJobs = []cloudstore.Job{}
 	}
 
-	ytConnected, needsReconnect := s.youtubeTokenStatus(r.Context(), u.GoogleSub, now)
+	ytConnected, needsReconnect := s.youtubeTokenStatus(r.Context(), arcade.Slug, u.GoogleSub, now)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated":    true,
@@ -1886,6 +1936,24 @@ func (s *Server) handleUpdateArcadeProfile(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"display_name": profile.DisplayName})
+}
+
+func (s *Server) handleDisconnectArcadeYouTube(w http.ResponseWriter, r *http.Request) {
+	arcade, ok := s.loadArcade(w, r)
+	if !ok {
+		return
+	}
+	u, authed := s.currentUser(r)
+	if !authed {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Please sign in with Google first."})
+		return
+	}
+	if err := s.store.ClearArcadeProfileYouTubeTokens(r.Context(), arcade.Slug, u.GoogleSub); err != nil && !errors.Is(err, cloudstore.ErrNotFound) {
+		s.cfg.Logger.Error("ClearArcadeProfileYouTubeTokens failed", "arcade", arcade.Slug, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to disconnect YouTube."})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleCabJoin(w http.ResponseWriter, r *http.Request) {
@@ -2434,20 +2502,20 @@ func (s *Server) handleUploadClip(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Google OAuth is not configured on this server yet."})
 		return
 	}
-	connected, _ := s.youtubeTokenStatus(r.Context(), u.GoogleSub, now)
+	connected, _ := s.youtubeTokenStatus(r.Context(), arcade.Slug, u.GoogleSub, now)
 	if !connected {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{
 			"error_code": "youtube_not_connected",
-			"error":      "Connect your YouTube account before uploading clips.",
+			"error":      "Connect your YouTube account for this arcade before uploading clips.",
 		})
 		return
 	}
-	if _, err := s.google.ValidAccessToken(r.Context(), s.store, u.GoogleSub); err != nil {
+	if _, err := s.google.ValidArcadeYouTubeAccessToken(r.Context(), s.store, arcade.Slug, u.GoogleSub); err != nil {
 		s.cfg.Logger.Warn("Failed to validate YouTube token for clip upload", "arcade", arcade.Slug, "cab_id", clip.CabID, "clip_id", clip.ID, "err", err)
 		if errors.Is(err, auth.ErrReauthRequired) || errors.Is(err, cloudstore.ErrNotFound) {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{
 				"error_code": "youtube_not_connected",
-				"error":      "Your YouTube authorization expired. Please reconnect YouTube.",
+				"error":      "Your YouTube authorization for this arcade expired. Please reconnect YouTube.",
 			})
 			return
 		}
@@ -2504,12 +2572,12 @@ func (s *Server) handleRetryJob(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Google OAuth is not configured on this server yet."})
 		return
 	}
-	if _, err := s.google.ValidAccessToken(r.Context(), s.store, u.GoogleSub); err != nil {
+	if _, err := s.google.ValidArcadeYouTubeAccessToken(r.Context(), s.store, arcade.Slug, u.GoogleSub); err != nil {
 		s.cfg.Logger.Warn("Failed to validate YouTube token for retry", "arcade", arcade.Slug, "cab_id", job.CabID, "job_id", job.ID, "err", err)
 		if errors.Is(err, auth.ErrReauthRequired) || errors.Is(err, cloudstore.ErrNotFound) {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{
 				"error_code": "youtube_not_connected",
-				"error":      "Your YouTube authorization expired. Please reconnect YouTube.",
+				"error":      "Your YouTube authorization for this arcade expired. Please reconnect YouTube.",
 			})
 			return
 		}
@@ -3694,13 +3762,13 @@ func (s *Server) handleDaemonClaimJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	accessToken, err := s.google.ValidAccessToken(r.Context(), s.store, job.UserSub)
+	accessToken, err := s.google.ValidArcadeYouTubeAccessToken(r.Context(), s.store, job.ArcadeSlug, job.UserSub)
 	if err != nil {
 		s.cfg.Logger.Warn("Failed to mint YouTube access token for daemon claim", "arcade", cab.ArcadeSlug, "cab_id", cab.ID, "job_id", job.ID, "err", err)
 		job.Status = cloudstore.JobStatusFailed
 		if errors.Is(err, auth.ErrReauthRequired) || errors.Is(err, cloudstore.ErrNotFound) {
 			job.ErrorCode = "youtube_not_connected"
-			job.ErrorMessage = "Your YouTube authorization expired or was revoked. Reconnect YouTube and tap Retry."
+			job.ErrorMessage = "Your YouTube authorization for this arcade expired or was revoked. Reconnect YouTube and tap Retry."
 		} else {
 			job.ErrorCode = "auth_error"
 			job.ErrorMessage = "Could not refresh Google access token: " + err.Error()

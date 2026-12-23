@@ -620,10 +620,10 @@ func TestZeroPIIAuthInvitesJoinPINAndPrivateClips(t *testing.T) {
 		t.Fatalf("upload without YT = %d %+v", noYT.StatusCode, noYTBody)
 	}
 
-	// Connect YouTube scope and upload clip with custom title.
-	_, ytAuthURL := loginWithExistingClient(t, aliceCl, ts.URL, "alice-yt", "scope=youtube&return_to=/club-arcade")
-	if got := ytAuthURL.Query().Get("scope"); got != auth.ScopeYouTubeUpload {
-		t.Fatalf("youtube scope = %q, want %q", got, auth.ScopeYouTubeUpload)
+	// Connect YouTube scope for club-arcade (decoupled from sign-in identity) and upload clip with custom title.
+	_, ytAuthURL := loginWithExistingClient(t, aliceCl, ts.URL, "alice-yt", "arcade=club-arcade&scope=youtube&return_to=/club-arcade")
+	if got := ytAuthURL.Query().Get("scope"); got != auth.ScopeYouTubeUploadOnly {
+		t.Fatalf("youtube scope = %q, want %q", got, auth.ScopeYouTubeUploadOnly)
 	}
 	if got := ytAuthURL.Query().Get("prompt"); got != "consent select_account" {
 		t.Fatalf("youtube prompt = %q, want 'consent select_account'", got)
@@ -1248,5 +1248,257 @@ func TestDVRTimelineAutoFlushRateLimiting(t *testing.T) {
 	// 5. Immediate repeat with auto_flush=1 -> rate-limited (45s cooldown), still 1 command.
 	if out2 := getTimeline("?auto_flush=1"); out2["auto_flush_command"] != nil || pendingCount() != 1 {
 		t.Fatalf("expected cooldown to suppress second auto-flush, got %+v (pending=%d)", out2["auto_flush_command"], pendingCount())
+	}
+}
+
+func TestPerArcadeDecoupledYouTubeOAuth(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	var (
+		mu           sync.Mutex
+		userinfoHits int
+	)
+	mockGoogle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			_ = r.ParseForm()
+			code := r.FormValue("code")
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "tok-" + code,
+				"refresh_token": "ref-" + code,
+				"expires_in":    3600,
+			})
+		case "/userinfo":
+			mu.Lock()
+			userinfoHits++
+			mu.Unlock()
+			users := map[string]map[string]any{
+				"Bearer tok-alice": {"sub": "sub-alice"},
+			}
+			u, ok := users[r.Header.Get("Authorization")]
+			if !ok {
+				http.Error(w, "unexpected userinfo call for "+r.Header.Get("Authorization"), http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(u)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockGoogle.Close()
+
+	key, _ := crypto.LoadOrCreateKey("", filepath.Join(dir, "secret.key"))
+	box, _ := crypto.NewBox(key)
+	st, err := cloudstore.OpenSQLite(filepath.Join(dir, "cloud.db"), box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	blobs, err := cloudstore.OpenDiskBlobStore(filepath.Join(dir, "blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blobs.Close()
+
+	googleClient := &auth.GoogleClient{
+		ClientID:     "cid",
+		ClientSecret: "csec",
+		RedirectURL:  "http://cloud.local/auth/google/callback",
+		HTTPClient:   mockGoogle.Client(),
+		AuthURL:      mockGoogle.URL + "/auth",
+		TokenURL:     mockGoogle.URL + "/token",
+		UserInfoURL:  mockGoogle.URL + "/userinfo",
+	}
+
+	srv := New(st, blobs, googleClient, Config{
+		PublicBaseURL: "http://cloud.local",
+		SessionTTL:    24 * time.Hour,
+	})
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	for _, slug := range []string{"arcade-a", "arcade-b"} {
+		if err := st.CreateArcade(ctx, cloudstore.Arcade{Slug: slug, Name: slug, OwnerSub: "sub-alice", Timezone: "UTC"}); err != nil {
+			t.Fatal(err)
+		}
+		tokHash := crypto.HashToken("tok-" + slug)
+		if err := st.UpsertCab(ctx, cloudstore.Cab{ID: "cab-" + slug, ArcadeSlug: slug, Name: "Cab " + slug, DaemonTokenHash: tokHash}); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().UTC()
+		if err := st.CreateClip(ctx, cloudstore.Clip{
+			ID:         "clip-" + slug,
+			ArcadeSlug: slug,
+			CabID:      "cab-" + slug,
+			CabName:    "Cab " + slug,
+			UserSub:    "sub-alice",
+			Title:      "Clip " + slug,
+			Status:     cloudstore.ClipStatusReady,
+			SizeBytes:  1024,
+			CreatedAt:  now,
+			UpdatedAt:  now,
+			ExpiresAt:  now.Add(24 * time.Hour),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Unauthenticated scope=youtube redirects with auth_error=signin_required.
+	unauthJar, _ := cookiejar.New(nil)
+	unauthCl := &http.Client{
+		Jar: unauthJar,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	unauthResp, err := unauthCl.Get(ts.URL + "/auth/google/login?arcade=arcade-a&scope=youtube&return_to=/arcade-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusFound || !strings.Contains(unauthResp.Header.Get("Location"), "auth_error=signin_required") {
+		t.Fatalf("unauth youtube login = (%d, %q), want 302 signin_required", unauthResp.StatusCode, unauthResp.Header.Get("Location"))
+	}
+
+	// Sign in as Alice (1 userinfo hit).
+	aliceCl, _ := loginClient(t, ts.URL, "alice", "return_to=/arcade-a")
+	mu.Lock()
+	hitsAfterSignIn := userinfoHits
+	mu.Unlock()
+	if hitsAfterSignIn != 1 {
+		t.Fatalf("userinfoHits after sign-in = %d, want 1", hitsAfterSignIn)
+	}
+
+	getMe := func(slug string) (sub string, ytConnected bool, displayName string) {
+		t.Helper()
+		resp, err := aliceCl.Get(ts.URL + "/api/arcades/" + slug + "/me")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var body struct {
+			User struct {
+				Sub              string `json:"sub"`
+				DisplayName      string `json:"display_name"`
+				YouTubeConnected bool   `json:"youtube_connected"`
+			} `json:"user"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		return body.User.Sub, body.User.YouTubeConnected, body.User.DisplayName
+	}
+
+	// Connect Brand Account A to arcade-a without calling userinfo or changing session sub.
+	_, authURLA := loginWithExistingClient(t, aliceCl, ts.URL, "brand-a", "arcade=arcade-a&scope=youtube&return_to=/arcade-a")
+	if got := authURLA.Query().Get("scope"); got != auth.ScopeYouTubeUploadOnly {
+		t.Fatalf("arcade-a scope = %q, want %q", got, auth.ScopeYouTubeUploadOnly)
+	}
+	mu.Lock()
+	hitsAfterBrandA := userinfoHits
+	mu.Unlock()
+	if hitsAfterBrandA != 1 {
+		t.Fatalf("userinfoHits after brand-a link = %d, want 1 (must not call userinfo)", hitsAfterBrandA)
+	}
+
+	subA, connA, _ := getMe("arcade-a")
+	if subA != "sub-alice" || !connA {
+		t.Fatalf("arcade-a me = (sub=%q, yt=%v), want (sub-alice, true)", subA, connA)
+	}
+	subB, connB, _ := getMe("arcade-b")
+	if subB != "sub-alice" || connB {
+		t.Fatalf("arcade-b me = (sub=%q, yt=%v), want (sub-alice, false)", subB, connB)
+	}
+
+	// Uploading on arcade-b fails with 401 youtube_not_connected.
+	upBUnconn, _ := aliceCl.Post(ts.URL+"/api/arcades/arcade-b/clips/clip-arcade-b/upload", "application/json", bytes.NewBufferString(`{}`))
+	var errB map[string]any
+	_ = json.NewDecoder(upBUnconn.Body).Decode(&errB)
+	_ = upBUnconn.Body.Close()
+	if upBUnconn.StatusCode != http.StatusUnauthorized || errB["error_code"] != "youtube_not_connected" {
+		t.Fatalf("arcade-b upload before connect = (%d, %+v)", upBUnconn.StatusCode, errB)
+	}
+
+	// Connect Brand Account B to arcade-b.
+	_, _ = loginWithExistingClient(t, aliceCl, ts.URL, "brand-b", "arcade=arcade-b&scope=youtube&return_to=/arcade-b")
+	mu.Lock()
+	hitsAfterBrandB := userinfoHits
+	mu.Unlock()
+	if hitsAfterBrandB != 1 {
+		t.Fatalf("userinfoHits after brand-b link = %d, want 1", hitsAfterBrandB)
+	}
+
+	// Updating display name on arcade-a must preserve arcade-a YouTube connection.
+	profReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/arcades/arcade-a/profile", bytes.NewBufferString(`{"display_name":"AliceBrand"}`))
+	profResp, err := aliceCl.Do(profReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = profResp.Body.Close()
+	if profResp.StatusCode != http.StatusOK {
+		t.Fatalf("update profile = %d, want 200", profResp.StatusCode)
+	}
+	_, connAAfterRename, nameA := getMe("arcade-a")
+	if !connAAfterRename || nameA != "AliceBrand" {
+		t.Fatalf("arcade-a after rename = (yt=%v, name=%q), want (true, AliceBrand)", connAAfterRename, nameA)
+	}
+
+	// Queue uploads on both arcades and verify each daemon claims its arcade's own token.
+	queueAndClaim := func(slug string) string {
+		t.Helper()
+		resp, err := aliceCl.Post(ts.URL+"/api/arcades/"+slug+"/clips/clip-"+slug+"/upload", "application/json", bytes.NewBufferString(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var up struct {
+			Job cloudstore.Job `json:"job"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&up)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusAccepted {
+			t.Fatalf("upload %s = %d", slug, resp.StatusCode)
+		}
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/daemon/v1/jobs/"+up.Job.ID+"/claim", nil)
+		req.Header.Set("Authorization", "Bearer tok-"+slug)
+		claimResp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer claimResp.Body.Close()
+		var claim struct {
+			AccessToken string `json:"access_token"`
+		}
+		_ = json.NewDecoder(claimResp.Body).Decode(&claim)
+		if claimResp.StatusCode != http.StatusOK {
+			t.Fatalf("claim %s = %d", slug, claimResp.StatusCode)
+		}
+		return claim.AccessToken
+	}
+
+	if got := queueAndClaim("arcade-a"); got != "tok-brand-a" {
+		t.Fatalf("arcade-a claimed token = %q, want tok-brand-a", got)
+	}
+	if got := queueAndClaim("arcade-b"); got != "tok-brand-b" {
+		t.Fatalf("arcade-b claimed token = %q, want tok-brand-b", got)
+	}
+
+	// Disconnect arcade-a only; arcade-b stays connected.
+	delReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/arcades/arcade-a/youtube", nil)
+	delResp, err := aliceCl.Do(delReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = delResp.Body.Close()
+	if delResp.StatusCode != http.StatusOK {
+		t.Fatalf("disconnect arcade-a = %d, want 200", delResp.StatusCode)
+	}
+	if _, connA2, nameA2 := getMe("arcade-a"); connA2 || nameA2 != "AliceBrand" {
+		t.Fatalf("arcade-a after disconnect = (yt=%v, name=%q), want (false, AliceBrand)", connA2, nameA2)
+	}
+	if _, connB2, _ := getMe("arcade-b"); !connB2 {
+		t.Fatalf("arcade-b should remain connected after disconnecting arcade-a")
 	}
 }

@@ -208,3 +208,105 @@ func TestValidAccessToken(t *testing.T) {
 		t.Fatalf("user tokens not cleared: %+v", cleared)
 	}
 }
+
+func TestValidArcadeYouTubeAccessToken(t *testing.T) {
+	ctx := context.Background()
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i + 7)
+	}
+	box, err := crypto.NewBox(key)
+	if err != nil {
+		t.Fatalf("NewBox: %v", err)
+	}
+	st, err := cloudstore.OpenSQLite(filepath.Join(t.TempDir(), "auth-arcade.db"), box)
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+
+	var (
+		tokenMode string
+		tokenHits int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tokenHits++
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if tokenMode == "invalid_grant" {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"error":             "invalid_grant",
+				"error_description": "Token has been revoked",
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "arcade-refreshed-access",
+			"expires_in":   3600,
+		})
+	}))
+	defer srv.Close()
+
+	cl := NewGoogleClient("cid", "csec", "https://example.test/cb")
+	cl.TokenURL = srv.URL
+	cl.HTTPClient = srv.Client()
+
+	// Missing profile -> ErrReauthRequired
+	if _, err := cl.ValidArcadeYouTubeAccessToken(ctx, st, "arcade-a", "sub-1"); !errors.Is(err, ErrReauthRequired) {
+		t.Fatalf("missing profile = %v, want ErrReauthRequired", err)
+	}
+
+	// Valid cached token on arcade-a returned without hitting TokenURL; arcade-b remains unconnected.
+	if err := st.UpdateArcadeProfileYouTubeTokens(ctx, "arcade-a", "sub-1", "arcade-a-acc", "arcade-a-ref", time.Now().UTC().Add(time.Hour)); err != nil {
+		t.Fatalf("UpdateArcadeProfileYouTubeTokens arcade-a: %v", err)
+	}
+	if got, err := cl.ValidArcadeYouTubeAccessToken(ctx, st, "arcade-a", "sub-1"); err != nil || got != "arcade-a-acc" {
+		t.Fatalf("cached token = (%q, %v), want arcade-a-acc", got, err)
+	}
+	if tokenHits != 0 {
+		t.Fatalf("tokenHits = %d, want 0", tokenHits)
+	}
+	if _, err := cl.ValidArcadeYouTubeAccessToken(ctx, st, "arcade-b", "sub-1"); !errors.Is(err, ErrReauthRequired) {
+		t.Fatalf("arcade-b = %v, want ErrReauthRequired", err)
+	}
+
+	// Expiring token refreshes and preserves refresh token.
+	if err := st.UpdateArcadeProfileYouTubeTokens(ctx, "arcade-a", "sub-1", "old-acc", "arcade-a-ref", time.Now().UTC().Add(30*time.Second)); err != nil {
+		t.Fatalf("UpdateArcadeProfileYouTubeTokens expiring: %v", err)
+	}
+	tokenMode = "ok"
+	if got, err := cl.ValidArcadeYouTubeAccessToken(ctx, st, "arcade-a", "sub-1"); err != nil || got != "arcade-refreshed-access" {
+		t.Fatalf("refreshed = (%q, %v), want arcade-refreshed-access", got, err)
+	}
+	if tokenHits != 1 {
+		t.Fatalf("tokenHits = %d, want 1", tokenHits)
+	}
+	saved, err := st.GetArcadeProfile(ctx, "arcade-a", "sub-1")
+	if err != nil || saved.YouTubeRefreshToken != "arcade-a-ref" || saved.YouTubeAccessToken != "arcade-refreshed-access" {
+		t.Fatalf("saved arcade-a unexpected: (%+v, %v)", saved, err)
+	}
+
+	// invalid_grant clears only arcade-a and leaves arcade-b untouched.
+	if err := st.UpdateArcadeProfileYouTubeTokens(ctx, "arcade-b", "sub-1", "arcade-b-acc", "arcade-b-ref", time.Now().UTC().Add(time.Hour)); err != nil {
+		t.Fatalf("UpdateArcadeProfileYouTubeTokens arcade-b: %v", err)
+	}
+	if err := st.UpdateArcadeProfileYouTubeTokens(ctx, "arcade-a", "sub-1", "stale", "arcade-a-ref", time.Now().UTC().Add(-time.Minute)); err != nil {
+		t.Fatalf("UpdateArcadeProfileYouTubeTokens stale: %v", err)
+	}
+	tokenMode = "invalid_grant"
+	if _, err := cl.ValidArcadeYouTubeAccessToken(ctx, st, "arcade-a", "sub-1"); !errors.Is(err, ErrReauthRequired) {
+		t.Fatalf("invalid_grant = %v, want ErrReauthRequired", err)
+	}
+	clearedA, err := st.GetArcadeProfile(ctx, "arcade-a", "sub-1")
+	if err != nil || clearedA.YouTubeRefreshToken != "" || clearedA.YouTubeAccessToken != "" {
+		t.Fatalf("arcade-a tokens not cleared: (%+v, %v)", clearedA, err)
+	}
+	intactB, err := st.GetArcadeProfile(ctx, "arcade-b", "sub-1")
+	if err != nil || intactB.YouTubeRefreshToken != "arcade-b-ref" || intactB.YouTubeAccessToken != "arcade-b-acc" {
+		t.Fatalf("arcade-b should remain intact: (%+v, %v)", intactB, err)
+	}
+}

@@ -62,8 +62,10 @@ function PrivacyPage() {
               Requested only if you explicitly click{" "}
               <strong className="font-semibold text-ink">Connect YouTube to Upload</strong>.
               Timeline scrubbing, private clip preview, and MP4 downloads work without granting
-              YouTube access. When connected, this scope is used solely to upload the specific clip
-              you choose to your personal YouTube channel (default privacy{" "}
+              YouTube access. Connections are stored strictly per arcade and decoupled from your
+              Stream Cab sign-in, so you can connect a personal channel or a YouTube Brand Account
+              independently for each arcade and disconnect at any time. When connected, this scope
+              is used solely to upload the specific clip you choose (default privacy{" "}
               <code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">unlisted</code>
               ). Stream Cab cannot read, modify, or delete your existing YouTube videos, playlists,
               subscriptions, or comments.

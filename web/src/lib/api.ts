@@ -148,6 +148,10 @@ export function createArcadeAPI(slug: string) {
       });
     },
 
+    disconnectYouTube(): Promise<{ ok: boolean }> {
+      return fetchJSON<{ ok: boolean }>(`${base}/youtube`, { method: "DELETE" });
+    },
+
     async logout(): Promise<void> {
       await fetchJSON<{ ok: boolean }>("/auth/logout", { method: "POST" });
     },

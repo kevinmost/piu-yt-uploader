@@ -206,6 +206,7 @@ export function PlayerView({
   // Clip / job action state
   const [uploadingClipIDs, setUploadingClipIDs] = useState<Set<string>>(() => new Set());
   const [retryingJobIDs, setRetryingJobIDs] = useState<Set<string>>(() => new Set());
+  const [disconnectingYT, setDisconnectingYT] = useState(false);
 
   const mountedRef = useRef(true);
   const splittingRef = useRef(false);
@@ -625,6 +626,22 @@ export function PlayerView({
     }
   };
 
+  const handleDisconnectYouTube = async () => {
+    if (disconnectingYT) return;
+    onAlert("");
+    setDisconnectingYT(true);
+    try {
+      await api.disconnectYouTube();
+      await onRefreshMe();
+    } catch (err) {
+      if (mountedRef.current) {
+        onAlert(err instanceof Error ? err.message : "Could not disconnect YouTube.");
+      }
+    } finally {
+      if (mountedRef.current) setDisconnectingYT(false);
+    }
+  };
+
   if (!selectedCab) return null;
 
   const status = cabStatusDisplay(selectedCab);
@@ -802,6 +819,36 @@ export function PlayerView({
               Only visible to you · automatically deleted after 24 hours
             </span>
           </div>
+
+          {!connectYouTubeRequired ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-surface/80 px-3.5 py-2 text-xs">
+              <div className="flex items-center gap-2 text-muted">
+                <span className="h-2 w-2 rounded-full bg-ok" aria-hidden="true" />
+                <span>YouTube connected for this arcade</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <a
+                  href={connectHref}
+                  className="rounded-lg border border-border-strong bg-elevated px-2.5 py-1 font-medium text-ink transition hover:bg-border"
+                >
+                  Switch channel
+                </a>
+                <button
+                  type="button"
+                  disabled={disconnectingYT}
+                  onClick={() => void handleDisconnectYouTube()}
+                  className="rounded-lg border border-border bg-bg px-2.5 py-1 font-medium text-muted transition hover:border-border-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-55"
+                >
+                  {disconnectingYT ? "Disconnecting…" : "Disconnect"}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <p className="text-xs text-subtle">
+              Connecting YouTube applies only to this arcade — you can pick any Google account or
+              YouTube Brand Account without changing your Stream Cab sign-in.
+            </p>
+          )}
 
           {sortedClips.length === 0 ? (
             <div className="rounded-2xl border border-border bg-surface p-6 text-center text-sm text-muted">

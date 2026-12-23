@@ -110,13 +110,16 @@ type User struct {
 	UpdatedAt    time.Time `json:"updated_at" firestore:"updated_at"`
 }
 
-// ArcadeProfile stores a user's single chosen display name for an arcade location (zero Google PII).
+// ArcadeProfile stores a user's single chosen display name and optional YouTube OAuth tokens for an arcade location (zero Google PII).
 type ArcadeProfile struct {
-	ArcadeSlug  string    `json:"arcade_slug" firestore:"arcade_slug"`
-	UserSub     string    `json:"user_sub" firestore:"user_sub"`
-	DisplayName string    `json:"display_name" firestore:"display_name"`
-	CreatedAt   time.Time `json:"created_at" firestore:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at" firestore:"updated_at"`
+	ArcadeSlug          string    `json:"arcade_slug" firestore:"arcade_slug"`
+	UserSub             string    `json:"user_sub" firestore:"user_sub"`
+	DisplayName         string    `json:"display_name" firestore:"display_name"`
+	YouTubeRefreshToken string    `json:"-" firestore:"-"`
+	YouTubeAccessToken  string    `json:"-" firestore:"-"`
+	YouTubeTokenExpiry  time.Time `json:"-" firestore:"youtube_token_expiry"`
+	CreatedAt           time.Time `json:"created_at" firestore:"created_at"`
+	UpdatedAt           time.Time `json:"updated_at" firestore:"updated_at"`
 }
 
 // MemberStatus enumerates per-cab membership approval states.
@@ -338,6 +341,8 @@ type Store interface {
 	UpsertArcadeProfile(ctx context.Context, p ArcadeProfile) error
 	GetArcadeProfile(ctx context.Context, arcadeSlug, userSub string) (ArcadeProfile, error)
 	ListArcadeProfiles(ctx context.Context, arcadeSlug string) ([]ArcadeProfile, error)
+	UpdateArcadeProfileYouTubeTokens(ctx context.Context, arcadeSlug, userSub, accessToken, refreshToken string, expiry time.Time) error
+	ClearArcadeProfileYouTubeTokens(ctx context.Context, arcadeSlug, userSub string) error
 
 	// Users & sessions
 	UpsertUser(ctx context.Context, u User) error

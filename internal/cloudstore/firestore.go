@@ -54,6 +54,17 @@ type fsUserDoc struct {
 	UpdatedAt       time.Time `firestore:"updated_at"`
 }
 
+type fsArcadeProfileDoc struct {
+	ArcadeSlug             string    `firestore:"arcade_slug"`
+	UserSub                string    `firestore:"user_sub"`
+	DisplayName            string    `firestore:"display_name"`
+	YouTubeRefreshTokenEnc string    `firestore:"youtube_refresh_token_enc"`
+	YouTubeAccessTokenEnc  string    `firestore:"youtube_access_token_enc"`
+	YouTubeTokenExpiry     time.Time `firestore:"youtube_token_expiry"`
+	CreatedAt              time.Time `firestore:"created_at"`
+	UpdatedAt              time.Time `firestore:"updated_at"`
+}
+
 type fsSessionDoc struct {
 	UserSub   string    `firestore:"user_sub"`
 	ExpiresAt time.Time `firestore:"expires_at"`
@@ -936,7 +947,13 @@ func (s *FirestoreStore) UpsertArcadeProfile(ctx context.Context, p ArcadeProfil
 	}
 	p.CreatedAt = p.CreatedAt.UTC()
 	p.UpdatedAt = now
-	_, err := s.client.Collection("arcades").Doc(p.ArcadeSlug).Collection("profiles").Doc(p.UserSub).Set(ctx, p)
+	_, err := s.client.Collection("arcades").Doc(p.ArcadeSlug).Collection("profiles").Doc(p.UserSub).Set(ctx, map[string]any{
+		"arcade_slug":  p.ArcadeSlug,
+		"user_sub":     p.UserSub,
+		"display_name": p.DisplayName,
+		"created_at":   p.CreatedAt,
+		"updated_at":   p.UpdatedAt,
+	}, firestore.MergeAll)
 	return err
 }
 
@@ -953,19 +970,92 @@ func (s *FirestoreStore) GetArcadeProfile(ctx context.Context, arcadeSlug, userS
 	if err != nil {
 		return ArcadeProfile{}, err
 	}
-	var p ArcadeProfile
-	if err := snap.DataTo(&p); err != nil {
+	var doc fsArcadeProfileDoc
+	if err := snap.DataTo(&doc); err != nil {
 		return ArcadeProfile{}, err
 	}
-	p.ArcadeSlug = arcadeSlug
-	p.UserSub = userSub
-	if !p.CreatedAt.IsZero() {
-		p.CreatedAt = p.CreatedAt.UTC()
+	refresh, err := s.box.Decrypt(doc.YouTubeRefreshTokenEnc)
+	if err != nil {
+		return ArcadeProfile{}, fmt.Errorf("decrypt arcade youtube refresh token: %w", err)
 	}
-	if !p.UpdatedAt.IsZero() {
-		p.UpdatedAt = p.UpdatedAt.UTC()
+	access, err := s.box.Decrypt(doc.YouTubeAccessTokenEnc)
+	if err != nil {
+		return ArcadeProfile{}, fmt.Errorf("decrypt arcade youtube access token: %w", err)
+	}
+	p := ArcadeProfile{
+		ArcadeSlug:          arcadeSlug,
+		UserSub:             userSub,
+		DisplayName:         doc.DisplayName,
+		YouTubeRefreshToken: refresh,
+		YouTubeAccessToken:  access,
+	}
+	if !doc.YouTubeTokenExpiry.IsZero() {
+		p.YouTubeTokenExpiry = doc.YouTubeTokenExpiry.UTC()
+	}
+	if !doc.CreatedAt.IsZero() {
+		p.CreatedAt = doc.CreatedAt.UTC()
+	}
+	if !doc.UpdatedAt.IsZero() {
+		p.UpdatedAt = doc.UpdatedAt.UTC()
 	}
 	return p, nil
+}
+
+func (s *FirestoreStore) UpdateArcadeProfileYouTubeTokens(ctx context.Context, arcadeSlug, userSub, accessToken, refreshToken string, expiry time.Time) error {
+	arcadeSlug = strings.ToLower(strings.TrimSpace(arcadeSlug))
+	userSub = strings.TrimSpace(userSub)
+	if arcadeSlug == "" || userSub == "" {
+		return errors.New("arcade_slug and user_sub are required")
+	}
+	now := time.Now().UTC()
+	created := now
+	existing, err := s.GetArcadeProfile(ctx, arcadeSlug, userSub)
+	if err == nil {
+		if !existing.CreatedAt.IsZero() {
+			created = existing.CreatedAt
+		}
+		if refreshToken == "" {
+			refreshToken = existing.YouTubeRefreshToken
+		}
+	} else if !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	refreshEnc, err := s.box.Encrypt(refreshToken)
+	if err != nil {
+		return err
+	}
+	accessEnc, err := s.box.Encrypt(accessToken)
+	if err != nil {
+		return err
+	}
+	_, err = s.client.Collection("arcades").Doc(arcadeSlug).Collection("profiles").Doc(userSub).Set(ctx, map[string]any{
+		"arcade_slug":               arcadeSlug,
+		"user_sub":                  userSub,
+		"youtube_refresh_token_enc": refreshEnc,
+		"youtube_access_token_enc":  accessEnc,
+		"youtube_token_expiry":      expiry.UTC(),
+		"created_at":                created.UTC(),
+		"updated_at":                now,
+	}, firestore.MergeAll)
+	return err
+}
+
+func (s *FirestoreStore) ClearArcadeProfileYouTubeTokens(ctx context.Context, arcadeSlug, userSub string) error {
+	arcadeSlug = strings.ToLower(strings.TrimSpace(arcadeSlug))
+	userSub = strings.TrimSpace(userSub)
+	if arcadeSlug == "" || userSub == "" {
+		return ErrNotFound
+	}
+	_, err := s.client.Collection("arcades").Doc(arcadeSlug).Collection("profiles").Doc(userSub).Update(ctx, []firestore.Update{
+		{Path: "youtube_refresh_token_enc", Value: ""},
+		{Path: "youtube_access_token_enc", Value: ""},
+		{Path: "youtube_token_expiry", Value: time.Time{}},
+		{Path: "updated_at", Value: time.Now().UTC()},
+	})
+	if isNotFoundErr(err) {
+		return ErrNotFound
+	}
+	return err
 }
 
 func (s *FirestoreStore) ListArcadeProfiles(ctx context.Context, arcadeSlug string) ([]ArcadeProfile, error) {

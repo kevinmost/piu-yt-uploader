@@ -21,8 +21,9 @@ const (
 	googleUserInfoURL = "https://openidconnect.googleapis.com/v1/userinfo"
 
 	// Minimal scope sets: opaque identity only (zero PII) and optional youtube.upload (single sensitive scope).
-	ScopeSignIn        = "openid"
-	ScopeYouTubeUpload = "openid https://www.googleapis.com/auth/youtube.upload"
+	ScopeSignIn            = "openid"
+	ScopeYouTubeUpload     = "openid https://www.googleapis.com/auth/youtube.upload"
+	ScopeYouTubeUploadOnly = "https://www.googleapis.com/auth/youtube.upload"
 )
 
 // ErrReauthRequired indicates the user's OAuth grant is missing or revoked and they must sign in again.
@@ -215,6 +216,38 @@ func (g *GoogleClient) ValidAccessToken(ctx context.Context, st cloudstore.Store
 	expiry := time.Now().UTC().Add(time.Duration(tr.ExpiresIn) * time.Second)
 	if err := st.UpdateUserTokens(ctx, userSub, tr.AccessToken, tr.RefreshToken, expiry); err != nil {
 		return "", fmt.Errorf("persist refreshed token: %w", err)
+	}
+	return tr.AccessToken, nil
+}
+
+// ValidArcadeYouTubeAccessToken returns a valid short-lived Google access token for the
+// YouTube account connected specifically to (arcadeSlug, userSub).
+func (g *GoogleClient) ValidArcadeYouTubeAccessToken(ctx context.Context, st cloudstore.Store, arcadeSlug, userSub string) (string, error) {
+	p, err := st.GetArcadeProfile(ctx, arcadeSlug, userSub)
+	if errors.Is(err, cloudstore.ErrNotFound) {
+		return "", ErrReauthRequired
+	}
+	if err != nil {
+		return "", err
+	}
+	if p.YouTubeAccessToken != "" && time.Now().UTC().Add(2*time.Minute).Before(p.YouTubeTokenExpiry) {
+		return p.YouTubeAccessToken, nil
+	}
+	if p.YouTubeRefreshToken == "" {
+		return "", ErrReauthRequired
+	}
+
+	tr, err := g.Refresh(ctx, p.YouTubeRefreshToken)
+	if err != nil {
+		if errors.Is(err, ErrReauthRequired) {
+			_ = st.ClearArcadeProfileYouTubeTokens(ctx, arcadeSlug, userSub)
+		}
+		return "", err
+	}
+
+	expiry := time.Now().UTC().Add(time.Duration(tr.ExpiresIn) * time.Second)
+	if err := st.UpdateArcadeProfileYouTubeTokens(ctx, arcadeSlug, userSub, tr.AccessToken, tr.RefreshToken, expiry); err != nil {
+		return "", fmt.Errorf("persist refreshed arcade youtube token: %w", err)
 	}
 	return tr.AccessToken, nil
 }

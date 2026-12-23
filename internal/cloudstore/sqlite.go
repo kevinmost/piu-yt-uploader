@@ -80,7 +80,10 @@ CREATE TABLE IF NOT EXISTS arcades (
 CREATE TABLE IF NOT EXISTS arcade_profiles (
 	arcade_slug TEXT NOT NULL,
 	user_sub TEXT NOT NULL,
-	display_name TEXT NOT NULL,
+	display_name TEXT NOT NULL DEFAULT '',
+	youtube_refresh_token_enc TEXT NOT NULL DEFAULT '',
+	youtube_access_token_enc TEXT NOT NULL DEFAULT '',
+	youtube_token_expiry INTEGER NOT NULL DEFAULT 0,
 	created_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL,
 	PRIMARY KEY (arcade_slug, user_sub)
@@ -206,8 +209,20 @@ CREATE TABLE IF NOT EXISTS commands (
 );
 CREATE INDEX IF NOT EXISTS idx_commands_cab_status ON commands(cab_id, status, created_at ASC);
 `
-	_, err := s.db.Exec(schema)
-	return err
+	if _, err := s.db.Exec(schema); err != nil {
+		return err
+	}
+	alters := []string{
+		`ALTER TABLE arcade_profiles ADD COLUMN youtube_refresh_token_enc TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE arcade_profiles ADD COLUMN youtube_access_token_enc TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE arcade_profiles ADD COLUMN youtube_token_expiry INTEGER NOT NULL DEFAULT 0`,
+	}
+	for _, stmt := range alters {
+		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
+			return err
+		}
+	}
+	return nil
 }
 
 func isSQLiteUniqueErr(err error) bool {
@@ -907,22 +922,89 @@ func (s *SQLiteStore) GetArcadeProfile(ctx context.Context, arcadeSlug, userSub 
 		return ArcadeProfile{}, ErrNotFound
 	}
 	var (
-		p                ArcadeProfile
-		created, updated int64
+		p                      ArcadeProfile
+		refreshEnc, accessEnc  string
+		ytExpiry               int64
+		created, updated       int64
 	)
 	err := s.db.QueryRowContext(ctx, `
-SELECT arcade_slug, user_sub, display_name, created_at, updated_at
+SELECT arcade_slug, user_sub, display_name, youtube_refresh_token_enc, youtube_access_token_enc, youtube_token_expiry, created_at, updated_at
 FROM arcade_profiles WHERE arcade_slug = ? AND user_sub = ?`, arcadeSlug, userSub).
-		Scan(&p.ArcadeSlug, &p.UserSub, &p.DisplayName, &created, &updated)
+		Scan(&p.ArcadeSlug, &p.UserSub, &p.DisplayName, &refreshEnc, &accessEnc, &ytExpiry, &created, &updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ArcadeProfile{}, ErrNotFound
 	}
 	if err != nil {
 		return ArcadeProfile{}, err
 	}
+	if p.YouTubeRefreshToken, err = s.box.Decrypt(refreshEnc); err != nil {
+		return ArcadeProfile{}, fmt.Errorf("decrypt arcade youtube refresh token: %w", err)
+	}
+	if p.YouTubeAccessToken, err = s.box.Decrypt(accessEnc); err != nil {
+		return ArcadeProfile{}, fmt.Errorf("decrypt arcade youtube access token: %w", err)
+	}
+	p.YouTubeTokenExpiry = fromUnixNano(ytExpiry)
 	p.CreatedAt = fromUnixNano(created)
 	p.UpdatedAt = fromUnixNano(updated)
 	return p, nil
+}
+
+func (s *SQLiteStore) UpdateArcadeProfileYouTubeTokens(ctx context.Context, arcadeSlug, userSub, accessToken, refreshToken string, expiry time.Time) error {
+	arcadeSlug = strings.ToLower(strings.TrimSpace(arcadeSlug))
+	userSub = strings.TrimSpace(userSub)
+	if arcadeSlug == "" || userSub == "" {
+		return errors.New("arcade_slug and user_sub are required")
+	}
+	existing, err := s.GetArcadeProfile(ctx, arcadeSlug, userSub)
+	if err == nil {
+		if refreshToken == "" {
+			refreshToken = existing.YouTubeRefreshToken
+		}
+	} else if !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	refreshEnc, err := s.box.Encrypt(refreshToken)
+	if err != nil {
+		return err
+	}
+	accessEnc, err := s.box.Encrypt(accessToken)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	_, err = s.db.ExecContext(ctx, `
+INSERT INTO arcade_profiles (arcade_slug, user_sub, display_name, youtube_refresh_token_enc, youtube_access_token_enc, youtube_token_expiry, created_at, updated_at)
+VALUES (?, ?, '', ?, ?, ?, ?, ?)
+ON CONFLICT(arcade_slug, user_sub) DO UPDATE SET
+	youtube_refresh_token_enc=excluded.youtube_refresh_token_enc,
+	youtube_access_token_enc=excluded.youtube_access_token_enc,
+	youtube_token_expiry=excluded.youtube_token_expiry,
+	updated_at=excluded.updated_at`,
+		arcadeSlug, userSub, refreshEnc, accessEnc, unixNanoOrZero(expiry), unixNanoOrZero(now), unixNanoOrZero(now))
+	return err
+}
+
+func (s *SQLiteStore) ClearArcadeProfileYouTubeTokens(ctx context.Context, arcadeSlug, userSub string) error {
+	arcadeSlug = strings.ToLower(strings.TrimSpace(arcadeSlug))
+	userSub = strings.TrimSpace(userSub)
+	if arcadeSlug == "" || userSub == "" {
+		return ErrNotFound
+	}
+	res, err := s.db.ExecContext(ctx, `
+UPDATE arcade_profiles SET youtube_refresh_token_enc='', youtube_access_token_enc='', youtube_token_expiry=0, updated_at=?
+WHERE arcade_slug = ? AND user_sub = ?`,
+		unixNanoOrZero(time.Now().UTC()), arcadeSlug, userSub)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (s *SQLiteStore) ListArcadeProfiles(ctx context.Context, arcadeSlug string) ([]ArcadeProfile, error) {
