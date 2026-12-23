@@ -9,6 +9,7 @@ import {
   formatSpanDuration,
 } from "../lib/hub";
 import type { CabView, ClipItem, CommandStatus, DVRChunkItem, JobItem } from "../types";
+import { ClipPlayer } from "./ClipPlayer";
 import { DvrTimeline, type SplitBannerStatus } from "./DvrTimeline";
 
 export interface PlayerViewProps {
@@ -891,15 +892,7 @@ export function PlayerView({
                     className="overflow-hidden rounded-2xl border border-border bg-surface shadow-lg shadow-black/20"
                   >
                     {clip.status === "ready" && clip.video_url ? (
-                      <div className="aspect-video w-full bg-black">
-                        <video
-                          controls
-                          playsInline
-                          preload="metadata"
-                          src={clip.video_url}
-                          className="h-full w-full bg-black object-contain"
-                        />
-                      </div>
+                      <ClipPlayer src={clip.video_url} title={clip.title || "Clip preview"} />
                     ) : null}
 
                     <div className="space-y-3 p-4">
