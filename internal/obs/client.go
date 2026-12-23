@@ -867,7 +867,7 @@ func (c *Client) GetInputList(ctx context.Context) ([]string, error) {
 	return out, nil
 }
 
-// GetSourceScreenshot captures a JPEG snapshot directly from the named OBS source
+// GetSourceScreenshot captures a lossless PNG snapshot directly from the named OBS source
 // (independent of stream layout, overlays, or canvas scaling).
 func (c *Client) GetSourceScreenshot(ctx context.Context, sourceName string, width, height int) ([]byte, error) {
 	name := strings.TrimSpace(sourceName)
@@ -875,9 +875,8 @@ func (c *Client) GetSourceScreenshot(ctx context.Context, sourceName string, wid
 		return nil, errors.New("OBS source name is required")
 	}
 	reqData := map[string]any{
-		"sourceName":              name,
-		"imageFormat":             "jpeg",
-		"imageCompressionQuality": 85,
+		"sourceName":  name,
+		"imageFormat": "png",
 	}
 	if width > 0 {
 		reqData["imageWidth"] = width

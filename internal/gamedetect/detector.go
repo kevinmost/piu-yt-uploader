@@ -61,7 +61,7 @@ type Detector interface {
 }
 
 var (
-	gameTagRe = regexp.MustCompile(`(?i)([A-Z0-9][A-Z0-9_.-]{0,15})\s*#\s*(\d{3,5})`)
+	gameTagRe = regexp.MustCompile(`(?i)([A-Z0-9][A-Z0-9_.-]{0,15})\s*#\s*([0-9OILSBZ]{3,5})`)
 
 	registeredDetectors = map[string]Detector{
 		GamePIUPhoenix2: piuPhoenix2Detector{},
@@ -97,7 +97,8 @@ func ForGame(gameType string) (Detector, bool) {
 }
 
 // ExtractGameTag finds and normalizes the first AMPass-style tag (NAME#NNNN) in OCR text.
-// Returns "" if no tag with a numeric discriminator is present.
+// Common OCR lookalikes in the numeric discriminator (O->0, I/l->1, Z->2, S->5, B->8)
+// are corrected. Returns "" if no tag with a valid numeric discriminator is present.
 func ExtractGameTag(raw string) string {
 	cleaned := strings.TrimSpace(raw)
 	if cleaned == "" {
@@ -107,7 +108,38 @@ func ExtractGameTag(raw string) string {
 	if len(m) != 3 {
 		return ""
 	}
-	return strings.ToUpper(m[1]) + "#" + m[2]
+	digits := normalizeOCRDigits(m[2])
+	if digits == "" {
+		return ""
+	}
+	return strings.ToUpper(m[1]) + "#" + digits
+}
+
+func normalizeOCRDigits(s string) string {
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch r {
+		case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+			b.WriteRune(r)
+		case 'O', 'o':
+			b.WriteByte('0')
+		case 'I', 'i', 'l':
+			b.WriteByte('1')
+		case 'Z', 'z':
+			b.WriteByte('2')
+		case 'S', 's':
+			b.WriteByte('5')
+		case 'B', 'b':
+			b.WriteByte('8')
+		default:
+			return ""
+		}
+	}
+	return b.String()
 }
 
 // NormalizeGameTag trims and normalizes an admin-configured game tag.

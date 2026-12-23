@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	_ "image/jpeg"
+	_ "image/png"
 	"image"
 	"io"
 	"log/slog"
@@ -109,6 +110,7 @@ type Daemon struct {
 	gameType           string
 	obsCaptureSource   string
 	lastAnnotationSync time.Time
+	annotationsDirty   bool
 	lastSplitAt        time.Time
 	wasRecording       bool
 	updating           bool
@@ -302,10 +304,26 @@ func (d *Daemon) gameDetectionLoop(ctx context.Context) {
 	}
 }
 
+func (d *Daemon) flushAnnotationsIfDue(now time.Time) {
+	d.mu.Lock()
+	shouldSync := d.annotationsDirty && (d.lastAnnotationSync.IsZero() || now.Sub(d.lastAnnotationSync) >= gameDetectSyncCooldown)
+	if shouldSync {
+		d.annotationsDirty = false
+		d.lastAnnotationSync = now
+	}
+	d.mu.Unlock()
+	if shouldSync {
+		d.NotifyDVRChanged()
+	}
+}
+
 func (d *Daemon) sampleGameDetection(ctx context.Context) {
 	if d.obs == nil || d.ocr == nil || d.annotations == nil {
 		return
 	}
+	now := time.Now().UTC()
+	defer func() { d.flushAnnotationsIfDue(now) }()
+
 	obsSt := d.obs.Status()
 	if !obsSt.Connected || !obsSt.RecordingActive {
 		return
@@ -327,17 +345,11 @@ func (d *Daemon) sampleGameDetection(ctx context.Context) {
 	if len(res.Tags) == 0 {
 		return
 	}
-	now := time.Now().UTC()
+	now = time.Now().UTC()
 	if d.annotations.Record(now, res.Tags) {
 		d.mu.Lock()
-		shouldSync := d.lastAnnotationSync.IsZero() || now.Sub(d.lastAnnotationSync) >= gameDetectSyncCooldown
-		if shouldSync {
-			d.lastAnnotationSync = now
-		}
+		d.annotationsDirty = true
 		d.mu.Unlock()
-		if shouldSync {
-			d.NotifyDVRChanged()
-		}
 	}
 }
 
@@ -352,11 +364,11 @@ func (d *Daemon) captureAndDetect(ctx context.Context, gameType, sourceName stri
 	}
 	shotCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	jpegBytes, err := capturer.GetSourceScreenshot(shotCtx, sourceName, 1280, 720)
+	imgBytes, err := capturer.GetSourceScreenshot(shotCtx, sourceName, 1920, 1080)
 	if err != nil {
 		return gamedetect.DetectionResult{}, err
 	}
-	img, _, err := image.Decode(bytes.NewReader(jpegBytes))
+	img, _, err := image.Decode(bytes.NewReader(imgBytes))
 	if err != nil {
 		return gamedetect.DetectionResult{}, fmt.Errorf("decode OBS screenshot: %w", err)
 	}

@@ -3,6 +3,7 @@ package gamedetect
 import (
 	"context"
 	"image"
+	"image/color"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -16,6 +17,20 @@ type mockOCR struct {
 
 func (m mockOCR) RecognizeBatch(_ context.Context, _ map[string]image.Image) (map[string]string, error) {
 	return m.texts, nil
+}
+
+func fillRect(img *image.RGBA, x0, y0, x1, y1 int, c color.RGBA) {
+	for y := y0; y < y1; y++ {
+		for x := x0; x < x1; x++ {
+			img.SetRGBA(x, y, c)
+		}
+	}
+}
+
+func fillSpec(img *image.RGBA, spec RegionSpec, c color.RGBA) {
+	b := img.Bounds()
+	w, h := float64(b.Dx()), float64(b.Dy())
+	fillRect(img, int(spec.X*w), int(spec.Y*h), int((spec.X+spec.W)*w), int((spec.Y+spec.H)*h), c)
 }
 
 func TestPIUPhoenix2DetectAndRivalFiltering(t *testing.T) {
@@ -78,6 +93,83 @@ func TestPIUPhoenix2DetectAndRivalFiltering(t *testing.T) {
 	}
 	if len(res3.Tags) != 0 {
 		t.Fatalf("expected no tags for guest text, got %v", res3.Tags)
+	}
+}
+
+func TestPIUPhoenix2VisualRivalFallback(t *testing.T) {
+	det, ok := ForGame(GamePIUPhoenix2)
+	if !ok {
+		t.Fatal("expected piu_phoenix_2 detector to be registered")
+	}
+
+	// Paint a realistic 1280x720 frame: P1 has gold banner + white tag + red hearts;
+	// P2 has pure black banner + white tag + empty black hearts (no red).
+	frame := image.NewRGBA(image.Rect(0, 0, 1280, 720))
+	fillSpec(frame, piuPhoenix2Regions.P1Banner, color.RGBA{220, 185, 60, 255})
+	fillSpec(frame, piuPhoenix2Regions.P1Tag, color.RGBA{245, 245, 245, 255})
+	fillSpec(frame, piuPhoenix2Regions.P1Hearts, color.RGBA{20, 20, 20, 255})
+	fillRect(frame, 525, 37, 576, 49, color.RGBA{220, 25, 25, 255})
+
+	fillSpec(frame, piuPhoenix2Regions.P2Banner, color.RGBA{5, 5, 5, 255})
+	fillSpec(frame, piuPhoenix2Regions.P2Tag, color.RGBA{245, 245, 245, 255})
+	fillSpec(frame, piuPhoenix2Regions.P2Hearts, color.RGBA{5, 5, 5, 255})
+
+	// OCR completely missed "RIVAL" on P2 banner.
+	res, err := det.Detect(context.Background(), frame, mockOCR{texts: map[string]string{
+		"p1_banner": "[LEGACY] EXPERT LV.5",
+		"p1_tag":    "OCTANE #S357",
+		"p2_banner": "",
+		"p2_tag":    "CHARURUN #2868",
+	}}, true)
+	if err != nil {
+		t.Fatalf("Detect: %v", err)
+	}
+	if !slices.Equal(res.Tags, []string{"OCTANE#5357"}) {
+		t.Fatalf("Tags = %v, want [OCTANE#5357]", res.Tags)
+	}
+	if !slices.Equal(res.IgnoredRivals, []string{"CHARURUN#2868"}) {
+		t.Fatalf("IgnoredRivals = %v, want [CHARURUN#2868]", res.IgnoredRivals)
+	}
+	var sawVisualNote bool
+	for _, r := range res.Regions {
+		if r.Key == "p2_banner" && strings.Contains(r.OCRText, "[visual: RIVAL]") {
+			sawVisualNote = true
+		}
+	}
+	if !sawVisualNote {
+		t.Fatalf("expected p2_banner debug note to mention [visual: RIVAL], got %+v", res.Regions)
+	}
+}
+
+func TestExtractGameTagLookalikesAndFuzzyRival(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"OCTANE #S357", "OCTANE#5357"},
+		{"NAXY #75lO", "NAXY#7510"},
+		{"CHARURUN #2B68", "CHARURUN#2868"},
+		{"PLAYER #IZOB", "PLAYER#1208"},
+		{"FREE PLAY", ""},
+		{"FOO #12X4", ""},
+	}
+	for _, tc := range cases {
+		if got := ExtractGameTag(tc.raw); got != tc.want {
+			t.Errorf("ExtractGameTag(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	rivals := []string{"RIVAL", "rival", "R1VAL", "RIUAL", "RNAL", "RIVAI", "RIVA1"}
+	for _, s := range rivals {
+		if !isRivalBannerText(s) {
+			t.Errorf("isRivalBannerText(%q) = false, want true", s)
+		}
+	}
+	notRivals := []string{"", "EXPERT", "LEGACY", "ADVANCED", "[LEGACY] EXPERT LV.5"}
+	for _, s := range notRivals {
+		if isRivalBannerText(s) {
+			t.Errorf("isRivalBannerText(%q) = true, want false", s)
+		}
 	}
 }
 
