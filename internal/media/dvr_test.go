@@ -137,17 +137,19 @@ func TestListChunksSkipsActiveAndSortsOldestFirst(t *testing.T) {
 	dir := t.TempDir()
 	chunk1 := filepath.Join(dir, "chunk1.mkv")
 	chunk2 := filepath.Join(dir, "chunk2.mp4")
+	stale := filepath.Join(dir, "stale.mp4")
 	active := filepath.Join(dir, "active.mkv")
 	hidden := filepath.Join(dir, ".hidden.mkv")
 	note := filepath.Join(dir, "notes.txt")
 	empty := filepath.Join(dir, "empty.mkv")
 
-	for _, f := range []string{chunk1, chunk2, active, hidden, note} {
+	for _, f := range []string{chunk1, chunk2, stale, active, hidden, note} {
 		_ = os.WriteFile(f, []byte("data"), 0o644)
 	}
 	_ = os.WriteFile(empty, nil, 0o644)
 
 	now := time.Now()
+	_ = os.Chtimes(stale, now.Add(-8*time.Hour), now.Add(-8*time.Hour))
 	_ = os.Chtimes(chunk1, now.Add(-10*time.Minute), now.Add(-10*time.Minute))
 	_ = os.Chtimes(chunk2, now.Add(-5*time.Minute), now.Add(-5*time.Minute))
 	_ = os.Chtimes(active, now.Add(-1*time.Minute), now.Add(-1*time.Minute))

@@ -15,8 +15,8 @@ import (
 const (
 	// SpriteTileWidth is the pixel width of each storyboard thumbnail tile.
 	SpriteTileWidth = 240
-	// SpriteTileHeight is the pixel height of each storyboard thumbnail tile.
-	SpriteTileHeight = 135
+	// SpriteTileHeight is the pixel height of each storyboard thumbnail tile (even for yuv420p).
+	SpriteTileHeight = 136
 	// SpriteCols is the fixed number of thumbnail columns per sprite sheet.
 	SpriteCols = 10
 	// SpriteIntervalSec is the sampling interval in seconds between consecutive tiles.
@@ -101,13 +101,7 @@ func (m *DVRManager) EnsureStoryboard(ctx context.Context, chunk DVRChunk) (Stor
 	tmpPath := cachePath + ".tmp.jpg"
 	_ = os.Remove(tmpPath)
 
-	vf := fmt.Sprintf(
-		"fps=1/%d,scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:black,tile=%dx%d",
-		SpriteIntervalSec,
-		SpriteTileWidth, SpriteTileHeight,
-		SpriteTileWidth, SpriteTileHeight,
-		cols, rows,
-	)
+	vf := buildStoryboardFilter(cols, rows)
 
 	attempts := [][]string{
 		{"-y", "-hide_banner", "-loglevel", "error", "-skip_frame", "nokey", "-i", chunk.Path, "-vf", vf, "-frames:v", "1", "-q:v", "7", tmpPath},
@@ -137,4 +131,14 @@ func (m *DVRManager) EnsureStoryboard(ctx context.Context, chunk DVRChunk) (Stor
 
 	_ = os.Remove(tmpPath)
 	return StoryboardResult{}, lastErr
+}
+
+func buildStoryboardFilter(cols, rows int) string {
+	return fmt.Sprintf(
+		"fps=1/%d,scale=w=%d:h=%d:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1,pad=w=%d:h=%d:x=(ow-iw)/2:y=(oh-ih)/2:color=black,tile=%dx%d",
+		SpriteIntervalSec,
+		SpriteTileWidth, SpriteTileHeight,
+		SpriteTileWidth, SpriteTileHeight,
+		cols, rows,
+	)
 }

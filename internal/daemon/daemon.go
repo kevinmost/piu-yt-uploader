@@ -27,6 +27,7 @@ const (
 	defaultDVRChunkInterval    = 5 * time.Minute
 	defaultCachePruneInterval  = 6 * time.Hour
 	defaultClipCacheMaxAge     = 26 * time.Hour
+	spriteFailureCooldown      = 10 * time.Minute
 	progressReportInterval     = 1500 * time.Millisecond
 	multipartPartMaxAttempts   = 3
 	splitUnsupportedErrMsg     = "OBS Automatic File Splitting is not enabled (Settings → Output → Advanced → Recording → MKV + Automatic File Splitting)"
@@ -81,6 +82,7 @@ type Daemon struct {
 
 	mu                sync.Mutex
 	spriteCache       map[string]uploadedSprite
+	spriteFailUntil   map[string]time.Time
 	activeClips       map[string]struct{}
 	activeJobs        map[string]struct{}
 	activeCmds        map[string]struct{}
@@ -143,6 +145,7 @@ func New(cfg Config, obsCtrl OBSController, dvr *media.DVRManager, uploader *you
 		logger:                logger,
 		multipartRetryBackoff: time.Second,
 		spriteCache:           make(map[string]uploadedSprite),
+		spriteFailUntil:       make(map[string]time.Time),
 		activeClips:           make(map[string]struct{}),
 		activeJobs:            make(map[string]struct{}),
 		activeCmds:            make(map[string]struct{}),
@@ -389,13 +392,20 @@ func (d *Daemon) SyncDVR(ctx context.Context) {
 
 		d.mu.Lock()
 		sp, cached := d.spriteCache[chunk.ID]
+		failUntil := d.spriteFailUntil[chunk.ID]
 		d.mu.Unlock()
 
-		if !cached {
+		if !cached && (failUntil.IsZero() || !time.Now().Before(failUntil)) {
 			sb, sbErr := d.dvr.EnsureStoryboard(ctx, chunk)
 			if sbErr != nil {
-				d.logger.Warn("Failed to generate chunk storyboard", "chunk_id", chunk.ID, "file", chunk.Filename, "err", sbErr)
+				d.mu.Lock()
+				d.spriteFailUntil[chunk.ID] = time.Now().Add(spriteFailureCooldown)
+				d.mu.Unlock()
+				d.logger.Warn("Failed to generate chunk storyboard", "chunk_id", chunk.ID, "file", chunk.Filename, "retry_in", spriteFailureCooldown.String(), "err", sbErr)
 			} else {
+				d.mu.Lock()
+				delete(d.spriteFailUntil, chunk.ID)
+				d.mu.Unlock()
 				blobKey, upErr := d.uploadChunkSprite(ctx, chunk.ID, sb.Path)
 				if upErr != nil {
 					d.logger.Warn("Failed to upload chunk storyboard", "chunk_id", chunk.ID, "file", chunk.Filename, "err", upErr)
@@ -442,6 +452,11 @@ func (d *Daemon) SyncDVR(ctx context.Context) {
 	for id := range d.spriteCache {
 		if _, ok := present[id]; !ok {
 			delete(d.spriteCache, id)
+		}
+	}
+	for id := range d.spriteFailUntil {
+		if _, ok := present[id]; !ok {
+			delete(d.spriteFailUntil, id)
 		}
 	}
 	d.mu.Unlock()

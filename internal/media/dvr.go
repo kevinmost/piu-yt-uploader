@@ -166,6 +166,10 @@ func (m *DVRManager) ListChunks(ctx context.Context, activePath string) ([]DVRCh
 	}
 
 	activeKey := normalizeTrackKey(activePath)
+	var cutoff time.Time
+	if m.retention > 0 {
+		cutoff = time.Now().Add(-m.retention)
+	}
 	chunks := make([]DVRChunk, 0, len(entries))
 	for _, entry := range entries {
 		if entry.IsDir() {
@@ -177,6 +181,9 @@ func (m *DVRManager) ListChunks(ctx context.Context, activePath string) ([]DVRCh
 		}
 		info, err := entry.Info()
 		if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
+			continue
+		}
+		if !cutoff.IsZero() && info.ModTime().Before(cutoff) {
 			continue
 		}
 		fullPath := filepath.Join(dir, name)
