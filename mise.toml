@@ -121,9 +121,23 @@ run = "fnox exec -- bash deploy/store-cloudflare-token.sh"
 description = "Create or update the Cloudflare _dmarc TXT record (pass -- --policy reject to reject spoofed mail)"
 run = "fnox exec -- bash deploy/cf-dmarc.sh apply"
 
-[tasks.doctor]
-description = "Check live domain security posture (DMARC, HSTS, /.well-known/security.txt) using fnox config"
-run = "fnox exec -- bash deploy/cf-dmarc.sh check"
+[doctor.checks.dmarc]
+description = "DMARC TXT record enforces quarantine or reject"
+run = "fnox exec -- bash deploy/cf-dmarc.sh check-dmarc"
+hint = "Run `mise run cf:dmarc` (sets p=quarantine) or `mise run cf:dmarc -- --policy reject`."
+timeout = "15s"
+
+[doctor.checks.hsts]
+description = "Live HUB_BASE_URL sends Strict-Transport-Security (HSTS)"
+run = "fnox exec -- bash deploy/cf-dmarc.sh check-hsts"
+hint = "Deploy the latest server and confirm HUB_BASE_URL uses https://."
+timeout = "15s"
+
+[doctor.checks.security-txt]
+description = "Live HUB_BASE_URL serves /.well-known/security.txt (HTTP 200)"
+run = "fnox exec -- bash deploy/cf-dmarc.sh check-security-txt"
+hint = "Deploy the latest server so /.well-known/security.txt returns HTTP 200."
+timeout = "15s"
 
 [tasks."fnox:store-r2-credentials"]
 description = "Guided setup to store Cloudflare R2 preview storage credentials in fnox.toml"

@@ -156,6 +156,29 @@ if [ "${MODE}" = "check" ]; then
   exit 0
 fi
 
+if [ "${MODE}" = "check-dmarc" ]; then
+  DMARC_VAL="$(lookup_dmarc_txt)"
+  [ -n "${DMARC_VAL}" ] && printf '%s' "${DMARC_VAL}" | grep -Eiq 'p=(quarantine|reject)'
+  exit $?
+fi
+
+if [ "${MODE}" = "check-hsts" ]; then
+  BASE_TRIMMED="${HUB_BASE_URL%/}"
+  if [[ "${BASE_TRIMMED}" != https://* ]]; then
+    exit 0
+  fi
+  HSTS="$(curl -fsSI --max-time 8 "${BASE_TRIMMED}/" 2>/dev/null | tr -d '\r' | grep -i '^strict-transport-security:' | head -n 1 || true)"
+  [ -n "${HSTS}" ]
+  exit $?
+fi
+
+if [ "${MODE}" = "check-security-txt" ]; then
+  BASE_TRIMMED="${HUB_BASE_URL%/}"
+  SEC_CODE="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 "${BASE_TRIMMED}/.well-known/security.txt" 2>/dev/null || echo "000")"
+  [ "${SEC_CODE}" = "200" ]
+  exit $?
+fi
+
 if [ "${MODE}" != "apply" ]; then
   echo "ERROR: Unknown mode '${MODE}' (expected check or apply)." >&2
   exit 1
