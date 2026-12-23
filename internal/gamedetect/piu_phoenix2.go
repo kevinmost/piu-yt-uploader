@@ -43,9 +43,9 @@ var piuPhoenix2Regions = struct {
 	ResultMarker: RegionSpec{Key: "result_marker", Label: "Result Marker (MAX COMBO)", X: 0.415, Y: 0.648, W: 0.170, H: 0.068},
 	SongTitle:    RegionSpec{Key: "song_title", Label: "Song Title", X: 0.150, Y: 0.148, W: 0.700, H: 0.062},
 	P1Chart:      RegionSpec{Key: "p1_chart", Label: "P1 Chart", X: 0.298, Y: 0.250, W: 0.086, H: 0.130},
-	P1Score:      RegionSpec{Key: "p1_score", Label: "P1 Score", X: 0.080, Y: 0.372, W: 0.210, H: 0.088},
+	P1Score:      RegionSpec{Key: "p1_score", Label: "P1 Score", X: 0.080, Y: 0.378, W: 0.210, H: 0.058},
 	P2Chart:      RegionSpec{Key: "p2_chart", Label: "P2 Chart", X: 0.616, Y: 0.250, W: 0.086, H: 0.130},
-	P2Score:      RegionSpec{Key: "p2_score", Label: "P2 Score", X: 0.710, Y: 0.372, W: 0.210, H: 0.088},
+	P2Score:      RegionSpec{Key: "p2_score", Label: "P2 Score", X: 0.710, Y: 0.378, W: 0.210, H: 0.058},
 }
 
 const (
@@ -53,7 +53,7 @@ const (
 	p2TagCodeKey = "p2_tag_code"
 )
 
-var chartLevelRe = regexp.MustCompile(`([0-9OILSBZ]{1,2})`)
+var chartLevelRe = regexp.MustCompile(`([0-9OILlZUSGBqg]{1,2})`)
 
 func (piuPhoenix2Detector) ID() string          { return GamePIUPhoenix2 }
 func (piuPhoenix2Detector) DisplayName() string { return "Pump It Up Phoenix 2" }
@@ -181,20 +181,24 @@ func (piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, ocr OC
 	if isStageResult {
 		res.IsStageResult = true
 		stageCrops := make(map[string]image.Image, 5)
-		addStageCrop := func(spec RegionSpec) {
+		addStageCrop := func(spec RegionSpec, isChart bool) {
 			c := cropNormalized(frame, spec)
 			rawCrops[spec.Key] = c
-			stageCrops[spec.Key] = preprocessWhiteTextForOCR(c)
+			ocrInput := c
+			if isChart {
+				ocrInput = isolateChartLevelCrop(c)
+			}
+			stageCrops[spec.Key] = preprocessWhiteTextForOCR(ocrInput)
 			stageDebugSpecs = append(stageDebugSpecs, spec)
 		}
-		addStageCrop(piuPhoenix2Regions.SongTitle)
+		addStageCrop(piuPhoenix2Regions.SongTitle, false)
 		if !p1Rival {
-			addStageCrop(piuPhoenix2Regions.P1Chart)
-			addStageCrop(piuPhoenix2Regions.P1Score)
+			addStageCrop(piuPhoenix2Regions.P1Chart, true)
+			addStageCrop(piuPhoenix2Regions.P1Score, false)
 		}
 		if !p2Rival {
-			addStageCrop(piuPhoenix2Regions.P2Chart)
-			addStageCrop(piuPhoenix2Regions.P2Score)
+			addStageCrop(piuPhoenix2Regions.P2Chart, true)
+			addStageCrop(piuPhoenix2Regions.P2Score, false)
 		}
 		stageTexts, err = ocr.RecognizeBatch(ctx, stageCrops)
 		if err != nil {
@@ -302,34 +306,51 @@ func cleanSongTitle(raw string) string {
 	return title
 }
 
-func parsePIUScore(raw string) int {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return 0
-	}
+// normalizePIUDigits maps OCR lookalikes from PIU's square display font into ASCII digits
+// (including open-top '4' -> 'U', 'G' -> '6', and 'q'/'g' -> '9').
+func normalizePIUDigits(s string) string {
 	var b strings.Builder
+	b.Grow(len(s))
 	for _, r := range s {
 		switch r {
 		case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
 			b.WriteRune(r)
 		case 'O', 'o':
 			b.WriteByte('0')
-		case 'I', 'i', 'l':
+		case 'I', 'i', 'l', 'L':
 			b.WriteByte('1')
 		case 'Z', 'z':
 			b.WriteByte('2')
+		case 'U', 'u':
+			b.WriteByte('4')
 		case 'S', 's':
 			b.WriteByte('5')
+		case 'G':
+			b.WriteByte('6')
 		case 'B', 'b':
 			b.WriteByte('8')
+		case 'q', 'g':
+			b.WriteByte('9')
 		}
 	}
-	digits := b.String()
+	return b.String()
+}
+
+func parsePIUScore(raw string) int {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0
+	}
+	// Strip anything after a newline or personal-best delta marker (+/-) so "+722,270" never leaks in.
+	if idx := strings.IndexAny(s, "\r\n+-"); idx >= 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	digits := normalizePIUDigits(s)
 	if digits == "" {
 		return 0
 	}
 	if len(digits) > 7 {
-		digits = digits[len(digits)-7:]
+		digits = digits[:7]
 	}
 	val, err := strconv.Atoi(digits)
 	if err != nil || val <= 0 || val > 1_000_000 {
@@ -338,7 +359,7 @@ func parsePIUScore(raw string) int {
 	return val
 }
 
-// parsePIUChart parses a PIU Phoenix 2 chart badge OCR string (e.g. "SINGLE 21", "DOUBLE 18", "CO-OP x2")
+// parsePIUChart parses a PIU Phoenix 2 chart badge OCR string (e.g. "SINGLE 21", "DOUBLE 18", "1U", "1 4")
 // into compact form ("S21", "D18", "CO-OP"). If the mode word is missed, it falls back to the badge hue
 // (red = S, green = D, yellow/amber = CO-OP).
 func parsePIUChart(raw string, badgeCrop image.Image) string {
@@ -354,14 +375,15 @@ func parsePIUChart(raw string, badgeCrop image.Image) string {
 	}
 
 	level := 0
-	// Strip mode words before scanning digits so stray characters like 'S'/'I' don't confuse level parsing.
+	// Strip mode words and whitespace so spaced digits like "1 4" parse cleanly as "14".
 	levelSrc := upper
 	for _, word := range []string{"SINGLE", "DOUBLE", "CO-OP", "COOP", "CO OP", "DBL", "SGL"} {
 		levelSrc = strings.ReplaceAll(levelSrc, word, " ")
 	}
+	levelSrc = strings.Join(strings.Fields(levelSrc), "")
 	for _, m := range chartLevelRe.FindAllString(levelSrc, -1) {
-		norm := normalizeOCRDigits(m)
-		if norm == "" {
+		norm := normalizePIUDigits(m)
+		if len(norm) == 0 || len(norm) != len(m) {
 			continue
 		}
 		if v, err := strconv.Atoi(norm); err == nil && v >= 1 && v <= 28 {
@@ -382,6 +404,76 @@ func parsePIUChart(raw string, badgeCrop image.Image) string {
 	return ""
 }
 
+func classifyBadgePixel(r8, g8, b8 int) (isRed, isGreen, isYellow bool) {
+	if r8 > 130 && g8 < 95 && b8 < 95 && r8-g8 > 50 {
+		return true, false, false
+	}
+	if g8 > 110 && r8 < 115 && b8 < 115 && g8-r8 > 28 && g8-b8 > 22 {
+		return false, true, false
+	}
+	if r8 > 155 && g8 > 135 && b8 < 85 {
+		return false, false, true
+	}
+	return false, false, false
+}
+
+// isolateChartLevelCrop locates the colored badge circle (red/green/yellow) and crops
+// strictly the bold inner level digits, avoiding the metallic rim and curved mode text.
+func isolateChartLevelCrop(badgeCrop image.Image) image.Image {
+	if badgeCrop == nil {
+		return nil
+	}
+	b := badgeCrop.Bounds()
+	w := b.Dx()
+	h := b.Dy()
+	if w < 16 || h < 16 {
+		return badgeCrop
+	}
+	bx0, by0 := w, h
+	bx1, by1 := -1, -1
+	count := 0
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			r, g, bl, _ := badgeCrop.At(b.Min.X+x, b.Min.Y+y).RGBA()
+			isR, isG, isY := classifyBadgePixel(int(r>>8), int(g>>8), int(bl>>8))
+			if isR || isG || isY {
+				count++
+				if x < bx0 {
+					bx0 = x
+				}
+				if x > bx1 {
+					bx1 = x
+				}
+				if y < by0 {
+					by0 = y
+				}
+				if y > by1 {
+					by1 = y
+				}
+			}
+		}
+	}
+	if count < 12 || bx1 <= bx0 || by1 <= by0 {
+		return badgeCrop
+	}
+	bw := float64(bx1 - bx0 + 1)
+	bh := float64(by1 - by0 + 1)
+	cx0 := max(0, bx0+int(bw*0.14))
+	cx1 := min(w, bx0+int(bw*0.88))
+	cy0 := max(0, by0+int(bh*0.30))
+	cy1 := min(h, by0+int(bh*0.82))
+	if cx1-cx0 < 12 || cy1-cy0 < 12 {
+		return badgeCrop
+	}
+	out := image.NewRGBA(image.Rect(0, 0, cx1-cx0, cy1-cy0))
+	for y := cy0; y < cy1; y++ {
+		for x := cx0; x < cx1; x++ {
+			out.Set(x-cx0, y-cy0, badgeCrop.At(b.Min.X+x, b.Min.Y+y))
+		}
+	}
+	return out
+}
+
 func detectChartBadgeColorMode(img image.Image) string {
 	b := img.Bounds()
 	if b.Dx() <= 0 || b.Dy() <= 0 {
@@ -391,14 +483,12 @@ func detectChartBadgeColorMode(img image.Image) string {
 	for y := b.Min.Y; y < b.Max.Y; y++ {
 		for x := b.Min.X; x < b.Max.X; x++ {
 			r, g, bl, _ := img.At(x, y).RGBA()
-			r8 := int(r >> 8)
-			g8 := int(g >> 8)
-			b8 := int(bl >> 8)
-			if r8 > 140 && g8 < 90 && b8 < 90 && r8-g8 > 60 {
+			isR, isG, isY := classifyBadgePixel(int(r>>8), int(g>>8), int(bl>>8))
+			if isR {
 				red++
-			} else if g8 > 120 && r8 < 100 && b8 < 100 && g8-r8 > 35 {
+			} else if isG {
 				green++
-			} else if r8 > 160 && g8 > 140 && b8 < 80 {
+			} else if isY {
 				yellow++
 			}
 		}
@@ -946,7 +1036,11 @@ func preprocessWhiteTextForOCR(src image.Image) image.Image {
 		}
 		inv[i] = uint8((1.0-t)*255.0 + 0.5)
 	}
-	return bilinearUpscaleWithBorder(inv, sw, sh, 3, 24)
+	scale := 3
+	if sh >= 36 {
+		scale = 2
+	}
+	return bilinearUpscaleWithBorder(inv, sw, sh, scale, 28)
 }
 
 func bilinearUpscaleWithBorder(gray []uint8, sw, sh, scale, pad int) image.Image {

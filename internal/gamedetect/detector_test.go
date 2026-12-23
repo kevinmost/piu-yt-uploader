@@ -503,3 +503,54 @@ func TestStageResultMarkerWhiteTextAndIndependentSides(t *testing.T) {
 		t.Fatalf("song 2 start (%v) overlapped song 1 end (%v)", songs[1].StartTime, songs[0].EndTime)
 	}
 }
+
+func TestPIUScoreDeltaChartLookalikesAndScoreVoting(t *testing.T) {
+	// Score parsing strips +delta suffixes and normalizes lookalikes.
+	if got := parsePIUScore("0960820\n+722,270"); got != 960820 {
+		t.Fatalf("parsePIUScore(multiline delta) = %d, want 960820", got)
+	}
+	if got := parsePIUScore("0960820 +722,270"); got != 960820 {
+		t.Fatalf("parsePIUScore(inline delta) = %d, want 960820", got)
+	}
+	if got := parsePIUScore("096082O"); got != 960820 {
+		t.Fatalf("parsePIUScore(O lookalike) = %d, want 960820", got)
+	}
+
+	// Chart parsing handles PIU square open-top '4' ('U'), spaced digits ("1 4"), and badge color fallback.
+	greenBadge := image.NewRGBA(image.Rect(0, 0, 80, 80))
+	fillRect(greenBadge, 10, 10, 70, 70, color.RGBA{55, 145, 55, 255})
+	redBadge := image.NewRGBA(image.Rect(0, 0, 80, 80))
+	fillRect(redBadge, 10, 10, 70, 70, color.RGBA{200, 30, 30, 255})
+
+	if got := parsePIUChart("1U", greenBadge); got != "D14" {
+		t.Fatalf("parsePIUChart(1U, green) = %q, want D14", got)
+	}
+	if got := parsePIUChart("1 4", greenBadge); got != "D14" {
+		t.Fatalf("parsePIUChart(1 4, green) = %q, want D14", got)
+	}
+	if got := parsePIUChart("14", redBadge); got != "S14" {
+		t.Fatalf("parsePIUChart(14, red) = %q, want S14", got)
+	}
+
+	// Majority-vote score settling: mid-roll-up 55123 -> settled 960820 x2 -> glitch 999111 => 960820.
+	tr := NewAnnotationTracker("")
+	t0 := time.Date(2026, 12, 23, 22, 0, 0, 0, time.UTC)
+	for i, sc := range []int{55123, 960820, 960820, 999111} {
+		tr.RecordFrame(t0.Add(time.Duration(i*3)*time.Second), DetectionResult{
+			Tags:          []string{"SASHA#4880"},
+			P1Tag:         "SASHA#4880",
+			IsStageResult: true,
+			Song: &DetectedSongResult{
+				Title:   "I DONT CARE",
+				Players: []DetectedSongPlayer{{RawTag: "SASHA#4880", Side: 1, Chart: "D14", Score: sc}},
+			},
+		})
+	}
+	songs := tr.SnapshotSongs()
+	if len(songs) != 1 || len(songs[0].Players) != 1 {
+		t.Fatalf("unexpected songs: %+v", songs)
+	}
+	if songs[0].Players[0].Score != 960820 || songs[0].Players[0].Chart != "D14" {
+		t.Fatalf("got score=%d chart=%q, want 960820 D14", songs[0].Players[0].Score, songs[0].Players[0].Chart)
+	}
+}

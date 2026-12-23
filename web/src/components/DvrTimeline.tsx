@@ -239,7 +239,7 @@ export function DvrTimeline({
 
   const { sideLanes, mySets } = useMemo(() => {
     const formatScoreK = (score?: number): string =>
-      score && score > 0 ? `${Math.floor(score / 1000)}k` : "";
+      score && score > 0 ? `${Math.round(score / 1000)}k` : "";
 
     type SidePlayerPill = {
       key: string;

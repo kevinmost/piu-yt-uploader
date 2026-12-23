@@ -1740,7 +1740,7 @@ export function AdminView({
                                       const parts: string[] = [];
                                       if (p.chart) parts.push(p.chart);
                                       if (p.score && p.score > 0) {
-                                        parts.push(`${Math.floor(p.score / 1000)}k`);
+                                        parts.push(`${Math.round(p.score / 1000)}k`);
                                       }
                                       return parts.join(" ");
                                     })

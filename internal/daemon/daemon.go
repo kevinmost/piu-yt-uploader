@@ -1066,7 +1066,7 @@ func (d *Daemon) executeCommand(ctx context.Context, cmd cloudstore.Command) {
 					segs = append(segs, p.Chart)
 				}
 				if p.Score > 0 {
-					segs = append(segs, fmt.Sprintf("%dk", p.Score/1000))
+					segs = append(segs, fmt.Sprintf("%dk", (p.Score+500)/1000))
 				}
 				if len(segs) > 0 {
 					parts = append(parts, strings.Join(segs, " "))
