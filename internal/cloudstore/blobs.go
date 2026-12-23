@@ -84,6 +84,20 @@ func (d *DiskBlobStore) Open(ctx context.Context, key string) (io.ReadCloser, st
 	return f, ct, info.Size(), nil
 }
 
+func (d *DiskBlobStore) Delete(ctx context.Context, key string) error {
+	full, err := d.pathFor(key)
+	if err != nil {
+		return ErrNotFound
+	}
+	if err := os.Remove(full); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ErrNotFound
+		}
+		return err
+	}
+	return nil
+}
+
 func (d *DiskBlobStore) Close() error { return nil }
 
 func cleanBlobKey(key string) string {

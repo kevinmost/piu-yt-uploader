@@ -1330,6 +1330,26 @@ func (s *FirestoreStore) GetClip(ctx context.Context, clipID string) (Clip, erro
 	return fromFSClip(doc), nil
 }
 
+func (s *FirestoreStore) DeleteClip(ctx context.Context, clipID string) error {
+	clipID = strings.TrimSpace(clipID)
+	if clipID == "" {
+		return ErrNotFound
+	}
+	ref := s.client.Collection("clips").Doc(clipID)
+	snap, err := ref.Get(ctx)
+	if isNotFoundErr(err) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if !snap.Exists() {
+		return ErrNotFound
+	}
+	_, err = ref.Delete(ctx)
+	return err
+}
+
 func (s *FirestoreStore) ListClipsByUserAndArcade(ctx context.Context, userSub, arcadeSlug string, limit int) ([]Clip, error) {
 	if limit <= 0 {
 		limit = 25

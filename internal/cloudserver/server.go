@@ -332,6 +332,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/arcades/{slug}/cabs/{cabId}/clips", s.handleCreateClip)
 	s.mux.HandleFunc("GET /api/arcades/{slug}/clips/{clipId}/video", s.handleClipVideo)
 	s.mux.HandleFunc("POST /api/arcades/{slug}/clips/{clipId}/upload", s.handleUploadClip)
+	s.mux.HandleFunc("DELETE /api/arcades/{slug}/clips/{clipId}", s.handleDeleteClip)
 	s.mux.HandleFunc("POST /api/arcades/{slug}/jobs/{jobId}/retry", s.handleRetryJob)
 
 	// Arcade Admin APIs (multi-tenant, strictly scoped by slug).
@@ -2505,6 +2506,41 @@ func (s *Server) handleClipVideo(w http.ResponseWriter, r *http.Request) {
 		disposition = fmt.Sprintf(`attachment; filename="%s.mp4"`, slugifyFilename(clip.Title))
 	}
 	s.serveOrRedirectBlob(w, r, clip.VideoBlobKey, "video/mp4", clip.UpdatedAt, disposition)
+}
+
+func (s *Server) handleDeleteClip(w http.ResponseWriter, r *http.Request) {
+	arcade, ok := s.loadArcade(w, r)
+	if !ok {
+		return
+	}
+	u, authed := s.currentUser(r)
+	if !authed {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Please sign in with Google first."})
+		return
+	}
+	clipID := r.PathValue("clipId")
+	clip, err := s.store.GetClip(r.Context(), clipID)
+	if err != nil || clip.UserSub != u.GoogleSub || clip.ArcadeSlug != arcade.Slug {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Clip not found."})
+		return
+	}
+	if clip.VideoBlobKey != "" {
+		if del, ok := s.blobs.(cloudstore.DeletingBlobStore); ok {
+			if delErr := del.Delete(r.Context(), clip.VideoBlobKey); delErr != nil && !errors.Is(delErr, cloudstore.ErrNotFound) {
+				s.cfg.Logger.Warn("Blob delete failed while deleting clip", "arcade", arcade.Slug, "clip_id", clip.ID, "err", delErr)
+			}
+		}
+	}
+	if err := s.store.DeleteClip(r.Context(), clip.ID); err != nil {
+		if errors.Is(err, cloudstore.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "Clip not found."})
+			return
+		}
+		s.cfg.Logger.Error("DeleteClip failed", "arcade", arcade.Slug, "clip_id", clip.ID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to delete clip."})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleUploadClip(w http.ResponseWriter, r *http.Request) {

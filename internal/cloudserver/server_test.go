@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -1632,5 +1633,96 @@ func TestLegalPagesInjectContactEmail(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDeleteClipAndBlobCleanup(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	box, err := crypto.NewBox(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := cloudstore.OpenSQLite(filepath.Join(tmp, "test.db"), box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	blobs, err := cloudstore.OpenDiskBlobStore(filepath.Join(tmp, "blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blobs.Close()
+
+	srv := New(st, blobs, nil, Config{PublicBaseURL: "https://example.test"})
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	if err := st.CreateArcade(ctx, cloudstore.Arcade{Slug: "arc", Name: "Arc", OwnerSub: "alice"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, sub := range []string{"alice", "bob"} {
+		if err := st.UpsertUser(ctx, cloudstore.User{GoogleSub: sub}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	aliceTok, err := st.CreateSession(ctx, "alice", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobTok, err := st.CreateSession(ctx, "bob", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	blobKey := "arc/cab-1/clips/clip-del-1.mp4"
+	if err := blobs.Put(ctx, blobKey, "video/mp4", strings.NewReader("fake-mp4")); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if err := st.CreateClip(ctx, cloudstore.Clip{
+		ID:           "clip-del-1",
+		ArcadeSlug:   "arc",
+		CabID:        "cab-1",
+		UserSub:      "alice",
+		Title:        "Alice Clip",
+		Status:       cloudstore.ClipStatusReady,
+		VideoBlobKey: blobKey,
+		CreatedAt:    now,
+		ExpiresAt:    now.Add(24 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	doDelete := func(tok string) int {
+		req, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/arcades/arc/clips/clip-del-1", nil)
+		if tok != "" {
+			req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: tok})
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	if code := doDelete(""); code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated DELETE status = %d, want 401", code)
+	}
+	if code := doDelete(bobTok); code != http.StatusNotFound {
+		t.Fatalf("other user DELETE status = %d, want 404", code)
+	}
+	if code := doDelete(aliceTok); code != http.StatusOK {
+		t.Fatalf("owner DELETE status = %d, want 200", code)
+	}
+	if _, _, _, err := blobs.Open(ctx, blobKey); !errors.Is(err, cloudstore.ErrNotFound) {
+		t.Fatalf("blob still exists after DELETE: err = %v", err)
+	}
+	if _, err := st.GetClip(ctx, "clip-del-1"); !errors.Is(err, cloudstore.ErrNotFound) {
+		t.Fatalf("clip still exists after DELETE: err = %v", err)
+	}
+	if code := doDelete(aliceTok); code != http.StatusNotFound {
+		t.Fatalf("second DELETE status = %d, want 404", code)
 	}
 }

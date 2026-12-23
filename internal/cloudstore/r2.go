@@ -197,6 +197,43 @@ func (r *R2BlobStore) Open(ctx context.Context, key string) (io.ReadCloser, stri
 	return resp.Body, resp.Header.Get("Content-Type"), resp.ContentLength, nil
 }
 
+// Delete removes an object via a SigV4-signed DELETE, returning ErrNotFound on HTTP 404.
+func (r *R2BlobStore) Delete(ctx context.Context, key string) error {
+	clean := cleanBlobKey(key)
+	if clean == "" {
+		return ErrNotFound
+	}
+	canonURI := r.canonicalURI(clean)
+	targetURL := r.scheme + "://" + r.host + canonURI
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, targetURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Host = r.host
+	req.Header.Set("x-amz-content-sha256", emptyPayloadHash)
+
+	ts := r.now().UTC()
+	r.signRequest(req, canonURI, "", emptyPayloadHash, ts, []string{
+		"host",
+		"x-amz-content-sha256",
+		"x-amz-date",
+	})
+
+	resp, err := r.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("R2 DELETE %q: %w", clean, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return ErrNotFound
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("R2 DELETE %q HTTP %d: %s", clean, resp.StatusCode, strings.TrimSpace(string(snippet)))
+	}
+	return nil
+}
+
 // PresignGet returns a SigV4 query-string presigned GET URL using UNSIGNED-PAYLOAD.
 func (r *R2BlobStore) PresignGet(ctx context.Context, key string, expiry time.Duration) (string, error) {
 	return r.presignWithParams(http.MethodGet, key, nil, expiry)

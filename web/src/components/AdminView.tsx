@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { APIError, type ArcadeAPI } from "../lib/api";
+import { APIError, type ArcadeAPI, platformAPI } from "../lib/api";
 import {
   copyToClipboard,
   formatExpiresIn,
@@ -168,6 +168,8 @@ export function AdminView({
   const [cabs, setCabs] = useState<AdminCabSummary[]>([]);
   const [drafts, setDrafts] = useState<Record<string, CabDraft>>({});
   const [arcadeAdmin, setArcadeAdmin] = useState(initialIsArcadeAdmin);
+  const [isArcadeOwner, setIsArcadeOwner] = useState(false);
+  const [deletingArcade, setDeletingArcade] = useState(false);
   const [lastUpdated, setLastUpdated] = useState<string>("Auto-refreshing every 5s");
   const [refreshing, setRefreshing] = useState(false);
 
@@ -223,6 +225,7 @@ export function AdminView({
         if (!mountedRef.current) return;
 
         setArcadeAdmin(Boolean(data.is_arcade_admin));
+        setIsArcadeOwner(Boolean(data.is_arcade_owner));
         setAdminUsers(data.admin_users || []);
         setCoAdminInvites(data.coadmin_invites || []);
         setServerVersion(data.server_version || "");
@@ -682,6 +685,28 @@ export function AdminView({
           delete next[cab.id];
           return next;
         });
+      }
+    }
+  };
+
+  const handleDeleteArcade = async () => {
+    const displayName = arcade?.name || slug;
+    if (
+      !window.confirm(
+        `Permanently delete arcade "${displayName}" (${slug}) and all of its cabs? Players will no longer be able to open /${slug}.`,
+      )
+    ) {
+      return;
+    }
+    onAlert("");
+    setDeletingArcade(true);
+    try {
+      await platformAPI.deleteArcade(slug);
+      window.location.href = "/admin";
+    } catch (err) {
+      if (mountedRef.current) {
+        onAlert(err instanceof Error ? err.message : "Failed to delete arcade.");
+        setDeletingArcade(false);
       }
     }
   };
@@ -1723,6 +1748,29 @@ export function AdminView({
           })}
         </div>
       )}
+
+      {isArcadeOwner ? (
+        <section className="rounded-2xl border border-danger/35 bg-surface p-5 shadow-lg shadow-black/20">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="min-w-0 space-y-1">
+              <h2 className="text-base font-semibold text-red-200">Delete Arcade</h2>
+              <p className="text-xs leading-relaxed text-muted">
+                Permanently delete <strong className="font-semibold text-ink">{arcade?.name || slug}</strong>{" "}
+                (<code className="font-mono text-[11px] text-subtle">/{slug}</code>) and all of its cabs.
+                Players will no longer be able to access this arcade, and daemon tokens will stop working.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={deletingArcade}
+              onClick={() => void handleDeleteArcade()}
+              className="shrink-0 rounded-xl border border-danger/45 bg-danger/15 px-4 py-2 text-xs font-semibold text-red-200 transition hover:bg-danger/25 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {deletingArcade ? "Deleting…" : "Delete Arcade"}
+            </button>
+          </div>
+        </section>
+      ) : null}
     </div>
   );
 }

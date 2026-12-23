@@ -207,6 +207,7 @@ export function PlayerView({
 
   // Clip / job action state
   const [uploadingClipIDs, setUploadingClipIDs] = useState<Set<string>>(() => new Set());
+  const [deletingClipIDs, setDeletingClipIDs] = useState<Set<string>>(() => new Set());
   const [retryingJobIDs, setRetryingJobIDs] = useState<Set<string>>(() => new Set());
   const [disconnectingYT, setDisconnectingYT] = useState(false);
 
@@ -602,6 +603,32 @@ export function PlayerView({
     }
   };
 
+  const handleDeleteClip = async (clip: ClipItem) => {
+    const title = clip.title || "this clip";
+    if (!window.confirm(`Delete "${title}"? The extracted MP4 will be removed immediately.`)) {
+      return;
+    }
+    onAlert("");
+    setDeletingClipIDs((prev) => new Set(prev).add(clip.id));
+    try {
+      await api.deleteClip(clip.id);
+      if (!mountedRef.current) return;
+      onClipsUpdated((prev) => prev.filter((c) => c.id !== clip.id));
+    } catch (err) {
+      if (mountedRef.current) {
+        onAlert(err instanceof Error ? err.message : "Failed to delete clip.");
+      }
+    } finally {
+      if (mountedRef.current) {
+        setDeletingClipIDs((prev) => {
+          const next = new Set(prev);
+          next.delete(clip.id);
+          return next;
+        });
+      }
+    }
+  };
+
   const handleRetryJob = async (jobID: string) => {
     onAlert("");
     setRetryingJobIDs((prev) => new Set(prev).add(jobID));
@@ -876,6 +903,7 @@ export function PlayerView({
                     : 0;
                 const expiryLabel = formatExpiresIn(clip.expires_at);
                 const isUploadingToYT = uploadingClipIDs.has(clip.id);
+                const isDeletingClip = deletingClipIDs.has(clip.id);
                 const windowLabel = `${formatClockTime(clip.start_time, timezone, true)} – ${formatClockTime(clip.end_time, timezone, true)}`;
                 const metaParts = [
                   clip.cab_name || "",
@@ -934,7 +962,7 @@ export function PlayerView({
 
                       {clip.status === "ready" ? (
                         <div className="space-y-2">
-                          <div className="flex flex-wrap gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             {clip.download_url ? (
                               <a
                                 href={clip.download_url}
@@ -955,13 +983,22 @@ export function PlayerView({
                             ) : (
                               <button
                                 type="button"
-                                disabled={isUploadingToYT}
+                                disabled={isUploadingToYT || isDeletingClip}
                                 onClick={() => void handleUploadClip(clip)}
                                 className="inline-flex items-center rounded-xl bg-accent px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-55"
                               >
                                 {isUploadingToYT ? "Queueing Upload…" : "Upload to YouTube"}
                               </button>
                             )}
+
+                            <button
+                              type="button"
+                              disabled={isDeletingClip || isUploadingToYT}
+                              onClick={() => void handleDeleteClip(clip)}
+                              className="inline-flex items-center rounded-xl border border-danger/35 bg-danger/10 px-3.5 py-2 text-xs font-semibold text-red-200 transition hover:bg-danger/20 disabled:cursor-not-allowed disabled:opacity-55 sm:ml-auto"
+                            >
+                              {isDeletingClip ? "Deleting…" : "Delete"}
+                            </button>
                           </div>
 
                           {clipOverLimit ? (
@@ -982,8 +1019,33 @@ export function PlayerView({
                       ) : null}
 
                       {clip.status === "failed" ? (
-                        <div className="rounded-xl border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-red-200">
-                          {clip.error_message || "Clip extraction failed."}
+                        <div className="space-y-2">
+                          <div className="rounded-xl border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-red-200">
+                            {clip.error_message || "Clip extraction failed."}
+                          </div>
+                          <div className="flex justify-end">
+                            <button
+                              type="button"
+                              disabled={isDeletingClip}
+                              onClick={() => void handleDeleteClip(clip)}
+                              className="inline-flex items-center rounded-xl border border-danger/35 bg-danger/10 px-3.5 py-1.5 text-xs font-semibold text-red-200 transition hover:bg-danger/20 disabled:cursor-not-allowed disabled:opacity-55"
+                            >
+                              {isDeletingClip ? "Deleting…" : "Delete"}
+                            </button>
+                          </div>
+                        </div>
+                      ) : null}
+
+                      {isActive ? (
+                        <div className="flex justify-end">
+                          <button
+                            type="button"
+                            disabled={isDeletingClip}
+                            onClick={() => void handleDeleteClip(clip)}
+                            className="inline-flex items-center rounded-xl border border-border bg-bg/70 px-3 py-1.5 text-xs font-medium text-muted transition hover:border-danger/40 hover:bg-danger/10 hover:text-red-200 disabled:cursor-not-allowed disabled:opacity-55"
+                          >
+                            {isDeletingClip ? "Deleting…" : "Remove"}
+                          </button>
                         </div>
                       ) : null}
                     </div>

@@ -1306,6 +1306,25 @@ func (s *SQLiteStore) GetClip(ctx context.Context, clipID string) (Clip, error) 
 	return scanSQLiteClip(s.db.QueryRowContext(ctx, `SELECT `+clipSelectCols+` FROM clips WHERE id = ?`, clipID))
 }
 
+func (s *SQLiteStore) DeleteClip(ctx context.Context, clipID string) error {
+	clipID = strings.TrimSpace(clipID)
+	if clipID == "" {
+		return ErrNotFound
+	}
+	res, err := s.db.ExecContext(ctx, `DELETE FROM clips WHERE id = ?`, clipID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (s *SQLiteStore) ListClipsByUserAndArcade(ctx context.Context, userSub, arcadeSlug string, limit int) ([]Clip, error) {
 	if limit <= 0 {
 		limit = 25

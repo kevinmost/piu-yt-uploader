@@ -206,6 +206,12 @@ export function createArcadeAPI(slug: string) {
       });
     },
 
+    deleteClip(clipID: string): Promise<{ ok: boolean }> {
+      return fetchJSON<{ ok: boolean }>(`${base}/clips/${encodeURIComponent(clipID)}`, {
+        method: "DELETE",
+      });
+    },
+
     retryJob(jobID: string): Promise<{ job: JobItem }> {
       return fetchJSON<{ job: JobItem }>(`${base}/jobs/${encodeURIComponent(jobID)}/retry`, {
         method: "POST",

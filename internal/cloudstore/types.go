@@ -381,6 +381,7 @@ type Store interface {
 	CreateClip(ctx context.Context, c Clip) error
 	UpdateClip(ctx context.Context, c Clip) error
 	GetClip(ctx context.Context, clipID string) (Clip, error)
+	DeleteClip(ctx context.Context, clipID string) error
 	ListClipsByUserAndArcade(ctx context.Context, userSub, arcadeSlug string, limit int) ([]Clip, error)
 	ListPendingClipsByCab(ctx context.Context, cabID string, limit int) ([]Clip, error)
 
@@ -403,6 +404,12 @@ type BlobStore interface {
 	Put(ctx context.Context, key, contentType string, r io.Reader) error
 	Open(ctx context.Context, key string) (io.ReadCloser, string, int64, error)
 	Close() error
+}
+
+// DeletingBlobStore extends BlobStore with object deletion for explicit clip cleanup.
+type DeletingBlobStore interface {
+	BlobStore
+	Delete(ctx context.Context, key string) error
 }
 
 // PresigningBlobStore extends BlobStore with presigned GET/PUT URL generation for direct object access.

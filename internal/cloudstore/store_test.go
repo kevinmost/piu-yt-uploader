@@ -520,6 +520,15 @@ func TestSQLiteClipsJobsAndCommands(t *testing.T) {
 	if strings.Contains(string(clipJSON), "video_blob_key") || strings.Contains(string(clipJSON), "clips/clip-1.mp4") {
 		t.Fatalf("VideoBlobKey leaked into JSON: %s", clipJSON)
 	}
+	if err := st.DeleteClip(ctx, "clip-3"); err != nil {
+		t.Fatalf("DeleteClip clip-3: %v", err)
+	}
+	if err := st.DeleteClip(ctx, "clip-3"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("DeleteClip missing = %v, want ErrNotFound", err)
+	}
+	if _, err := st.GetClip(ctx, "clip-3"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetClip deleted clip-3 = %v, want ErrNotFound", err)
+	}
 
 	// Jobs CRUD + pending + CanRetry.
 	for _, j := range []Job{
