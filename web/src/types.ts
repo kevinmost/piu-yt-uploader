@@ -170,6 +170,7 @@ export interface DVRChunkItem {
 export interface CabTimelineResponse {
   cab: CabView;
   chunks: DVRChunkItem[];
+  auto_flush_command?: CommandStatus;
 }
 
 export type ClipStatus = "queued" | "extracting" | "uploading" | "ready" | "failed";

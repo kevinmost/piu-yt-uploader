@@ -52,8 +52,10 @@ const (
 	directSinglePutLimit = 64 << 20
 	multipartPartSize    = 32 << 20
 	maxMultipartParts    = 10000
-	splitCooldown        = 15 * time.Second
-	clipRetention        = 24 * time.Hour
+	splitCooldown           = 15 * time.Second
+	autoFlushCooldown       = 45 * time.Second
+	autoFlushStaleThreshold = 20 * time.Second
+	clipRetention           = 24 * time.Hour
 	inviteTTL            = 14 * 24 * time.Hour
 	maxSpriteBytes       = 5 << 20
 	maxFallbackReadBytes = 64 << 20
@@ -1886,10 +1888,55 @@ func (s *Server) handleDVRTimeline(w http.ResponseWriter, r *http.Request) {
 		chunks = append(chunks, v)
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"cab":    s.toCabView(authRes.cab, authRes.member, authRes.hasMember, authRes.isCabAdmin, now),
 		"chunks": chunks,
-	})
+	}
+	if r.URL.Query().Get("auto_flush") == "1" || strings.EqualFold(r.URL.Query().Get("auto_flush"), "true") {
+		if cmd := s.maybeAutoFlushDVR(r.Context(), authRes, tl.Chunks, now); cmd != nil {
+			resp["auto_flush_command"] = cmd
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) maybeAutoFlushDVR(ctx context.Context, authRes cabAuthResult, chunks []cloudstore.DVRChunkMeta, now time.Time) *cloudstore.Command {
+	if !authRes.cab.Online(now) || !authRes.cab.RecordingActive || !authRes.cab.SplitSupported {
+		return nil
+	}
+	var latestEnd time.Time
+	for _, ch := range chunks {
+		if ch.EndTime.After(latestEnd) {
+			latestEnd = ch.EndTime
+		}
+	}
+	if !latestEnd.IsZero() && now.Sub(latestEnd) < autoFlushStaleThreshold {
+		return nil
+	}
+	if !authRes.cab.LastSplitAt.IsZero() && now.Sub(authRes.cab.LastSplitAt) < autoFlushCooldown {
+		return nil
+	}
+	if err := s.store.TouchCabSplit(ctx, authRes.cab.ID, now); err != nil {
+		s.cfg.Logger.Warn("TouchCabSplit failed for auto-flush", "arcade", authRes.arcade.Slug, "cab_id", authRes.cab.ID, "err", err)
+		return nil
+	}
+	cmd := cloudstore.Command{
+		ID:             uuid.NewString(),
+		ArcadeSlug:     authRes.arcade.Slug,
+		CabID:          authRes.cab.ID,
+		Type:           "split_now",
+		RequestedBySub: authRes.user.GoogleSub,
+		Status:         cloudstore.CommandPending,
+		StatusDetail:   "Syncing latest live footage…",
+		CreatedAt:      now,
+		UpdatedAt:      now,
+		ExpiresAt:      now.Add(60 * time.Second),
+	}
+	if err := s.store.CreateCommand(ctx, cmd); err != nil {
+		s.cfg.Logger.Warn("CreateCommand failed for auto-flush", "arcade", authRes.arcade.Slug, "cab_id", authRes.cab.ID, "cmd_id", cmd.ID, "err", err)
+		return nil
+	}
+	return &cmd
 }
 
 func (s *Server) handleDVRChunkSprite(w http.ResponseWriter, r *http.Request) {

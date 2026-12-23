@@ -1071,3 +1071,182 @@ func TestPublicPagesLegalRoutesAndSecurityHeaders(t *testing.T) {
 		t.Fatalf("/api/directory/unknown-arcade = %d, want 404", missDir.StatusCode)
 	}
 }
+
+func TestDVRTimelineAutoFlushRateLimiting(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	mockGoogle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			_ = r.ParseForm()
+			code := r.FormValue("code")
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "tok-" + code,
+				"refresh_token": "ref-" + code,
+				"expires_in":    3600,
+			})
+		case "/userinfo":
+			authHeader := r.Header.Get("Authorization")
+			if !strings.HasPrefix(authHeader, "Bearer tok-") {
+				http.Error(w, "unknown token", http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sub": "sub-" + strings.TrimPrefix(authHeader, "Bearer tok-"),
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockGoogle.Close()
+
+	key, _ := crypto.LoadOrCreateKey("", filepath.Join(dir, "secret.key"))
+	box, _ := crypto.NewBox(key)
+	st, err := cloudstore.OpenSQLite(filepath.Join(dir, "cloud.db"), box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	blobs, err := cloudstore.OpenDiskBlobStore(filepath.Join(dir, "blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blobs.Close()
+
+	googleClient := &auth.GoogleClient{
+		ClientID:     "cid",
+		ClientSecret: "csec",
+		RedirectURL:  "http://cloud.local/auth/google/callback",
+		HTTPClient:   mockGoogle.Client(),
+		AuthURL:      mockGoogle.URL + "/auth",
+		TokenURL:     mockGoogle.URL + "/token",
+		UserInfoURL:  mockGoogle.URL + "/userinfo",
+	}
+
+	srv := New(st, blobs, googleClient, Config{
+		PublicBaseURL: "http://cloud.local",
+		SessionTTL:    24 * time.Hour,
+	})
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	now := time.Now().UTC()
+	if err := st.CreateArcade(ctx, cloudstore.Arcade{
+		Slug:     "test-arc",
+		Name:     "Test Arcade",
+		OwnerSub: "sub-owner",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertCab(ctx, cloudstore.Cab{
+		ID:              "cab-1",
+		ArcadeSlug:      "test-arc",
+		Name:            "Cab 1",
+		DaemonTokenHash: crypto.HashToken("tok-1"),
+		OBSConnected:    true,
+		RecordingActive: true,
+		SplitSupported:  true,
+		LastSeenAt:      now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ownerCl, _ := loginClient(t, ts.URL, "owner", "return_to=/test-arc")
+	setLatestChunkEnd := func(end time.Time) {
+		t.Helper()
+		if err := st.UpsertCabTimeline(ctx, cloudstore.CabTimeline{
+			CabID:      "cab-1",
+			ArcadeSlug: "test-arc",
+			Chunks: []cloudstore.DVRChunkMeta{
+				{
+					ID:          "chunk-1",
+					Filename:    "chunk-1.mkv",
+					StartTime:   end.Add(-5 * time.Minute),
+					EndTime:     end,
+					DurationSec: 300,
+					SizeBytes:   1024,
+				},
+			},
+			UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	getTimeline := func(query string) map[string]any {
+		t.Helper()
+		resp, err := ownerCl.Get(ts.URL + "/api/arcades/test-arc/cabs/cab-1/dvr/timeline" + query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			t.Fatalf("GET timeline%s = %d: %s", query, resp.StatusCode, string(body))
+		}
+		var out map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	pendingCount := func() int {
+		t.Helper()
+		cmds, err := st.ListPendingCommandsByCab(ctx, "cab-1", time.Now().UTC())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(cmds)
+	}
+
+	// 1. Stale chunk without auto_flush=1 -> no command.
+	setLatestChunkEnd(now.Add(-90 * time.Second))
+	if out := getTimeline(""); out["auto_flush_command"] != nil || pendingCount() != 0 {
+		t.Fatalf("expected no auto-flush without param, got %+v (pending=%d)", out["auto_flush_command"], pendingCount())
+	}
+
+	// 2. Fresh chunk (5s ago < 20s) with auto_flush=1 -> no command.
+	setLatestChunkEnd(time.Now().UTC().Add(-5 * time.Second))
+	if out := getTimeline("?auto_flush=1"); out["auto_flush_command"] != nil || pendingCount() != 0 {
+		t.Fatalf("expected no auto-flush for fresh chunk, got %+v (pending=%d)", out["auto_flush_command"], pendingCount())
+	}
+
+	// 3. Stale chunk but SplitSupported == false -> no command.
+	setLatestChunkEnd(time.Now().UTC().Add(-90 * time.Second))
+	if err := st.UpdateCabHeartbeat(ctx, "cab-1", cloudstore.CabHeartbeat{
+		OBSConnected:    true,
+		RecordingActive: true,
+		SplitSupported:  false,
+		SeenAt:          time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if out := getTimeline("?auto_flush=1"); out["auto_flush_command"] != nil || pendingCount() != 0 {
+		t.Fatalf("expected no auto-flush when SplitSupported=false, got %+v (pending=%d)", out["auto_flush_command"], pendingCount())
+	}
+
+	// 4. Online, recording, SplitSupported=true, latest chunk 90s ago -> queues 1 command.
+	if err := st.UpdateCabHeartbeat(ctx, "cab-1", cloudstore.CabHeartbeat{
+		OBSConnected:    true,
+		RecordingActive: true,
+		SplitSupported:  true,
+		SeenAt:          time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	out := getTimeline("?auto_flush=1")
+	cmdObj, ok := out["auto_flush_command"].(map[string]any)
+	if !ok || cmdObj["type"] != "split_now" || cmdObj["id"] == "" {
+		t.Fatalf("expected auto_flush_command split_now, got %+v", out["auto_flush_command"])
+	}
+	if got := pendingCount(); got != 1 {
+		t.Fatalf("pending commands = %d, want 1", got)
+	}
+
+	// 5. Immediate repeat with auto_flush=1 -> rate-limited (45s cooldown), still 1 command.
+	if out2 := getTimeline("?auto_flush=1"); out2["auto_flush_command"] != nil || pendingCount() != 1 {
+		t.Fatalf("expected cooldown to suppress second auto-flush, got %+v (pending=%d)", out2["auto_flush_command"], pendingCount())
+	}
+}
