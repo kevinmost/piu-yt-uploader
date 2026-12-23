@@ -1,5 +1,6 @@
 import type {
   AdminOverviewResponse,
+  ArcadeAdminUser,
   CabTimelineResponse,
   ClipItem,
   CommandStatus,
@@ -234,6 +235,21 @@ export function createArcadeAPI(slug: string) {
     deleteCoAdminInvite(code: string): Promise<{ ok: boolean }> {
       return fetchJSON<{ ok: boolean }>(
         `${base}/admin/coadmin-invites/${encodeURIComponent(code)}`,
+        { method: "DELETE" },
+      );
+    },
+
+    addArcadeAdmin(userSub: string): Promise<{ admin_users: ArcadeAdminUser[] }> {
+      return fetchJSON<{ admin_users: ArcadeAdminUser[] }>(`${base}/admin/admins`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ user_sub: userSub }),
+      });
+    },
+
+    removeArcadeAdmin(userSub: string): Promise<{ admin_users: ArcadeAdminUser[] }> {
+      return fetchJSON<{ admin_users: ArcadeAdminUser[] }>(
+        `${base}/admin/admins/${encodeURIComponent(userSub)}`,
         { method: "DELETE" },
       );
     },

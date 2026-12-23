@@ -774,7 +774,7 @@ export function PlayerView({
                     </strong>
                   </>
                 ) : null}{" "}
-                is waiting for a cab admin to approve it. This page auto-refreshes every 3 seconds.
+                is waiting for an arcade admin to approve it. This page auto-refreshes every 3 seconds.
               </p>
             </div>
             <span

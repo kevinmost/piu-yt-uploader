@@ -48,8 +48,8 @@ No app install or arcade PC login is required—everything runs in your phone's 
 
 1. **Open your arcade's link:** Visit `https://stream.cab/<slug>` (shared by your arcade or club organizer), or enter the slug at `https://stream.cab`. Your browser remembers recently visited arcades locally for quick access next time.
 2. **Sign in with Google:** Tap **Sign in with Google**. Stream Cab requests `openid` **only**—zero email address, display name, or profile photo is shared with Stream Cab or your arcade.
-3. **Select a cabinet & request access:** Pick the cabinet you are playing on, enter a **per-cab display name** (what the cab admin will recognize), and enter the **Cab Join PIN** if one is posted on the machine.
-4. **Wait for cab admin approval:** A cab admin approves your display name once for that cabinet.
+3. **Select a cabinet & request access:** Pick the cabinet you are playing on, enter a **display name** (what the arcade admin will recognize), and enter the **Cab Join PIN** if one is posted on the machine.
+4. **Wait for arcade admin approval:** An arcade admin approves your display name once for that cabinet (Arcade Admins automatically have full access to every cab).
 5. **Scrub the timeline:** Browse the **6-hour** timeline of **5-second** sprite sheets. If your set just finished and hasn't rolled over yet, tap **Flush Live Now** to split the live `.mkv` chunk and index it right away.
 6. **Extract a private MP4 clip:** Drag the **Start** and **End** handles (or tap the **Last 2m**, **Last 5m**, **Last 15m**, or **Last 30m** presets) and extract your clip. There is **no length cap**—clips longer than **14:55** show an amber warning in case your YouTube account isn't verified for uploads over 15 minutes.
 7. **Preview, download, or upload to YouTube:** Preview and download your private MP4 from R2 (automatically deleted after 24 hours). Optionally connect **`youtube.upload`** to send the clip straight from the arcade PC to your personal YouTube channel as an **unlisted** video.
@@ -112,7 +112,7 @@ During setup, the daemon automatically:
 
 ### 4. Approve Players by Display Name
 
-When players submit a join request from `https://stream.cab/<slug>`, they appear in the cabinet's **Members** list under their chosen **display name** (no email addresses are ever collected). Approve regulars, block bad actors, or promote trusted players to cab admin in one click.
+When players submit a join request from `https://stream.cab/<slug>`, they appear in the cabinet's **Approved Cab Members** / **Pending Join Requests** list under their chosen **display name** (no email addresses are ever collected). Approve regulars, block bad actors, or promote trusted organizers to **Arcade Admin** in one click (giving them full access to every cab in the arcade automatically).
 
 ### Logs & Troubleshooting
 

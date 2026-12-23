@@ -404,31 +404,46 @@ func TestMultiTenantAdminIsolationAndCabMembers(t *testing.T) {
 		t.Fatalf("player overview = %d, want 403", code)
 	}
 
-	// Cab-only admin sees overview with is_arcade_admin=false, can_delete=false, no coadmin_invites.
-	ovCode, ovCabAdm, ovRaw := h.getOverview(cabAdminCl, "arcade-a")
-	if ovCode != http.StatusOK || ovCabAdm.IsArcadeAdmin || len(ovCabAdm.Cabs) != 1 || ovCabAdm.Cabs[0].CanDelete || len(ovCabAdm.Cabs[0].Members) != 2 {
-		t.Fatalf("cab admin overview unexpected: %d %+v", ovCode, ovCabAdm)
+	// Setting role=admin on a cab member no longer grants admin access (arcade-level admins only).
+	if code, _, _ := h.getOverview(cabAdminCl, "arcade-a"); code != http.StatusForbidden {
+		t.Fatalf("legacy cab member role=admin overview = %d, want 403", code)
 	}
-	if strings.Contains(ovRaw, `"coadmin_invites"`) {
-		t.Fatalf("cab-only admin must not see coadmin_invites: %s", ovRaw)
+
+	// Promote sub-cabadmin directly to Arcade Admin -> full access to arcade-a, still blocked from arcade-b.
+	promResp, err := opCl.Post(h.server.URL+"/api/arcades/arcade-a/admin/admins", "application/json",
+		bytes.NewBufferString(`{"user_sub":"sub-cabadmin"}`))
+	if err != nil || promResp.StatusCode != http.StatusOK {
+		t.Fatalf("promote arcade admin = %v err=%v, want 200", promResp.StatusCode, err)
+	}
+	_ = promResp.Body.Close()
+
+	ovCode, ovCabAdm, ovRaw := h.getOverview(cabAdminCl, "arcade-a")
+	if ovCode != http.StatusOK || !ovCabAdm.IsArcadeAdmin || len(ovCabAdm.Cabs) != 1 || !ovCabAdm.Cabs[0].CanDelete || len(ovCabAdm.Cabs[0].Members) != 2 {
+		t.Fatalf("promoted arcade admin overview unexpected: %d %+v", ovCode, ovCabAdm)
+	}
+	if !strings.Contains(ovRaw, `"coadmin_invites"`) {
+		t.Fatalf("arcade admin should see coadmin_invites: %s", ovRaw)
 	}
 	if strings.Contains(ovRaw, "@example.com") {
 		t.Fatalf("overview leaked email: %s", ovRaw)
 	}
+	if code, _, _ := h.getOverview(cabAdminCl, "arcade-b"); code != http.StatusForbidden {
+		t.Fatalf("promoted arcade admin cross-arcade overview arcade-b = %d, want 403", code)
+	}
 
-	// Cab-only admin can approve/remove members, edit cab + clear PIN, rotate token; cannot delete cab or edit arcade settings.
+	// Arcade admin can approve/remove members, edit cab + clear PIN, rotate token.
 	appPlayer, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/arcades/arcade-a/admin/cabs/cab-a/members/sub-player-a",
-		bytes.NewBufferString(`{"status":"approved","role":"member"}`))
+		bytes.NewBufferString(`{"status":"approved"}`))
 	appPlayerResp, _ := cabAdminCl.Do(appPlayer)
 	_ = appPlayerResp.Body.Close()
 	if appPlayerResp.StatusCode != http.StatusOK {
-		t.Fatalf("cab admin approve player = %d, want 200", appPlayerResp.StatusCode)
+		t.Fatalf("arcade admin approve player = %d, want 200", appPlayerResp.StatusCode)
 	}
 	delPlayer, _ := http.NewRequest(http.MethodDelete, h.server.URL+"/api/arcades/arcade-a/admin/cabs/cab-a/members/sub-player-a", nil)
 	delPlayerResp, _ := cabAdminCl.Do(delPlayer)
 	_ = delPlayerResp.Body.Close()
 	if delPlayerResp.StatusCode != http.StatusOK {
-		t.Fatalf("cab admin delete member = %d, want 200", delPlayerResp.StatusCode)
+		t.Fatalf("arcade admin delete member = %d, want 200", delPlayerResp.StatusCode)
 	}
 
 	updCab, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/arcades/arcade-a/admin/cabs/cab-a",
@@ -436,7 +451,7 @@ func TestMultiTenantAdminIsolationAndCabMembers(t *testing.T) {
 	updCabResp, _ := cabAdminCl.Do(updCab)
 	_ = updCabResp.Body.Close()
 	if updCabResp.StatusCode != http.StatusOK {
-		t.Fatalf("cab admin PUT cab = %d, want 200", updCabResp.StatusCode)
+		t.Fatalf("arcade admin PUT cab = %d, want 200", updCabResp.StatusCode)
 	}
 	_, ovAfter, _ := h.getOverview(opCl, "arcade-a")
 	if ovAfter.Cabs[0].Name != "Cab A Renamed" || ovAfter.Cabs[0].HasJoinPIN {
@@ -456,18 +471,24 @@ func TestMultiTenantAdminIsolationAndCabMembers(t *testing.T) {
 		t.Fatalf("new token should be 200, got %d", newHB.StatusCode)
 	}
 
-	// Cab-only admin denied delete cab and arcade settings.
+	// Demote sub-cabadmin -> immediately loses admin access to arcade settings & cab deletion.
+	demoteReq, _ := http.NewRequest(http.MethodDelete, h.server.URL+"/api/arcades/arcade-a/admin/admins/sub-cabadmin", nil)
+	demoteResp, _ := opCl.Do(demoteReq)
+	_ = demoteResp.Body.Close()
+	if demoteResp.StatusCode != http.StatusOK {
+		t.Fatalf("demote arcade admin = %d, want 200", demoteResp.StatusCode)
+	}
 	delCabAdm, _ := http.NewRequest(http.MethodDelete, h.server.URL+"/api/arcades/arcade-a/admin/cabs/cab-a", nil)
 	delCabAdmResp, _ := cabAdminCl.Do(delCabAdm)
 	_ = delCabAdmResp.Body.Close()
 	if delCabAdmResp.StatusCode != http.StatusForbidden {
-		t.Fatalf("cab-only admin DELETE cab = %d, want 403", delCabAdmResp.StatusCode)
+		t.Fatalf("demoted admin DELETE cab = %d, want 403", delCabAdmResp.StatusCode)
 	}
 	setReq, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/arcades/arcade-a/admin/settings", bytes.NewBufferString(`{"name":"Nope"}`))
 	setResp, _ := cabAdminCl.Do(setReq)
 	_ = setResp.Body.Close()
 	if setResp.StatusCode != http.StatusForbidden {
-		t.Fatalf("cab-only admin settings = %d, want 403", setResp.StatusCode)
+		t.Fatalf("demoted admin settings = %d, want 403", setResp.StatusCode)
 	}
 
 	// Invalid timezone rejected; valid settings update succeeds; arcade admin deletes cab.

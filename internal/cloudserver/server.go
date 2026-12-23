@@ -337,6 +337,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/arcades/{slug}/admin/settings", s.handleAdminUpdateSettings)
 	s.mux.HandleFunc("POST /api/arcades/{slug}/admin/coadmin-invites", s.handleAdminCreateCoAdminInvite)
 	s.mux.HandleFunc("DELETE /api/arcades/{slug}/admin/coadmin-invites/{code}", s.handleAdminDeleteCoAdminInvite)
+	s.mux.HandleFunc("POST /api/arcades/{slug}/admin/admins", s.handleAdminAddArcadeAdmin)
+	s.mux.HandleFunc("DELETE /api/arcades/{slug}/admin/admins/{userSub}", s.handleAdminRemoveArcadeAdmin)
 	s.mux.HandleFunc("POST /api/arcades/{slug}/admin/cabs", s.handleAdminCreateCab)
 	s.mux.HandleFunc("PUT /api/arcades/{slug}/admin/cabs/{cabId}", s.handleAdminUpdateCab)
 	s.mux.HandleFunc("PUT /api/arcades/{slug}/admin/cabs/{cabId}/members/{userSub}", s.handleAdminUpdateCabMember)
@@ -565,7 +567,7 @@ func (s *Server) cabAccess(ctx context.Context, arcade cloudstore.Arcade, cab cl
 		return member, hasMember, true, true
 	}
 	if hasMember && member.Status == cloudstore.MemberApproved {
-		return member, true, true, member.Role == cloudstore.RoleAdmin
+		return member, true, true, false
 	}
 	return member, hasMember, false, false
 }
@@ -1841,10 +1843,7 @@ func (s *Server) handleArcadeMe(w http.ResponseWriter, r *http.Request) {
 		if hasMember && displayName != "" {
 			m.DisplayName = displayName
 		}
-		isCabAdmin := isArcadeAdmin || (hasMember && m.Status == cloudstore.MemberApproved && m.Role == cloudstore.RoleAdmin)
-		if isCabAdmin {
-			isAnyCabAdmin = true
-		}
+		isCabAdmin := isArcadeAdmin
 		cabViews = append(cabViews, s.toCabView(c, m, hasMember, isCabAdmin, now))
 	}
 
@@ -2781,6 +2780,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		"cabs":                   adminCabs,
 	}
 	if isArcadeAdmin {
+		resp["admin_users"] = buildArcadeAdminUsers(arcade, profileBySub)
 		invites, err := s.store.ListInviteCodes(r.Context(), cloudstore.InviteArcadeCoAdmin, arcade.Slug)
 		if err != nil {
 			s.cfg.Logger.Warn("ListInviteCodes failed in admin overview", "arcade", arcade.Slug, "err", err)
@@ -2792,6 +2792,141 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		resp["coadmin_invites"] = invites
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+type adminUserView struct {
+	UserSub     string `json:"user_sub"`
+	DisplayName string `json:"display_name"`
+	IsOwner     bool   `json:"is_owner"`
+}
+
+func buildArcadeAdminUsers(arcade cloudstore.Arcade, profileBySub map[string]string) []adminUserView {
+	out := make([]adminUserView, 0, 1+len(arcade.AdminSubs))
+	seen := make(map[string]struct{}, 1+len(arcade.AdminSubs))
+	add := func(sub string, isOwner bool) {
+		sub = strings.TrimSpace(sub)
+		if sub == "" {
+			return
+		}
+		if _, dup := seen[sub]; dup {
+			return
+		}
+		seen[sub] = struct{}{}
+		name := strings.TrimSpace(profileBySub[sub])
+		if name == "" {
+			if isOwner {
+				name = "Arcade Owner"
+			} else {
+				name = "Arcade Admin"
+			}
+		}
+		out = append(out, adminUserView{
+			UserSub:     sub,
+			DisplayName: name,
+			IsOwner:     isOwner,
+		})
+	}
+	add(arcade.OwnerSub, true)
+	for _, sub := range cloudstore.NormalizeIDs(arcade.AdminSubs) {
+		add(sub, false)
+	}
+	return out
+}
+
+func (s *Server) arcadeProfileMap(ctx context.Context, slug string) map[string]string {
+	m := make(map[string]string)
+	profiles, err := s.store.ListArcadeProfiles(ctx, slug)
+	if err != nil {
+		s.cfg.Logger.Warn("ListArcadeProfiles failed", "arcade", slug, "err", err)
+		return m
+	}
+	for _, p := range profiles {
+		if dn := strings.TrimSpace(p.DisplayName); dn != "" {
+			m[p.UserSub] = dn
+		}
+	}
+	return m
+}
+
+func (s *Server) handleAdminAddArcadeAdmin(w http.ResponseWriter, r *http.Request) {
+	arcade, ok := s.loadArcade(w, r)
+	if !ok {
+		return
+	}
+	u, authed := s.currentUser(r)
+	if !authed {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
+		return
+	}
+	if !s.isArcadeAdmin(r.Context(), arcade, u.GoogleSub) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Arcade admin access required."})
+		return
+	}
+	var req struct {
+		UserSub string `json:"user_sub"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
+		return
+	}
+	targetSub := strings.TrimSpace(req.UserSub)
+	if targetSub == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "user_sub is required."})
+		return
+	}
+	if targetSub != strings.TrimSpace(arcade.OwnerSub) {
+		arcade.AdminSubs = cloudstore.NormalizeIDs(append(arcade.AdminSubs, targetSub))
+		arcade.UpdatedAt = time.Now().UTC()
+		if err := s.store.UpsertArcade(r.Context(), arcade); err != nil {
+			s.cfg.Logger.Error("UpsertArcade failed adding admin", "arcade", arcade.Slug, "err", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to add arcade admin."})
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"admin_users": buildArcadeAdminUsers(arcade, s.arcadeProfileMap(r.Context(), arcade.Slug)),
+	})
+}
+
+func (s *Server) handleAdminRemoveArcadeAdmin(w http.ResponseWriter, r *http.Request) {
+	arcade, ok := s.loadArcade(w, r)
+	if !ok {
+		return
+	}
+	u, authed := s.currentUser(r)
+	if !authed {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
+		return
+	}
+	if !s.isArcadeAdmin(r.Context(), arcade, u.GoogleSub) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Arcade admin access required."})
+		return
+	}
+	targetSub := strings.TrimSpace(r.PathValue("userSub"))
+	if targetSub == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "user_sub is required."})
+		return
+	}
+	if targetSub == strings.TrimSpace(arcade.OwnerSub) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Cannot remove the arcade owner."})
+		return
+	}
+	next := make([]string, 0, len(arcade.AdminSubs))
+	for _, sub := range cloudstore.NormalizeIDs(arcade.AdminSubs) {
+		if sub != targetSub {
+			next = append(next, sub)
+		}
+	}
+	arcade.AdminSubs = next
+	arcade.UpdatedAt = time.Now().UTC()
+	if err := s.store.UpsertArcade(r.Context(), arcade); err != nil {
+		s.cfg.Logger.Error("UpsertArcade failed removing admin", "arcade", arcade.Slug, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to remove arcade admin."})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"admin_users": buildArcadeAdminUsers(arcade, s.arcadeProfileMap(r.Context(), arcade.Slug)),
+	})
 }
 
 func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Request) {
@@ -3029,7 +3164,7 @@ func (s *Server) authorizeCabAdmin(w http.ResponseWriter, r *http.Request) (clou
 	}
 	_, _, _, isCabAdmin := s.cabAccess(r.Context(), arcade, cab, u.GoogleSub)
 	if !isCabAdmin {
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Admin access required for this cab."})
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Arcade admin access required."})
 		return arcade, cab, false
 	}
 	return arcade, cab, true
@@ -3093,11 +3228,6 @@ func (s *Server) handleAdminUpdateCabMember(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Status must be approved or blocked."})
 		return
 	}
-	roleStr := strings.ToLower(strings.TrimSpace(req.Role))
-	if roleStr != "" && roleStr != string(cloudstore.RoleMember) && roleStr != string(cloudstore.RoleAdmin) {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Role must be member or admin."})
-		return
-	}
 
 	m, err := s.store.GetCabMember(r.Context(), cab.ID, targetSub)
 	if errors.Is(err, cloudstore.ErrNotFound) {
@@ -3110,11 +3240,7 @@ func (s *Server) handleAdminUpdateCabMember(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	m.Status = status
-	if roleStr != "" {
-		m.Role = cloudstore.MemberRole(roleStr)
-	} else if m.Role == "" {
-		m.Role = cloudstore.RoleMember
-	}
+	m.Role = cloudstore.RoleMember
 	m.UpdatedAt = time.Now().UTC()
 	if err := s.store.UpsertCabMember(r.Context(), m); err != nil {
 		s.cfg.Logger.Error("UpsertCabMember failed on admin update", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)

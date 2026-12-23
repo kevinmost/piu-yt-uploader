@@ -695,6 +695,58 @@ func TestZeroPIIAuthInvitesJoinPINAndPrivateClips(t *testing.T) {
 		t.Fatalf("blocked rejoin = %d, want 403", blkJoin.StatusCode)
 	}
 
+	// Legacy per-cab admin role grants NO admin access; promote/remove works at arcade level only.
+	if err := st.UpsertCabMember(context.Background(), cloudstore.CabMember{
+		CabID:       "club-cab-1",
+		ArcadeSlug:  "club-arcade",
+		UserSub:     "sub-bob",
+		DisplayName: "Bob",
+		Status:      cloudstore.MemberApproved,
+		Role:        cloudstore.RoleAdmin,
+	}); err != nil {
+		t.Fatalf("seed legacy cab admin: %v", err)
+	}
+	legacyOverview, _ := bobCl.Get(ts.URL + "/api/arcades/club-arcade/admin/overview")
+	_ = legacyOverview.Body.Close()
+	if legacyOverview.StatusCode != http.StatusForbidden {
+		t.Fatalf("legacy cab admin overview = %d, want 403", legacyOverview.StatusCode)
+	}
+
+	// Promote Bob to Arcade Admin directly.
+	addAdminResp, err := ownerCl.Post(ts.URL+"/api/arcades/club-arcade/admin/admins", "application/json",
+		bytes.NewBufferString(`{"user_sub":"sub-bob"}`))
+	if err != nil || addAdminResp.StatusCode != http.StatusOK {
+		t.Fatalf("add arcade admin failed: status=%v err=%v", addAdminResp.StatusCode, err)
+	}
+	_ = addAdminResp.Body.Close()
+
+	bobOverview, _ := bobCl.Get(ts.URL + "/api/arcades/club-arcade/admin/overview")
+	_ = bobOverview.Body.Close()
+	if bobOverview.StatusCode != http.StatusOK {
+		t.Fatalf("promoted arcade admin overview = %d, want 200", bobOverview.StatusCode)
+	}
+
+	// Owner cannot remove themselves.
+	rmOwnerReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/arcades/club-arcade/admin/admins/sub-owner-a", nil)
+	rmOwnerResp, _ := ownerCl.Do(rmOwnerReq)
+	_ = rmOwnerResp.Body.Close()
+	if rmOwnerResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("remove owner status = %d, want 400", rmOwnerResp.StatusCode)
+	}
+
+	// Remove Bob as Arcade Admin -> loses admin overview access immediately.
+	rmBobReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/arcades/club-arcade/admin/admins/sub-bob", nil)
+	rmBobResp, _ := ownerCl.Do(rmBobReq)
+	_ = rmBobResp.Body.Close()
+	if rmBobResp.StatusCode != http.StatusOK {
+		t.Fatalf("remove arcade admin status = %d, want 200", rmBobResp.StatusCode)
+	}
+	bobOverviewAfter, _ := bobCl.Get(ts.URL + "/api/arcades/club-arcade/admin/overview")
+	_ = bobOverviewAfter.Body.Close()
+	if bobOverviewAfter.StatusCode != http.StatusForbidden {
+		t.Fatalf("demoted admin overview = %d, want 403", bobOverviewAfter.StatusCode)
+	}
+
 	// Confirm zero Google PII leaked into structured logs.
 	assertNoPII(t, "server logs", logBuf.String())
 }

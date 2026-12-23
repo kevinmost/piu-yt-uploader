@@ -12,7 +12,7 @@ import { ensureTimezoneOption, getSortedTimezones } from "../lib/timezones";
 import type {
   AdminArcadeSettings,
   AdminCabSummary,
-  CabMemberRole,
+  ArcadeAdminUser,
   CabMemberView,
   InviteCodeItem,
 } from "../types";
@@ -153,13 +153,17 @@ export function AdminView({
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsStatus, setSettingsStatus] = useState<StatusMessage | null>(null);
 
-  // Co-Admin invites
+  // Arcade Admins & invites
+  const [adminUsers, setAdminUsers] = useState<ArcadeAdminUser[]>([]);
+  const [busyAdmins, setBusyAdmins] = useState<Record<string, boolean>>({});
   const [coAdminInvites, setCoAdminInvites] = useState<InviteCodeItem[]>([]);
   const [inviteLabel, setInviteLabel] = useState("");
   const [creatingInvite, setCreatingInvite] = useState(false);
   const [freshInviteCode, setFreshInviteCode] = useState("");
   const [copiedCode, setCopiedCode] = useState("");
   const [revokingCodes, setRevokingCodes] = useState<Record<string, boolean>>({});
+
+  const adminSubSet = useMemo(() => new Set(adminUsers.map((a) => a.user_sub)), [adminUsers]);
 
   const [cabs, setCabs] = useState<AdminCabSummary[]>([]);
   const [drafts, setDrafts] = useState<Record<string, CabDraft>>({});
@@ -219,6 +223,7 @@ export function AdminView({
         if (!mountedRef.current) return;
 
         setArcadeAdmin(Boolean(data.is_arcade_admin));
+        setAdminUsers(data.admin_users || []);
         setCoAdminInvites(data.coadmin_invites || []);
         setServerVersion(data.server_version || "");
         setDesiredDaemonVersion(data.desired_daemon_version || "");
@@ -480,13 +485,12 @@ export function AdminView({
     cabID: string,
     member: CabMemberView,
     status: "approved" | "blocked",
-    role: CabMemberRole,
   ) => {
     const key = `${cabID}:${member.user_sub}`;
     onAlert("");
     setBusyMembers((prev) => ({ ...prev, [key]: true }));
     try {
-      const { member: updated } = await api.updateMember(cabID, member.user_sub, { status, role });
+      const { membership: updated } = await api.updateMember(cabID, member.user_sub, { status });
       if (!mountedRef.current) return;
       setCabs((prev) =>
         prev.map((c) =>
@@ -510,6 +514,78 @@ export function AdminView({
         setBusyMembers((prev) => {
           const next = { ...prev };
           delete next[key];
+          return next;
+        });
+      }
+    }
+  };
+
+  const handlePromoteToArcadeAdmin = async (
+    userSub: string,
+    approveCabID?: string,
+    pendingMember?: CabMemberView,
+  ) => {
+    const busyKey = approveCabID ? `${approveCabID}:${userSub}` : userSub;
+    onAlert("");
+    setBusyAdmins((prev) => ({ ...prev, [userSub]: true }));
+    if (approveCabID) {
+      setBusyMembers((prev) => ({ ...prev, [busyKey]: true }));
+    }
+    try {
+      if (approveCabID && pendingMember) {
+        await api.updateMember(approveCabID, userSub, { status: "approved" });
+      }
+      const { admin_users: nextAdmins } = await api.addArcadeAdmin(userSub);
+      if (!mountedRef.current) return;
+      setAdminUsers(nextAdmins || []);
+      await loadOverview(true);
+      onCabsChanged?.();
+    } catch (err) {
+      if (mountedRef.current) {
+        onAlert(err instanceof Error ? err.message : "Failed to promote user to Arcade Admin.");
+      }
+    } finally {
+      if (mountedRef.current) {
+        setBusyAdmins((prev) => {
+          const next = { ...prev };
+          delete next[userSub];
+          return next;
+        });
+        if (approveCabID) {
+          setBusyMembers((prev) => {
+            const next = { ...prev };
+            delete next[busyKey];
+            return next;
+          });
+        }
+      }
+    }
+  };
+
+  const handleRemoveArcadeAdmin = async (admin: ArcadeAdminUser) => {
+    if (
+      !window.confirm(
+        `Remove ${admin.display_name} as an Arcade Admin? They will lose admin access to all cabs in this arcade.`,
+      )
+    ) {
+      return;
+    }
+    onAlert("");
+    setBusyAdmins((prev) => ({ ...prev, [admin.user_sub]: true }));
+    try {
+      const { admin_users: nextAdmins } = await api.removeArcadeAdmin(admin.user_sub);
+      if (!mountedRef.current) return;
+      setAdminUsers(nextAdmins || []);
+      await loadOverview(true);
+    } catch (err) {
+      if (mountedRef.current) {
+        onAlert(err instanceof Error ? err.message : "Failed to remove Arcade Admin.");
+      }
+    } finally {
+      if (mountedRef.current) {
+        setBusyAdmins((prev) => {
+          const next = { ...prev };
+          delete next[admin.user_sub];
           return next;
         });
       }
@@ -883,40 +959,85 @@ export function AdminView({
         </section>
       ) : null}
 
-      {/* Arcade Co-Admins (arcade admin only) */}
+      {/* Arcade Admins (arcade admin only) */}
       {arcadeAdmin && arcade ? (
         <section className="space-y-4 rounded-2xl border border-border bg-surface p-4 shadow-md shadow-black/20 sm:p-5">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <div>
-              <h3 className="text-sm font-semibold text-ink">Arcade Co-Admins</h3>
+              <h3 className="text-sm font-semibold text-ink">Arcade Admins</h3>
               <p className="mt-0.5 text-xs text-muted">
-                Generate a one-time <code className="font-mono text-ink">CO-XXXX-XXXX</code> invite
-                code so another organizer can join as an arcade Co-Admin from{" "}
-                <span className="font-mono text-ink">/admin</span> — no Google emails needed.
+                Arcade Admins automatically have full access to every cab in this arcade — no
+                per-cab approval needed. Promote approved members below, or pre-authorize someone
+                with a one-time <code className="font-mono text-ink">CO-XXXX-XXXX</code> code.
               </p>
             </div>
             <span className="rounded-full border border-border-strong bg-elevated px-2.5 py-0.5 text-[11px] font-medium text-muted">
-              {arcade.coadmin_count} {arcade.coadmin_count === 1 ? "co-admin" : "co-admins"}
+              {adminUsers.length || 1 + arcade.coadmin_count}{" "}
+              {(adminUsers.length || 1 + arcade.coadmin_count) === 1 ? "admin" : "admins"}
             </span>
           </div>
 
-          <div className="flex flex-col gap-2 sm:flex-row">
-            <input
-              type="text"
-              maxLength={60}
-              value={inviteLabel}
-              onChange={(e) => setInviteLabel(e.target.value)}
-              placeholder="Optional label (e.g. Friday TO)"
-              className="min-w-0 flex-1 rounded-xl border border-border bg-bg px-3 py-2 text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
-            />
-            <button
-              type="button"
-              disabled={creatingInvite}
-              onClick={() => void handleCreateCoAdminInvite()}
-              className="shrink-0 rounded-xl bg-accent px-4 py-2 text-xs font-semibold text-white transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {creatingInvite ? "Generating…" : "Generate Co-Admin Invite"}
-            </button>
+          {adminUsers.length > 0 ? (
+            <ul className="divide-y divide-border rounded-xl border border-border bg-bg/50">
+              {adminUsers.map((admin) => {
+                const busy = Boolean(busyAdmins[admin.user_sub]);
+                return (
+                  <li
+                    key={admin.user_sub}
+                    className="flex flex-wrap items-center justify-between gap-2.5 px-3 py-2.5"
+                  >
+                    <div className="flex min-w-0 flex-wrap items-center gap-2">
+                      <span className="truncate text-sm font-medium text-ink">
+                        {admin.display_name}
+                      </span>
+                      <span
+                        className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                          admin.is_owner
+                            ? "border-accent/40 bg-accent/15 text-indigo-200"
+                            : "border-border-strong bg-elevated text-muted"
+                        }`}
+                      >
+                        {admin.is_owner ? "Owner" : "Arcade Admin"}
+                      </span>
+                    </div>
+                    {!admin.is_owner ? (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleRemoveArcadeAdmin(admin)}
+                        className="rounded-lg border border-danger/40 bg-danger/15 px-2.5 py-1 text-[11px] font-semibold text-red-200 transition hover:bg-danger/25 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {busy ? "Removing…" : "Remove Admin"}
+                      </button>
+                    ) : null}
+                  </li>
+                );
+              })}
+            </ul>
+          ) : null}
+
+          <div className="space-y-3 border-t border-border/60 pt-3">
+            <div className="text-xs font-medium text-muted">
+              Invite a new admin (redeemed at <span className="font-mono text-ink">/admin</span>)
+            </div>
+            <div className="flex flex-col gap-2 sm:flex-row">
+              <input
+                type="text"
+                maxLength={60}
+                value={inviteLabel}
+                onChange={(e) => setInviteLabel(e.target.value)}
+                placeholder="Optional label (e.g. Friday TO)"
+                className="min-w-0 flex-1 rounded-xl border border-border bg-bg px-3 py-2 text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
+              />
+              <button
+                type="button"
+                disabled={creatingInvite}
+                onClick={() => void handleCreateCoAdminInvite()}
+                className="shrink-0 rounded-xl bg-accent px-4 py-2 text-xs font-semibold text-white transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {creatingInvite ? "Generating…" : "Generate Co-Admin Invite"}
+              </button>
+            </div>
           </div>
 
           {freshInviteCode ? (
@@ -1190,7 +1311,9 @@ export function AdminView({
             const approvedMembers = members
               .filter((m) => m.status === "approved")
               .sort((a, b) => {
-                if (a.role !== b.role) return a.role === "admin" ? -1 : 1;
+                const aAdmin = adminSubSet.has(a.user_sub);
+                const bAdmin = adminSubSet.has(b.user_sub);
+                if (aAdmin !== bAdmin) return aAdmin ? -1 : 1;
                 return a.display_name.localeCompare(b.display_name);
               });
             const blockedMembers = members.filter((m) => m.status === "blocked");
@@ -1412,21 +1535,25 @@ export function AdminView({
                                 type="button"
                                 disabled={busy}
                                 onClick={() =>
-                                  void handleUpdateMember(cab.id, member, "approved", "member")
+                                  void handleUpdateMember(cab.id, member, "approved")
                                 }
                                 className="rounded-lg bg-ok/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 ring-1 ring-ok/40 transition hover:bg-ok/30 disabled:opacity-50"
                               >
-                                Approve (Member)
+                                Approve
                               </button>
                               <button
                                 type="button"
                                 disabled={busy}
                                 onClick={() =>
-                                  void handleUpdateMember(cab.id, member, "approved", "admin")
+                                  void handlePromoteToArcadeAdmin(
+                                    member.user_sub,
+                                    cab.id,
+                                    member,
+                                  )
                                 }
                                 className="rounded-lg bg-accent/20 px-2.5 py-1 text-[11px] font-semibold text-indigo-200 ring-1 ring-accent/40 transition hover:bg-accent/30 disabled:opacity-50"
                               >
-                                Approve (Admin)
+                                Approve as Arcade Admin
                               </button>
                               <button
                                 type="button"
@@ -1440,7 +1567,7 @@ export function AdminView({
                                 type="button"
                                 disabled={busy}
                                 onClick={() =>
-                                  void handleUpdateMember(cab.id, member, "blocked", "member")
+                                  void handleUpdateMember(cab.id, member, "blocked")
                                 }
                                 className="rounded-lg border border-danger/40 bg-danger/15 px-2.5 py-1 text-[11px] font-semibold text-red-200 transition hover:bg-danger/25 disabled:opacity-50"
                               >
@@ -1454,51 +1581,57 @@ export function AdminView({
                   </div>
                 ) : null}
 
-                {/* Members & Admins 2-column table */}
+                {/* Approved Cab Members 2-column table */}
                 <div className="space-y-2">
                   <div className="text-xs font-medium text-muted">
-                    Members &amp; Admins ({approvedMembers.length})
+                    Approved Cab Members ({approvedMembers.length})
                   </div>
                   <div className="overflow-hidden rounded-xl border border-border bg-bg/60">
                     {approvedMembers.length === 0 ? (
                       <div className="px-3 py-3 text-xs text-subtle">
-                        No approved cabinet members yet. Arcade admins always have full access.
+                        No approved cabinet members yet. Arcade Admins always have full access to
+                        every cab automatically.
                       </div>
                     ) : (
                       <table className="w-full text-left text-xs">
                         <thead className="border-b border-border text-[11px] font-medium uppercase tracking-wide text-subtle">
                           <tr>
                             <th className="px-3 py-2">Display Name</th>
-                            <th className="px-3 py-2 text-right">Role &amp; Actions</th>
+                            <th className="px-3 py-2 text-right">Actions</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-border/70">
                           {approvedMembers.map((member) => {
-                            const busy = Boolean(busyMembers[`${cab.id}:${member.user_sub}`]);
+                            const busy =
+                              Boolean(busyMembers[`${cab.id}:${member.user_sub}`]) ||
+                              Boolean(busyAdmins[member.user_sub]);
+                            const isArcAdmin = adminSubSet.has(member.user_sub);
                             return (
                               <tr key={member.user_sub}>
                                 <td className="px-3 py-2.5 font-medium text-ink">
-                                  {member.display_name}
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span>{member.display_name}</span>
+                                    {isArcAdmin ? (
+                                      <span className="rounded-full border border-accent/40 bg-accent/15 px-2 py-0.5 text-[10px] font-medium text-indigo-200">
+                                        Arcade Admin
+                                      </span>
+                                    ) : null}
+                                  </div>
                                 </td>
                                 <td className="px-3 py-2.5">
                                   <div className="flex flex-wrap items-center justify-end gap-2">
-                                    <select
-                                      aria-label={`Role for ${member.display_name}`}
-                                      disabled={busy}
-                                      value={member.role}
-                                      onChange={(e) =>
-                                        void handleUpdateMember(
-                                          cab.id,
-                                          member,
-                                          "approved",
-                                          e.target.value as CabMemberRole,
-                                        )
-                                      }
-                                      className="rounded-lg border border-border bg-surface px-2.5 py-1 text-xs font-medium text-ink focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30 disabled:opacity-50"
-                                    >
-                                      <option value="admin">Admin</option>
-                                      <option value="member">Member</option>
-                                    </select>
+                                    {!isArcAdmin ? (
+                                      <button
+                                        type="button"
+                                        disabled={busy}
+                                        onClick={() =>
+                                          void handlePromoteToArcadeAdmin(member.user_sub)
+                                        }
+                                        className="rounded-lg bg-accent/20 px-2.5 py-1 text-[11px] font-semibold text-indigo-200 ring-1 ring-accent/40 transition hover:bg-accent/30 disabled:opacity-50"
+                                      >
+                                        Make Arcade Admin
+                                      </button>
+                                    ) : null}
                                     <button
                                       type="button"
                                       disabled={busy}
@@ -1513,12 +1646,7 @@ export function AdminView({
                                       type="button"
                                       disabled={busy}
                                       onClick={() =>
-                                        void handleUpdateMember(
-                                          cab.id,
-                                          member,
-                                          "blocked",
-                                          "member",
-                                        )
+                                        void handleUpdateMember(cab.id, member, "blocked")
                                       }
                                       className="rounded-lg border border-danger/40 bg-danger/15 px-2.5 py-1 text-[11px] font-semibold text-red-200 transition hover:bg-danger/25 disabled:opacity-50"
                                     >
@@ -1557,7 +1685,7 @@ export function AdminView({
                               type="button"
                               disabled={busy}
                               onClick={() =>
-                                void handleUpdateMember(cab.id, member, "approved", "member")
+                                void handleUpdateMember(cab.id, member, "approved")
                               }
                               className="shrink-0 rounded-lg border border-border-strong bg-elevated px-2.5 py-1 text-[11px] font-medium text-ink transition hover:bg-border disabled:opacity-50"
                             >

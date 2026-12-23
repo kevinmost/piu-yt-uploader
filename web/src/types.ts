@@ -277,10 +277,17 @@ export interface AdminCabSummary {
   members: CabMemberView[];
 }
 
+export interface ArcadeAdminUser {
+  user_sub: string;
+  display_name: string;
+  is_owner: boolean;
+}
+
 export interface AdminOverviewResponse {
   arcade: AdminArcadeSettings;
   is_arcade_admin: boolean;
   is_arcade_owner: boolean;
+  admin_users?: ArcadeAdminUser[];
   coadmin_invites?: InviteCodeItem[];
   server_version: string;
   desired_daemon_version: string;
@@ -321,11 +328,10 @@ export interface UpdateCabResponse {
 
 export interface UpdateMemberRequest {
   status: "approved" | "blocked";
-  role: "member" | "admin";
 }
 
 export interface UpdateMemberResponse {
-  member: CabMemberView;
+  membership: CabMemberView;
 }
 
 export interface RotateTokenResponse {
