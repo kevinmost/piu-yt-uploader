@@ -14,9 +14,9 @@ import (
 
 const (
 	// SpriteTileWidth is the pixel width of each storyboard thumbnail tile.
-	SpriteTileWidth = 240
+	SpriteTileWidth = 480
 	// SpriteTileHeight is the pixel height of each storyboard thumbnail tile (even for yuv420p).
-	SpriteTileHeight = 136
+	SpriteTileHeight = 270
 	// SpriteCols is the fixed number of thumbnail columns per sprite sheet.
 	SpriteCols = 10
 	// SpriteIntervalSec is the sampling interval in seconds between consecutive tiles.
@@ -104,8 +104,8 @@ func (m *DVRManager) EnsureStoryboard(ctx context.Context, chunk DVRChunk) (Stor
 	vf := buildStoryboardFilter(cols, rows)
 
 	attempts := [][]string{
-		{"-y", "-hide_banner", "-loglevel", "error", "-skip_frame", "nokey", "-i", chunk.Path, "-vf", vf, "-frames:v", "1", "-q:v", "7", tmpPath},
-		{"-y", "-hide_banner", "-loglevel", "error", "-i", chunk.Path, "-vf", vf, "-frames:v", "1", "-q:v", "7", tmpPath},
+		{"-y", "-hide_banner", "-loglevel", "error", "-skip_frame", "nokey", "-i", chunk.Path, "-vf", vf, "-frames:v", "1", "-q:v", "5", tmpPath},
+		{"-y", "-hide_banner", "-loglevel", "error", "-i", chunk.Path, "-vf", vf, "-frames:v", "1", "-q:v", "5", tmpPath},
 	}
 
 	var lastErr error

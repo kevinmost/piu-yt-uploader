@@ -43,7 +43,7 @@ func TestBuildStoryboardFilterAndEvenDims(t *testing.T) {
 		t.Fatalf("sprite tile dimensions must be even for yuv420p, got %dx%d", SpriteTileWidth, SpriteTileHeight)
 	}
 	vf := buildStoryboardFilter(10, 6)
-	want := "fps=1/5,scale=w=240:h=136:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1,pad=w=240:h=136:x=(ow-iw)/2:y=(oh-ih)/2:color=black,tile=10x6"
+	want := "fps=1/5,scale=w=480:h=270:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1,pad=w=480:h=270:x=(ow-iw)/2:y=(oh-ih)/2:color=black,tile=10x6"
 	if vf != want {
 		t.Fatalf("buildStoryboardFilter(10, 6) = %q, want %q", vf, want)
 	}

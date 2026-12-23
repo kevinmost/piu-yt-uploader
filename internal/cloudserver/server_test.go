@@ -1726,3 +1726,70 @@ func TestDeleteClipAndBlobCleanup(t *testing.T) {
 		t.Fatalf("second DELETE status = %d, want 404", code)
 	}
 }
+
+func TestSecurityHeadersAndSecurityTxt(t *testing.T) {
+	tmp := t.TempDir()
+	box, err := crypto.NewBox(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := cloudstore.OpenSQLite(filepath.Join(tmp, "test.db"), box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	blobs, err := cloudstore.OpenDiskBlobStore(filepath.Join(tmp, "blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blobs.Close()
+
+	// SecureCookies=true enables HSTS; ContactEmail populates security.txt.
+	srv := New(st, blobs, nil, Config{
+		PublicBaseURL: "https://example.test",
+		SecureCookies: true,
+		ContactEmail:  "sec@example.test",
+	})
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/.well-known/security.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("security.txt status = %d, want 200", resp.StatusCode)
+	}
+	if hsts := resp.Header.Get("Strict-Transport-Security"); !strings.Contains(hsts, "max-age=31536000") {
+		t.Fatalf("Strict-Transport-Security = %q, want max-age=31536000", hsts)
+	}
+	txt := string(body)
+	for _, want := range []string{
+		"Contact: mailto:sec@example.test",
+		"Canonical: https://example.test/.well-known/security.txt",
+		"Expires: ",
+	} {
+		if !strings.Contains(txt, want) {
+			t.Fatalf("security.txt missing %q:\n%s", want, txt)
+		}
+	}
+
+	// SecureCookies=false omits HSTS for local HTTP dev.
+	httpSrv := New(st, blobs, nil, Config{PublicBaseURL: "http://localhost:8080", SecureCookies: false})
+	hts := httptest.NewServer(httpSrv)
+	defer hts.Close()
+	hresp, err := http.Get(hts.URL + "/robots.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rbody, _ := io.ReadAll(hresp.Body)
+	_ = hresp.Body.Close()
+	if hsts := hresp.Header.Get("Strict-Transport-Security"); hsts != "" {
+		t.Fatalf("expected no HSTS on HTTP, got %q", hsts)
+	}
+	if !strings.Contains(string(rbody), "Allow: /.well-known/security.txt") {
+		t.Fatalf("robots.txt missing security.txt Allow line: %q", string(rbody))
+	}
+}

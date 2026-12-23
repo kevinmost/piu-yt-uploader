@@ -117,6 +117,14 @@ run = "fnox exec -- bash deploy/store-hub-oauth.sh"
 description = "Guided setup to store a scoped Cloudflare DNS API token in fnox.toml for automatic DNS setup"
 run = "fnox exec -- bash deploy/store-cloudflare-token.sh"
 
+[tasks."cf:dmarc"]
+description = "Create or update the Cloudflare _dmarc TXT record (pass -- --policy reject to reject spoofed mail)"
+run = "fnox exec -- bash deploy/cf-dmarc.sh apply"
+
+[tasks.doctor]
+description = "Check live domain security posture (DMARC, HSTS, /.well-known/security.txt) using fnox config"
+run = "fnox exec -- bash deploy/cf-dmarc.sh check"
+
 [tasks."fnox:store-r2-credentials"]
 description = "Guided setup to store Cloudflare R2 preview storage credentials in fnox.toml"
 run = "fnox exec -- bash deploy/store-r2-credentials.sh"

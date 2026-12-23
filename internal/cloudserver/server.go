@@ -44,7 +44,7 @@ const (
 	defaultReleaseRepo   = "kevinmost/stream-cab"
 	defaultTitlePrefix   = "Cab Clip"
 	defaultTimezone      = "UTC"
-	robotsTxtBody        = "User-agent: *\nAllow: /$\nAllow: /privacy\nAllow: /terms\nAllow: /favicon.svg\nDisallow: /\n"
+	robotsTxtBody        = "User-agent: *\nAllow: /$\nAllow: /privacy\nAllow: /terms\nAllow: /favicon.svg\nAllow: /.well-known/security.txt\nDisallow: /\n"
 	oauthStateTTL        = 10 * time.Minute
 	presignPutTTL        = 10 * time.Minute
 	presignGetTTL        = 15 * time.Minute
@@ -57,7 +57,7 @@ const (
 	autoFlushStaleThreshold = 20 * time.Second
 	clipRetention           = 24 * time.Hour
 	inviteTTL            = 14 * 24 * time.Hour
-	maxSpriteBytes       = 5 << 20
+	maxSpriteBytes       = 8 << 20
 	maxFallbackReadBytes = 64 << 20
 	releaseCacheTTL      = 10 * time.Minute
 	releaseErrCacheTTL   = 5 * time.Minute
@@ -210,6 +210,9 @@ func (s *Server) applySecurityHeaders(w http.ResponseWriter) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "no-referrer")
+	if s.cfg.SecureCookies {
+		w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+	}
 
 	imgSrc := "'self' data:"
 	mediaSrc := "'self' blob:"
@@ -284,6 +287,23 @@ func (s *Server) registerRoutes() {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("Cache-Control", "public, max-age=3600")
 		_, _ = io.WriteString(w, robotsTxtBody)
+	})
+	s.mux.HandleFunc("GET /.well-known/security.txt", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		var b strings.Builder
+		if s.cfg.ContactEmail != "" {
+			fmt.Fprintf(&b, "Contact: mailto:%s\n", s.cfg.ContactEmail)
+		} else if s.cfg.ReleaseRepo != "" {
+			fmt.Fprintf(&b, "Contact: https://github.com/%s/security/advisories/new\n", s.cfg.ReleaseRepo)
+		}
+		if base := s.requestBaseURL(r); base != "" {
+			fmt.Fprintf(&b, "Canonical: %s/.well-known/security.txt\n", base)
+		}
+		b.WriteString("Preferred-Languages: en\n")
+		expires := time.Now().UTC().AddDate(1, 0, 0).Format(time.RFC3339)
+		fmt.Fprintf(&b, "Expires: %s\n", expires)
+		_, _ = io.WriteString(w, b.String())
 	})
 	staticHandler := http.StripPrefix("/static/", http.FileServer(http.FS(sub)))
 	s.mux.Handle("GET /static/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
