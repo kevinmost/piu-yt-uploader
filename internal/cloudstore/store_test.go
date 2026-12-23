@@ -737,3 +737,80 @@ func TestDiskBlobStoreOpenRangeAndPackedTimeline(t *testing.T) {
 		t.Fatalf("packed metadata mismatch after SQLite round-trip: %+v", tl.Chunks[0])
 	}
 }
+
+func TestSQLiteGameTagsAndTimelineAnnotations(t *testing.T) {
+	ctx := context.Background()
+	st := openTestSQLite(t)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := st.UpsertArcadeProfile(ctx, ArcadeProfile{
+		ArcadeSlug:  "piu-arc",
+		UserSub:     "sub-1",
+		DisplayName: "Kevin",
+	}); err != nil {
+		t.Fatalf("UpsertArcadeProfile: %v", err)
+	}
+	if err := st.UpdateArcadeProfileYouTubeTokens(ctx, "piu-arc", "sub-1", "acc-1", "ref-1", now.Add(time.Hour)); err != nil {
+		t.Fatalf("UpdateArcadeProfileYouTubeTokens: %v", err)
+	}
+	if err := st.SetArcadeProfileGameTag(ctx, "piu-arc", "sub-1", "piu_phoenix_2", "OCTANE#5357"); err != nil {
+		t.Fatalf("SetArcadeProfileGameTag: %v", err)
+	}
+	// Display name and YouTube tokens must be preserved.
+	prof, err := st.GetArcadeProfile(ctx, "piu-arc", "sub-1")
+	if err != nil {
+		t.Fatalf("GetArcadeProfile: %v", err)
+	}
+	if prof.DisplayName != "Kevin" || prof.YouTubeRefreshToken != "ref-1" || prof.GameTags["piu_phoenix_2"] != "OCTANE#5357" {
+		t.Fatalf("unexpected profile after SetArcadeProfileGameTag: %+v", prof)
+	}
+
+	// Clearing removes the tag without disturbing DisplayName.
+	if err := st.SetArcadeProfileGameTag(ctx, "piu-arc", "sub-1", "piu_phoenix_2", ""); err != nil {
+		t.Fatalf("SetArcadeProfileGameTag clear: %v", err)
+	}
+	prof2, err := st.GetArcadeProfile(ctx, "piu-arc", "sub-1")
+	if err != nil || prof2.DisplayName != "Kevin" || prof2.GameTags["piu_phoenix_2"] != "" {
+		t.Fatalf("unexpected profile after clear: %+v, err=%v", prof2, err)
+	}
+
+	// UpsertCab persists GameType & OBSCaptureSource; Heartbeat persists OBSSources without wiping them.
+	if err := st.UpsertCab(ctx, Cab{
+		ID:               "cab-piu",
+		ArcadeSlug:       "piu-arc",
+		Name:             "PIU Cab",
+		GameType:         "piu_phoenix_2",
+		OBSCaptureSource: "Capture Card",
+		DaemonTokenHash:  "hash-piu",
+	}); err != nil {
+		t.Fatalf("UpsertCab: %v", err)
+	}
+	if err := st.UpdateCabHeartbeat(ctx, "cab-piu", CabHeartbeat{
+		OBSConnected:    true,
+		RecordingActive: true,
+		OBSSources:      []string{"Capture Card", "Pad Cam"},
+		SeenAt:          now,
+	}); err != nil {
+		t.Fatalf("UpdateCabHeartbeat: %v", err)
+	}
+	cab, err := st.GetCab(ctx, "cab-piu")
+	if err != nil || cab.GameType != "piu_phoenix_2" || cab.OBSCaptureSource != "Capture Card" || len(cab.OBSSources) != 2 {
+		t.Fatalf("unexpected cab: %+v, err=%v", cab, err)
+	}
+
+	// Timeline annotations round-trip.
+	if err := st.UpsertCabTimeline(ctx, CabTimeline{
+		CabID:      "cab-piu",
+		ArcadeSlug: "piu-arc",
+		Annotations: []DVRAnnotation{
+			{StartTime: now.Add(-5 * time.Minute), EndTime: now, RawTags: []string{"OCTANE#5357"}},
+		},
+		UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("UpsertCabTimeline: %v", err)
+	}
+	tl, err := st.GetCabTimeline(ctx, "cab-piu")
+	if err != nil || len(tl.Annotations) != 1 || tl.Annotations[0].RawTags[0] != "OCTANE#5357" {
+		t.Fatalf("unexpected timeline annotations: %+v, err=%v", tl, err)
+	}
+}

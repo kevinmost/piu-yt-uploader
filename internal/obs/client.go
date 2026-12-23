@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,21 +30,44 @@ const (
 
 	// EventSubscriptionConfig (1 << 1) covers CurrentProfileChanged.
 	eventSubscriptionConfig = 1 << 1
+	// EventSubscriptionInputs (1 << 3) covers InputCreated, InputRemoved, InputNameChanged.
+	eventSubscriptionInputs = 1 << 3
 	// EventSubscriptionOutputs (1 << 6) covers RecordStateChanged and RecordFileChanged.
 	eventSubscriptionOutputs = 1 << 6
 )
 
 // Status describes the live state of OBS and its continuous recording output.
 type Status struct {
-	Connected         bool   `json:"connected"`
-	RecordingActive   bool   `json:"recording_active"`
-	OBSVersion        string `json:"obs_version,omitempty"`
-	RecordDirectory   string `json:"-"`
-	CurrentRecordPath string `json:"-"`
-	ProfileChecked    bool   `json:"-"`
-	SplitConfigOK     bool   `json:"-"`
-	ConfigWarning     string `json:"-"`
-	Error             string `json:"error,omitempty"`
+	Connected         bool     `json:"connected"`
+	RecordingActive   bool     `json:"recording_active"`
+	OBSVersion        string   `json:"obs_version,omitempty"`
+	InputSources      []string `json:"-"`
+	RecordDirectory   string   `json:"-"`
+	CurrentRecordPath string   `json:"-"`
+	ProfileChecked    bool     `json:"-"`
+	SplitConfigOK     bool     `json:"-"`
+	ConfigWarning     string   `json:"-"`
+	Error             string   `json:"error,omitempty"`
+}
+
+func statusEqual(a, b Status) bool {
+	return a.Connected == b.Connected &&
+		a.RecordingActive == b.RecordingActive &&
+		a.OBSVersion == b.OBSVersion &&
+		a.RecordDirectory == b.RecordDirectory &&
+		a.CurrentRecordPath == b.CurrentRecordPath &&
+		a.ProfileChecked == b.ProfileChecked &&
+		a.SplitConfigOK == b.SplitConfigOK &&
+		a.ConfigWarning == b.ConfigWarning &&
+		a.Error == b.Error &&
+		slices.Equal(a.InputSources, b.InputSources)
+}
+
+func cloneStatus(s Status) Status {
+	if s.InputSources != nil {
+		s.InputSources = append([]string(nil), s.InputSources...)
+	}
+	return s
 }
 
 // Client maintains a persistent OBS WebSocket v5 connection.
@@ -127,18 +152,18 @@ func (c *Client) OnRecordChunkClosed(fn func(string)) {
 func (c *Client) Status() Status {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.status
+	return cloneStatus(c.status)
 }
 
 func (c *Client) updateStatus(mutate func(*Status)) {
 	c.mu.Lock()
-	prev := c.status
+	prev := cloneStatus(c.status)
 	mutate(&c.status)
-	curr := c.status
+	curr := cloneStatus(c.status)
 	cb := c.onStatus
 	c.mu.Unlock()
 
-	if prev != curr && cb != nil {
+	if !statusEqual(prev, curr) && cb != nil {
 		cb(curr)
 	}
 }
@@ -258,7 +283,7 @@ func (c *Client) dialAndIdentify(ctx context.Context) (*websocket.Conn, helloDat
 	// Step 2: Send Identify (op 1).
 	ident := identifyData{
 		RPCVersion:         1,
-		EventSubscriptions: eventSubscriptionOutputs | eventSubscriptionConfig,
+		EventSubscriptions: eventSubscriptionOutputs | eventSubscriptionConfig | eventSubscriptionInputs,
 	}
 	if hello.Authentication != nil {
 		if c.password == "" {
@@ -450,6 +475,20 @@ func (c *Client) syncInitialState(ctx context.Context) {
 	profCtx, profCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer profCancel()
 	c.refreshProfileConfig(profCtx)
+
+	// 5. Fetch OBS input sources for game detection source picker.
+	c.refreshInputSources(profCtx)
+}
+
+func (c *Client) refreshInputSources(ctx context.Context) {
+	sources, err := c.GetInputList(ctx)
+	if err != nil {
+		c.logger.Debug("GetInputList failed", "err", err)
+		return
+	}
+	c.updateStatus(func(s *Status) {
+		s.InputSources = sources
+	})
 }
 
 func (c *Client) refreshRecordDirectory(ctx context.Context) {
@@ -518,6 +557,13 @@ func (c *Client) handleEvent(ev eventData) {
 			c.refreshProfileConfig(ctx)
 		}()
 
+	case "InputCreated", "InputRemoved", "InputNameChanged":
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			c.refreshInputSources(ctx)
+		}()
+
 	case "RecordStateChanged":
 		var payload struct {
 			OutputActive bool   `json:"outputActive"`
@@ -543,7 +589,7 @@ func (c *Client) handleEvent(ev eventData) {
 		isStopping := payload.OutputState == "OBS_WEBSOCKET_OUTPUT_STOPPING"
 
 		c.mu.Lock()
-		prevStatus = c.status
+		prevStatus = cloneStatus(c.status)
 		prevPath := c.status.CurrentRecordPath
 		becameRecording = payload.OutputActive && !prevStatus.RecordingActive
 		c.status.RecordingActive = payload.OutputActive
@@ -560,11 +606,11 @@ func (c *Client) handleEvent(ev eventData) {
 			c.status.CurrentRecordPath = ""
 			closedCB = c.onChunkClosed
 		}
-		currStatus = c.status
+		currStatus = cloneStatus(c.status)
 		statusCB = c.onStatus
 		c.mu.Unlock()
 
-		if prevStatus != currStatus && statusCB != nil {
+		if !statusEqual(prevStatus, currStatus) && statusCB != nil {
 			statusCB(currStatus)
 		}
 		if closedPath != "" && closedCB != nil {
@@ -589,12 +635,12 @@ func (c *Client) handleEvent(ev eventData) {
 		c.setRecordDirectory(parentDir(payload.NewOutputPath))
 
 		c.mu.Lock()
-		prevStatus := c.status
+		prevStatus := cloneStatus(c.status)
 		prevPath := c.status.CurrentRecordPath
 		c.status.CurrentRecordPath = payload.NewOutputPath
 		c.status.RecordingActive = true
 		c.status.Error = ""
-		currStatus := c.status
+		currStatus := cloneStatus(c.status)
 		statusCB := c.onStatus
 		waiter := c.splitWaiter
 		if waiter != nil {
@@ -603,17 +649,17 @@ func (c *Client) handleEvent(ev eventData) {
 		closedCB := c.onChunkClosed
 		c.mu.Unlock()
 
-		if prevStatus != currStatus && statusCB != nil {
+		if !statusEqual(prevStatus, currStatus) && statusCB != nil {
 			statusCB(currStatus)
+		}
+		if prevPath != "" && closedCB != nil {
+			closedCB(prevPath)
 		}
 		if waiter != nil {
 			select {
 			case waiter <- prevPath:
 			default:
 			}
-		}
-		if prevPath != "" && closedCB != nil {
-			closedCB(prevPath)
 		}
 	}
 }
@@ -785,6 +831,82 @@ func (c *Client) SplitRecordFile(ctx context.Context) (string, error) {
 	case <-waitCtx.Done():
 		return "", fmt.Errorf("timed out waiting for OBS RecordFileChanged: %w", waitCtx.Err())
 	}
+}
+
+// GetInputList returns the sorted, deduplicated list of OBS input source names.
+func (c *Client) GetInputList(ctx context.Context) ([]string, error) {
+	resp, err := c.sendRequest(ctx, "GetInputList", nil)
+	if err != nil {
+		return nil, err
+	}
+	if !resp.RequestStatus.Result {
+		return nil, fmt.Errorf("OBS GetInputList failed (code %d): %s", resp.RequestStatus.Code, resp.RequestStatus.Comment)
+	}
+	var payload struct {
+		Inputs []struct {
+			InputName string `json:"inputName"`
+		} `json:"inputs"`
+	}
+	if err := json.Unmarshal(resp.ResponseData, &payload); err != nil {
+		return nil, fmt.Errorf("decode GetInputList response: %w", err)
+	}
+	seen := make(map[string]struct{}, len(payload.Inputs))
+	out := make([]string, 0, len(payload.Inputs))
+	for _, in := range payload.Inputs {
+		name := strings.TrimSpace(in.InputName)
+		if name == "" {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// GetSourceScreenshot captures a JPEG snapshot directly from the named OBS source
+// (independent of stream layout, overlays, or canvas scaling).
+func (c *Client) GetSourceScreenshot(ctx context.Context, sourceName string, width, height int) ([]byte, error) {
+	name := strings.TrimSpace(sourceName)
+	if name == "" {
+		return nil, errors.New("OBS source name is required")
+	}
+	reqData := map[string]any{
+		"sourceName":              name,
+		"imageFormat":             "jpeg",
+		"imageCompressionQuality": 85,
+	}
+	if width > 0 {
+		reqData["imageWidth"] = width
+	}
+	if height > 0 {
+		reqData["imageHeight"] = height
+	}
+	resp, err := c.sendRequest(ctx, "GetSourceScreenshot", reqData)
+	if err != nil {
+		return nil, err
+	}
+	if !resp.RequestStatus.Result {
+		return nil, fmt.Errorf("OBS GetSourceScreenshot failed (code %d): %s", resp.RequestStatus.Code, resp.RequestStatus.Comment)
+	}
+	var payload struct {
+		ImageData string `json:"imageData"`
+	}
+	if err := json.Unmarshal(resp.ResponseData, &payload); err != nil {
+		return nil, fmt.Errorf("decode GetSourceScreenshot response: %w", err)
+	}
+	raw := strings.TrimSpace(payload.ImageData)
+	if idx := strings.Index(raw, ","); idx >= 0 && strings.HasPrefix(raw, "data:") {
+		raw = raw[idx+1:]
+	}
+	imgBytes, err := base64.StdEncoding.DecodeString(raw)
+	if err != nil {
+		return nil, fmt.Errorf("decode source screenshot base64: %w", err)
+	}
+	return imgBytes, nil
 }
 
 func (c *Client) sendRequest(ctx context.Context, reqType string, data map[string]any) (requestResponseData, error) {

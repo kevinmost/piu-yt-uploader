@@ -355,6 +355,7 @@ func main() {
 		}
 	}
 
+	daemonCfg.DataDir = cfg.DataDir
 	dm := daemon.New(daemonCfg, obsClient, dvr, ytUploader)
 
 	obsClient.OnRecordDirectory(func(dir string) {

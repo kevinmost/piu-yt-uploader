@@ -112,14 +112,15 @@ type User struct {
 
 // ArcadeProfile stores a user's single chosen display name and optional YouTube OAuth tokens for an arcade location (zero Google PII).
 type ArcadeProfile struct {
-	ArcadeSlug          string    `json:"arcade_slug" firestore:"arcade_slug"`
-	UserSub             string    `json:"user_sub" firestore:"user_sub"`
-	DisplayName         string    `json:"display_name" firestore:"display_name"`
-	YouTubeRefreshToken string    `json:"-" firestore:"-"`
-	YouTubeAccessToken  string    `json:"-" firestore:"-"`
-	YouTubeTokenExpiry  time.Time `json:"-" firestore:"youtube_token_expiry"`
-	CreatedAt           time.Time `json:"created_at" firestore:"created_at"`
-	UpdatedAt           time.Time `json:"updated_at" firestore:"updated_at"`
+	ArcadeSlug          string            `json:"arcade_slug" firestore:"arcade_slug"`
+	UserSub             string            `json:"user_sub" firestore:"user_sub"`
+	DisplayName         string            `json:"display_name" firestore:"display_name"`
+	GameTags            map[string]string `json:"game_tags,omitempty" firestore:"game_tags,omitempty"`
+	YouTubeRefreshToken string            `json:"-" firestore:"-"`
+	YouTubeAccessToken  string            `json:"-" firestore:"-"`
+	YouTubeTokenExpiry  time.Time         `json:"-" firestore:"youtube_token_expiry"`
+	CreatedAt           time.Time         `json:"created_at" firestore:"created_at"`
+	UpdatedAt           time.Time         `json:"updated_at" firestore:"updated_at"`
 }
 
 // MemberStatus enumerates per-cab membership approval states.
@@ -162,14 +163,18 @@ type CabHeartbeat struct {
 	DVRSpanSec        float64   `json:"dvr_span_sec"`
 	OBSVersion        string    `json:"obs_version,omitempty"`
 	DaemonVersion     string    `json:"daemon_version,omitempty"`
+	OBSSources        []string  `json:"obs_sources,omitempty"`
 	SeenAt            time.Time `json:"seen_at"`
 }
 
-// Cab represents one Pump It Up capture PC and its live DVR recording state.
+// Cab represents one arcade capture PC and its live DVR recording state.
 type Cab struct {
 	ID                string    `json:"id" firestore:"-"`
 	ArcadeSlug        string    `json:"arcade_slug" firestore:"arcade_slug"`
 	Name              string    `json:"name" firestore:"name"`
+	GameType          string    `json:"game_type,omitempty" firestore:"game_type,omitempty"`
+	OBSCaptureSource  string    `json:"obs_capture_source,omitempty" firestore:"obs_capture_source,omitempty"`
+	OBSSources        []string  `json:"obs_sources,omitempty" firestore:"obs_sources,omitempty"`
 	DaemonTokenHash   string    `json:"-" firestore:"daemon_token_hash"`
 	OBSConnected      bool      `json:"obs_connected" firestore:"obs_connected"`
 	RecordingActive   bool      `json:"recording_active" firestore:"recording_active"`
@@ -194,17 +199,17 @@ func (c Cab) Online(now time.Time) bool {
 
 // DVRChunkMeta describes one completed local recording chunk and its R2 sprite sheet metadata.
 type DVRChunkMeta struct {
-	ID                string    `json:"id" firestore:"id"`
-	Filename          string    `json:"filename" firestore:"filename"`
-	StartTime         time.Time `json:"start_time" firestore:"start_time"`
-	EndTime           time.Time `json:"end_time" firestore:"end_time"`
-	DurationSec       float64   `json:"duration_sec" firestore:"duration_sec"`
-	SizeBytes         int64     `json:"size_bytes" firestore:"size_bytes"`
-	SpriteBlobKey     string    `json:"-" firestore:"sprite_blob_key"`
-	SpriteCols        int       `json:"sprite_cols" firestore:"sprite_cols"`
-	SpriteRows        int       `json:"sprite_rows" firestore:"sprite_rows"`
-	SpriteTileW       int       `json:"sprite_tile_w" firestore:"sprite_tile_w"`
-	SpriteTileH       int       `json:"sprite_tile_h" firestore:"sprite_tile_h"`
+	ID                 string    `json:"id" firestore:"id"`
+	Filename           string    `json:"filename" firestore:"filename"`
+	StartTime          time.Time `json:"start_time" firestore:"start_time"`
+	EndTime            time.Time `json:"end_time" firestore:"end_time"`
+	DurationSec        float64   `json:"duration_sec" firestore:"duration_sec"`
+	SizeBytes          int64     `json:"size_bytes" firestore:"size_bytes"`
+	SpriteBlobKey      string    `json:"-" firestore:"sprite_blob_key"`
+	SpriteCols         int       `json:"sprite_cols" firestore:"sprite_cols"`
+	SpriteRows         int       `json:"sprite_rows" firestore:"sprite_rows"`
+	SpriteTileW        int       `json:"sprite_tile_w" firestore:"sprite_tile_w"`
+	SpriteTileH        int       `json:"sprite_tile_h" firestore:"sprite_tile_h"`
 	SpriteIntervalSec  int       `json:"sprite_interval_sec" firestore:"sprite_interval_sec"`
 	SpriteFrames       int       `json:"sprite_frames" firestore:"sprite_frames"`
 	SpriteByteLen      int64     `json:"-" firestore:"sprite_byte_len,omitempty"`
@@ -213,12 +218,20 @@ type DVRChunkMeta struct {
 	WaveformIntervalMs int       `json:"waveform_interval_ms,omitempty" firestore:"waveform_interval_ms,omitempty"`
 }
 
-// CabTimeline holds the latest rolling DVR chunk manifest synced by a cab daemon.
+// DVRAnnotation represents a contiguous time span where one or more raw game tags were detected.
+type DVRAnnotation struct {
+	StartTime time.Time `json:"start_time" firestore:"start_time"`
+	EndTime   time.Time `json:"end_time" firestore:"end_time"`
+	RawTags   []string  `json:"raw_tags" firestore:"raw_tags"`
+}
+
+// CabTimeline holds the latest rolling DVR chunk manifest and annotations synced by a cab daemon.
 type CabTimeline struct {
-	CabID      string         `json:"cab_id" firestore:"cab_id"`
-	ArcadeSlug string         `json:"arcade_slug" firestore:"arcade_slug"`
-	Chunks     []DVRChunkMeta `json:"chunks" firestore:"chunks"`
-	UpdatedAt  time.Time      `json:"updated_at" firestore:"updated_at"`
+	CabID       string          `json:"cab_id" firestore:"cab_id"`
+	ArcadeSlug  string          `json:"arcade_slug" firestore:"arcade_slug"`
+	Chunks      []DVRChunkMeta  `json:"chunks" firestore:"chunks"`
+	Annotations []DVRAnnotation `json:"annotations,omitempty" firestore:"annotations,omitempty"`
+	UpdatedAt   time.Time       `json:"updated_at" firestore:"updated_at"`
 }
 
 // ClipStatus enumerates private extracted clip lifecycle states.
@@ -307,6 +320,7 @@ type Command struct {
 	Status         CommandStatus `json:"status" firestore:"status"`
 	StatusDetail   string        `json:"status_detail,omitempty" firestore:"status_detail"`
 	ErrorMessage   string        `json:"error_message,omitempty" firestore:"error_message"`
+	ResultJSON     string        `json:"result_json,omitempty" firestore:"result_json,omitempty"`
 	CreatedAt      time.Time     `json:"created_at" firestore:"created_at"`
 	UpdatedAt      time.Time     `json:"updated_at" firestore:"updated_at"`
 	ExpiresAt      time.Time     `json:"expires_at" firestore:"expires_at"`
@@ -340,6 +354,7 @@ type Store interface {
 	UpsertArcadeProfile(ctx context.Context, p ArcadeProfile) error
 	GetArcadeProfile(ctx context.Context, arcadeSlug, userSub string) (ArcadeProfile, error)
 	ListArcadeProfiles(ctx context.Context, arcadeSlug string) ([]ArcadeProfile, error)
+	SetArcadeProfileGameTag(ctx context.Context, arcadeSlug, userSub, gameType, tag string) error
 	UpdateArcadeProfileYouTubeTokens(ctx context.Context, arcadeSlug, userSub, accessToken, refreshToken string, expiry time.Time) error
 	ClearArcadeProfileYouTubeTokens(ctx context.Context, arcadeSlug, userSub string) error
 

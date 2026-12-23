@@ -2161,3 +2161,203 @@ func TestArcadeRouteAliases(t *testing.T) {
 		}
 	}
 }
+
+func TestGameDetectionAdminAndTimelineAnnotations(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	mockGoogle := newMockGoogleServer(t)
+
+	key, _ := crypto.LoadOrCreateKey("", filepath.Join(dir, "secret.key"))
+	box, _ := crypto.NewBox(key)
+	st, err := cloudstore.OpenSQLite(filepath.Join(dir, "cloud.db"), box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	blobs, err := cloudstore.OpenDiskBlobStore(filepath.Join(dir, "blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blobs.Close()
+
+	googleClient := &auth.GoogleClient{
+		ClientID:     "cid",
+		ClientSecret: "csec",
+		RedirectURL:  "http://cloud.local/auth/google/callback",
+		HTTPClient:   mockGoogle.Client(),
+		AuthURL:      mockGoogle.URL + "/auth",
+		TokenURL:     mockGoogle.URL + "/token",
+		UserInfoURL:  mockGoogle.URL + "/userinfo",
+	}
+	srv := New(st, blobs, googleClient, Config{
+		PublicBaseURL: "http://cloud.local",
+		SessionTTL:    24 * time.Hour,
+	})
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	if err := st.CreateArcade(ctx, cloudstore.Arcade{
+		Slug:     "piu-arc",
+		Name:     "PIU Arcade",
+		OwnerSub: "sub-owner-a",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const daemonTok = "piu-daemon-tok"
+	if err := st.UpsertCab(ctx, cloudstore.Cab{
+		ID:              "cab-piu",
+		ArcadeSlug:      "piu-arc",
+		Name:            "Phoenix Cab",
+		DaemonTokenHash: crypto.HashToken(daemonTok),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertArcadeProfile(ctx, cloudstore.ArcadeProfile{
+		ArcadeSlug:  "piu-arc",
+		UserSub:     "sub-alice",
+		DisplayName: "Alice",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertCabMember(ctx, cloudstore.CabMember{
+		CabID:       "cab-piu",
+		ArcadeSlug:  "piu-arc",
+		UserSub:     "sub-alice",
+		DisplayName: "Alice",
+		Status:      cloudstore.MemberApproved,
+		Role:        cloudstore.RoleMember,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ownerCl, _ := loginClient(t, ts.URL, "owner-a", "return_to=/a/piu-arc")
+	aliceCl, _ := loginClient(t, ts.URL, "alice", "return_to=/a/piu-arc")
+
+	// 1. Admin configures game_type & obs_capture_source on cab.
+	updReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/arcades/piu-arc/admin/cabs/cab-piu",
+		strings.NewReader(`{"name":"Phoenix Cab","game_type":"piu_phoenix_2","obs_capture_source":"Capture Card"}`))
+	updReq.Header.Set("Content-Type", "application/json")
+	updResp, err := ownerCl.Do(updReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = updResp.Body.Close()
+	if updResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT cab game config status = %d, want 200", updResp.StatusCode)
+	}
+
+	// 2. Non-admin cannot set game tags (prevents spoofing another player's AMPass).
+	spoofReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/arcades/piu-arc/admin/game-tags",
+		strings.NewReader(`{"user_sub":"sub-alice","game_type":"piu_phoenix_2","tag":"OCTANE#5357"}`))
+	spoofReq.Header.Set("Content-Type", "application/json")
+	spoofResp, err := aliceCl.Do(spoofReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = spoofResp.Body.Close()
+	if spoofResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("non-admin PUT game-tags status = %d, want 403", spoofResp.StatusCode)
+	}
+
+	// 3. Daemon heartbeat returns configured game_type & obs_capture_source.
+	hbReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/daemon/v1/heartbeat",
+		strings.NewReader(`{"obs_connected":true,"recording_active":true,"obs_sources":["Capture Card","Pad Cam"]}`))
+	hbReq.Header.Set("Authorization", "Bearer "+daemonTok)
+	hbReq.Header.Set("Content-Type", "application/json")
+	hbResp, err := http.DefaultClient.Do(hbReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hbOut struct {
+		GameType         string `json:"game_type"`
+		OBSCaptureSource string `json:"obs_capture_source"`
+	}
+	if err := json.NewDecoder(hbResp.Body).Decode(&hbOut); err != nil {
+		t.Fatal(err)
+	}
+	_ = hbResp.Body.Close()
+	if hbResp.StatusCode != http.StatusOK || hbOut.GameType != "piu_phoenix_2" || hbOut.OBSCaptureSource != "Capture Card" {
+		t.Fatalf("heartbeat unexpected: (%d, %+v)", hbResp.StatusCode, hbOut)
+	}
+
+	// 4. Daemon uploads timeline with an unmapped raw AMPass annotation.
+	now := time.Now().UTC().Truncate(time.Second)
+	tlBody, _ := json.Marshal(map[string]any{
+		"chunks": []map[string]any{},
+		"annotations": []map[string]any{
+			{
+				"start_time": now.Add(-6 * time.Minute),
+				"end_time":   now,
+				"raw_tags":   []string{"octane #5357"},
+			},
+		},
+	})
+	tlReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/daemon/v1/dvr/timeline", bytes.NewReader(tlBody))
+	tlReq.Header.Set("Authorization", "Bearer "+daemonTok)
+	tlReq.Header.Set("Content-Type", "application/json")
+	tlResp, err := http.DefaultClient.Do(tlReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = tlResp.Body.Close()
+	if tlResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST timeline status = %d, want 200", tlResp.StatusCode)
+	}
+
+	// 5. Admin overview surfaces OCTANE#5357 as a recent unmapped tag.
+	ovResp, err := ownerCl.Get(ts.URL + "/api/arcades/piu-arc/admin/overview")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ovOut struct {
+		RecentUnmappedTags []struct {
+			Tag string `json:"tag"`
+		} `json:"recent_unmapped_tags"`
+	}
+	if err := json.NewDecoder(ovResp.Body).Decode(&ovOut); err != nil {
+		t.Fatal(err)
+	}
+	_ = ovResp.Body.Close()
+	if len(ovOut.RecentUnmappedTags) != 1 || ovOut.RecentUnmappedTags[0].Tag != "OCTANE#5357" {
+		t.Fatalf("expected unmapped tag OCTANE#5357, got %+v", ovOut.RecentUnmappedTags)
+	}
+
+	// 6. Admin maps OCTANE#5357 -> Alice.
+	mapReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/arcades/piu-arc/admin/game-tags",
+		strings.NewReader(`{"user_sub":"sub-alice","game_type":"piu_phoenix_2","tag":"octane #5357"}`))
+	mapReq.Header.Set("Content-Type", "application/json")
+	mapResp, err := ownerCl.Do(mapReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = mapResp.Body.Close()
+	if mapResp.StatusCode != http.StatusOK {
+		t.Fatalf("admin PUT game-tags status = %d, want 200", mapResp.StatusCode)
+	}
+
+	// 7. Alice fetches timeline and retroactively sees her display name with is_me=true.
+	getTLResp, err := aliceCl.Get(ts.URL + "/api/arcades/piu-arc/cabs/cab-piu/dvr/timeline")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var getTLOut struct {
+		Annotations []struct {
+			Players []struct {
+				Label  string `json:"label"`
+				Mapped bool   `json:"mapped"`
+				IsMe   bool   `json:"is_me"`
+			} `json:"players"`
+		} `json:"annotations"`
+	}
+	if err := json.NewDecoder(getTLResp.Body).Decode(&getTLOut); err != nil {
+		t.Fatal(err)
+	}
+	_ = getTLResp.Body.Close()
+	if len(getTLOut.Annotations) != 1 || len(getTLOut.Annotations[0].Players) != 1 {
+		t.Fatalf("unexpected annotations: %+v", getTLOut.Annotations)
+	}
+	p := getTLOut.Annotations[0].Players[0]
+	if p.Label != "Alice" || !p.Mapped || !p.IsMe {
+		t.Fatalf("expected resolved player {Alice, mapped=true, is_me=true}, got %+v", p)
+	}
+}

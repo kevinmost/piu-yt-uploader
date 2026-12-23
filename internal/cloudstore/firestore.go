@@ -55,14 +55,15 @@ type fsUserDoc struct {
 }
 
 type fsArcadeProfileDoc struct {
-	ArcadeSlug             string    `firestore:"arcade_slug"`
-	UserSub                string    `firestore:"user_sub"`
-	DisplayName            string    `firestore:"display_name"`
-	YouTubeRefreshTokenEnc string    `firestore:"youtube_refresh_token_enc"`
-	YouTubeAccessTokenEnc  string    `firestore:"youtube_access_token_enc"`
-	YouTubeTokenExpiry     time.Time `firestore:"youtube_token_expiry"`
-	CreatedAt              time.Time `firestore:"created_at"`
-	UpdatedAt              time.Time `firestore:"updated_at"`
+	ArcadeSlug             string            `firestore:"arcade_slug"`
+	UserSub                string            `firestore:"user_sub"`
+	DisplayName            string            `firestore:"display_name"`
+	GameTags               map[string]string `firestore:"game_tags,omitempty"`
+	YouTubeRefreshTokenEnc string            `firestore:"youtube_refresh_token_enc"`
+	YouTubeAccessTokenEnc  string            `firestore:"youtube_access_token_enc"`
+	YouTubeTokenExpiry     time.Time         `firestore:"youtube_token_expiry"`
+	CreatedAt              time.Time         `firestore:"created_at"`
+	UpdatedAt              time.Time         `firestore:"updated_at"`
 }
 
 type fsSessionDoc struct {
@@ -125,6 +126,7 @@ type fsCommandDoc struct {
 	Status         string    `firestore:"status"`
 	StatusDetail   string    `firestore:"status_detail"`
 	ErrorMessage   string    `firestore:"error_message"`
+	ResultJSON     string    `firestore:"result_json,omitempty"`
 	CreatedAt      time.Time `firestore:"created_at"`
 	UpdatedAt      time.Time `firestore:"updated_at"`
 	ExpiresAt      time.Time `firestore:"expires_at"`
@@ -879,6 +881,7 @@ func (s *FirestoreStore) UpdateCabHeartbeat(ctx context.Context, cabID string, h
 		{Path: "dvr_span_sec", Value: hb.DVRSpanSec},
 		{Path: "obs_version", Value: hb.OBSVersion},
 		{Path: "daemon_version", Value: hb.DaemonVersion},
+		{Path: "obs_sources", Value: hb.OBSSources},
 		{Path: "last_seen_at", Value: seen},
 	})
 	if isNotFoundErr(err) {
@@ -987,6 +990,7 @@ func (s *FirestoreStore) GetArcadeProfile(ctx context.Context, arcadeSlug, userS
 		ArcadeSlug:          arcadeSlug,
 		UserSub:             userSub,
 		DisplayName:         doc.DisplayName,
+		GameTags:            doc.GameTags,
 		YouTubeRefreshToken: refresh,
 		YouTubeAccessToken:  access,
 	}
@@ -1000,6 +1004,42 @@ func (s *FirestoreStore) GetArcadeProfile(ctx context.Context, arcadeSlug, userS
 		p.UpdatedAt = doc.UpdatedAt.UTC()
 	}
 	return p, nil
+}
+
+func (s *FirestoreStore) SetArcadeProfileGameTag(ctx context.Context, arcadeSlug, userSub, gameType, tag string) error {
+	arcadeSlug = strings.ToLower(strings.TrimSpace(arcadeSlug))
+	userSub = strings.TrimSpace(userSub)
+	gameType = strings.ToLower(strings.TrimSpace(gameType))
+	tag = strings.TrimSpace(tag)
+	if arcadeSlug == "" || userSub == "" || gameType == "" {
+		return errors.New("arcade_slug, user_sub, and game_type are required")
+	}
+	now := time.Now().UTC()
+	created := now
+	tags := map[string]string{}
+	if existing, err := s.GetArcadeProfile(ctx, arcadeSlug, userSub); err == nil {
+		if !existing.CreatedAt.IsZero() {
+			created = existing.CreatedAt
+		}
+		for k, v := range existing.GameTags {
+			tags[k] = v
+		}
+	} else if !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	if tag == "" {
+		delete(tags, gameType)
+	} else {
+		tags[gameType] = tag
+	}
+	_, err := s.client.Collection("arcades").Doc(arcadeSlug).Collection("profiles").Doc(userSub).Set(ctx, map[string]any{
+		"arcade_slug": arcadeSlug,
+		"user_sub":    userSub,
+		"game_tags":   tags,
+		"created_at":  created.UTC(),
+		"updated_at":  now,
+	}, firestore.MergeAll)
+	return err
 }
 
 func (s *FirestoreStore) UpdateArcadeProfileYouTubeTokens(ctx context.Context, arcadeSlug, userSub, accessToken, refreshToken string, expiry time.Time) error {
@@ -1692,6 +1732,7 @@ func toFSCommand(c Command) fsCommandDoc {
 		Status:         string(c.Status),
 		StatusDetail:   c.StatusDetail,
 		ErrorMessage:   c.ErrorMessage,
+		ResultJSON:     c.ResultJSON,
 		CreatedAt:      c.CreatedAt.UTC(),
 		UpdatedAt:      c.UpdatedAt.UTC(),
 		ExpiresAt:      exp,
@@ -1712,6 +1753,7 @@ func fromFSCommand(d fsCommandDoc) Command {
 		Status:         CommandStatus(d.Status),
 		StatusDetail:   d.StatusDetail,
 		ErrorMessage:   d.ErrorMessage,
+		ResultJSON:     d.ResultJSON,
 		CreatedAt:      d.CreatedAt.UTC(),
 		UpdatedAt:      d.UpdatedAt.UTC(),
 		ExpiresAt:      exp,

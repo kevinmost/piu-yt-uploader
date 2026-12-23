@@ -8,7 +8,7 @@ import {
   useState,
 } from "react";
 import { formatClockTime, formatDuration, formatSpanDuration } from "../lib/hub";
-import type { CabView, DVRChunkItem } from "../types";
+import type { CabView, DVRAnnotationItem, DVRChunkItem } from "../types";
 
 export interface SplitBannerStatus {
   kind: "pending" | "ok" | "err";
@@ -18,6 +18,7 @@ export interface SplitBannerStatus {
 export interface DvrTimelineProps {
   cab: CabView;
   chunks: DVRChunkItem[];
+  annotations?: DVRAnnotationItem[];
   timezone: string;
   loading: boolean;
   extracting: boolean;
@@ -214,6 +215,7 @@ function splitBannerClasses(kind: "pending" | "ok" | "err"): string {
 export function DvrTimeline({
   cab,
   chunks,
+  annotations = [],
   timezone,
   loading,
   extracting,
@@ -232,6 +234,42 @@ export function DvrTimeline({
       : 0;
   const spanMs = Math.max(0, maxEndMs - minStartMs);
   const minSelectionMs = Math.min(MIN_CLIP_MS, Math.max(1000, spanMs));
+
+  const parsedAnnotations = useMemo(() => {
+    if (spanMs <= 0 || annotations.length === 0) return [];
+    return annotations
+      .map((ann, idx) => {
+        const rawStart = Date.parse(ann.start_time);
+        const rawEnd = Date.parse(ann.end_time);
+        if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) return null;
+        if (rawEnd < minStartMs || rawStart > maxEndMs) return null;
+        const start = clamp(rawStart, minStartMs, maxEndMs);
+        const end = clamp(Math.max(rawStart, rawEnd), minStartMs, maxEndMs);
+        const leftPct = ((start - minStartMs) / spanMs) * 100;
+        const widthPct = Math.max(0.8, ((end - start) / spanMs) * 100);
+        const isMe = ann.players.some((p) => p.is_me);
+        const anyMapped = ann.players.some((p) => p.mapped);
+        const label = ann.players.map((p) => p.label).join(" · ");
+        return {
+          key: `${ann.start_time}-${idx}`,
+          startMs: start,
+          endMs: end,
+          leftPct,
+          widthPct: Math.min(widthPct, 100 - leftPct),
+          isMe,
+          anyMapped,
+          label,
+          players: ann.players,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+  }, [annotations, maxEndMs, minStartMs, spanMs]);
+
+  const mySets = useMemo(
+    () => parsedAnnotations.filter((a) => a.isMe).slice().reverse(),
+    [parsedAnnotations],
+  );
+  const [mySetCursor, setMySetCursor] = useState(0);
 
   const [startMs, setStartMs] = useState(0);
   const [endMs, setEndMs] = useState(0);
@@ -1007,7 +1045,7 @@ export function DvrTimeline({
           <div className="space-y-2 pt-1">
             {/* Compact zoom toolbar */}
             <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <span className="font-mono text-ink/90">
                   {clampedZoom <= 1
                     ? `Full ${formatSpanDuration(spanMs / 1000)}`
@@ -1020,6 +1058,26 @@ export function DvrTimeline({
                     className="rounded-md border border-border bg-bg px-2 py-0.5 text-[11px] font-medium text-muted transition hover:border-border-strong hover:text-ink"
                   >
                     Reset
+                  </button>
+                ) : null}
+                {mySets.length > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const idx = mySetCursor % mySets.length;
+                      const target = mySets[idx];
+                      setMySetCursor((idx + 1) % mySets.length);
+                      const nextStart = target.startMs;
+                      const nextEnd = Math.min(maxEndMs, Math.max(target.endMs, nextStart + minSelectionMs));
+                      setStartMs(nextStart);
+                      setEndMs(nextEnd);
+                      setPinnedPreview("start");
+                      setValidationError("");
+                      zoomToSelection(nextStart, nextEnd);
+                    }}
+                    className="rounded-md border border-indigo-400/50 bg-indigo-500/15 px-2 py-0.5 text-[11px] font-semibold text-indigo-200 transition hover:bg-indigo-500/25"
+                  >
+                    My Sets ({mySets.length})
                   </button>
                 ) : null}
               </div>
@@ -1080,6 +1138,17 @@ export function DvrTimeline({
                 className="flex w-8 shrink-0 flex-col border-r border-border bg-surface/70 select-none"
               >
                 <div className="h-5 border-b border-border/60" />
+                {parsedAnnotations.length > 0 ? (
+                  <div
+                    className="flex h-7 items-center justify-center border-b border-border/60 text-subtle"
+                    title="Detected players"
+                  >
+                    <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                      <circle cx="12" cy="8" r="3.5" />
+                      <path d="M5 19c1.5-3.2 4-4.5 7-4.5s5.5 1.3 7 4.5" strokeLinecap="round" />
+                    </svg>
+                  </div>
+                ) : null}
                 <div
                   className="flex h-12 items-center justify-center border-b border-border/60 text-subtle"
                   title="Audio waveform"
@@ -1127,6 +1196,39 @@ export function DvrTimeline({
                       </div>
                     ))}
                   </div>
+
+                  {/* Optional detected player annotation lane */}
+                  {parsedAnnotations.length > 0 ? (
+                    <div className="relative h-7 border-b border-border/60 bg-surface/40">
+                      {parsedAnnotations.map((ann) => {
+                        const cls = ann.isMe
+                          ? "border-indigo-400/65 bg-indigo-500/25 text-indigo-100 hover:bg-indigo-500/35"
+                          : ann.anyMapped
+                            ? "border-emerald-400/50 bg-emerald-500/20 text-emerald-100 hover:bg-emerald-500/30"
+                            : "border-border-strong bg-elevated text-muted hover:text-ink";
+                        return (
+                          <button
+                            key={ann.key}
+                            type="button"
+                            title={`${ann.label} (${formatClockTime(ann.startMs, timezone, false)}–${formatClockTime(ann.endMs, timezone, false)}) — click to select`}
+                            onClick={() => {
+                              const nextStart = ann.startMs;
+                              const nextEnd = Math.min(maxEndMs, Math.max(ann.endMs, nextStart + minSelectionMs));
+                              setStartMs(nextStart);
+                              setEndMs(nextEnd);
+                              setPinnedPreview("start");
+                              setValidationError("");
+                              zoomToSelection(nextStart, nextEnd);
+                            }}
+                            style={{ left: `${ann.leftPct}%`, width: `${ann.widthPct}%` }}
+                            className={`absolute top-1 bottom-1 flex items-center overflow-hidden rounded-md border px-1.5 text-[10px] font-semibold whitespace-nowrap transition ${cls}`}
+                          >
+                            <span className="truncate">{ann.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
 
                   {/* Interactive dual-lane track */}
                   <div

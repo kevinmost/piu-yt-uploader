@@ -6,15 +6,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	_ "image/jpeg"
+	"image"
 	"io"
 	"log/slog"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/kevinmost/stream-cab/internal/cloudstore"
+	"github.com/kevinmost/stream-cab/internal/gamedetect"
 	"github.com/kevinmost/stream-cab/internal/media"
 	"github.com/kevinmost/stream-cab/internal/obs"
 	"github.com/kevinmost/stream-cab/internal/updater"
@@ -29,6 +33,8 @@ const (
 	defaultClipCacheMaxAge     = 26 * time.Hour
 	spriteFailureCooldown      = 10 * time.Minute
 	progressReportInterval     = 1500 * time.Millisecond
+	gameDetectInterval         = 3 * time.Second
+	gameDetectSyncCooldown     = 15 * time.Second
 	multipartPartMaxAttempts   = 3
 	splitUnsupportedErrMsg     = "OBS Automatic File Splitting is not enabled (run stream-cab-daemon.exe configure-obs on the cab PC, or enable Advanced → Recording → MKV + Automatic File Splitting in OBS)"
 )
@@ -40,10 +46,15 @@ type OBSController interface {
 	SplitRecordFile(ctx context.Context) (string, error)
 }
 
+type obsSourceCapturer interface {
+	GetSourceScreenshot(ctx context.Context, sourceName string, width, height int) ([]byte, error)
+}
+
 // Config configures the outbound Windows Cab Daemon.
 type Config struct {
 	ServerURL           string
 	CabToken            string
+	DataDir             string
 	DaemonVersion       string
 	ReleaseRepo         string
 	UploadWorkers       int
@@ -51,6 +62,7 @@ type Config struct {
 	HTTPClient          *http.Client
 	UploadHTTPClient    *http.Client
 	Logger              *slog.Logger
+	OCREngine           gamedetect.OCREngine
 	ApplyUpdate         func(ctx context.Context, repo, targetTag string) error
 	OnUpdated           func(targetTag string)
 	UpdateRetryCooldown time.Duration
@@ -78,26 +90,31 @@ type Daemon struct {
 	http                  *http.Client
 	uploadHTTP            *http.Client
 	logger                *slog.Logger
+	ocr                   gamedetect.OCREngine
+	annotations           *gamedetect.AnnotationTracker
 	multipartRetryBackoff time.Duration
 
 	syncMu sync.Mutex
 
-	mu                sync.Mutex
-	spriteCache       map[string]uploadedSprite
-	spriteFailUntil   map[string]time.Time
-	waveformCache     map[string]media.WaveformResult
-	waveformFailUntil map[string]time.Time
-	activeClips       map[string]struct{}
-	activeJobs        map[string]struct{}
-	activeCmds        map[string]struct{}
-	splitSupported    bool
-	recordingError    string
-	lastSplitAt       time.Time
-	wasRecording      bool
-	updating          bool
-	nextUpdateAttempt time.Time
-	uploadSem         chan struct{}
-	syncTrigger       chan struct{}
+	mu                 sync.Mutex
+	spriteCache        map[string]uploadedSprite
+	spriteFailUntil    map[string]time.Time
+	waveformCache      map[string]media.WaveformResult
+	waveformFailUntil  map[string]time.Time
+	activeClips        map[string]struct{}
+	activeJobs         map[string]struct{}
+	activeCmds         map[string]struct{}
+	splitSupported     bool
+	recordingError     string
+	gameType           string
+	obsCaptureSource   string
+	lastAnnotationSync time.Time
+	lastSplitAt        time.Time
+	wasRecording       bool
+	updating           bool
+	nextUpdateAttempt  time.Time
+	uploadSem          chan struct{}
+	syncTrigger        chan struct{}
 }
 
 // New constructs an outbound Cab Daemon.
@@ -138,6 +155,14 @@ func New(cfg Config, obsCtrl OBSController, dvr *media.DVRManager, uploader *you
 		logger = slog.Default()
 	}
 	cfg.ServerURL = strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
+	ocrEngine := cfg.OCREngine
+	if ocrEngine == nil {
+		ocrEngine = gamedetect.NewSystemOCR()
+	}
+	annPath := ""
+	if strings.TrimSpace(cfg.DataDir) != "" {
+		annPath = filepath.Join(cfg.DataDir, "annotations.json")
+	}
 
 	return &Daemon{
 		cfg:                   cfg,
@@ -147,6 +172,8 @@ func New(cfg Config, obsCtrl OBSController, dvr *media.DVRManager, uploader *you
 		http:                  client,
 		uploadHTTP:            uploadClient,
 		logger:                logger,
+		ocr:                   ocrEngine,
+		annotations:           gamedetect.NewAnnotationTracker(annPath),
 		multipartRetryBackoff: time.Second,
 		spriteCache:           make(map[string]uploadedSprite),
 		spriteFailUntil:       make(map[string]time.Time),
@@ -169,10 +196,11 @@ func (d *Daemon) NotifyDVRChanged() {
 	}
 }
 
-// Run starts the DVR sync loop, auto-split loop, cache pruning, and adaptive heartbeat loop until ctx is canceled.
+// Run starts the DVR sync loop, auto-split loop, game detection loop, cache pruning, and adaptive heartbeat loop until ctx is canceled.
 func (d *Daemon) Run(ctx context.Context) {
 	go d.dvrSyncLoop(ctx)
 	go d.autoSplitLoop(ctx)
+	go d.gameDetectionLoop(ctx)
 
 	go func() {
 		ticker := time.NewTicker(defaultCachePruneInterval)
@@ -252,6 +280,89 @@ func (d *Daemon) pruneDVRChunks() {
 	if deleted := d.dvr.PruneOldChunks(activePath); deleted > 0 {
 		d.logger.Info("Pruned expired local DVR chunks", "deleted", deleted)
 	}
+	if d.annotations != nil {
+		retention := 6 * time.Hour
+		if d.dvr.Retention() > 0 {
+			retention = d.dvr.Retention()
+		}
+		d.annotations.Prune(time.Now().UTC().Add(-retention))
+	}
+}
+
+func (d *Daemon) gameDetectionLoop(ctx context.Context) {
+	ticker := time.NewTicker(gameDetectInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			d.sampleGameDetection(ctx)
+		}
+	}
+}
+
+func (d *Daemon) sampleGameDetection(ctx context.Context) {
+	if d.obs == nil || d.ocr == nil || d.annotations == nil {
+		return
+	}
+	obsSt := d.obs.Status()
+	if !obsSt.Connected || !obsSt.RecordingActive {
+		return
+	}
+	d.mu.Lock()
+	gameType := d.gameType
+	sourceName := d.obsCaptureSource
+	d.mu.Unlock()
+	if gameType == "" || sourceName == "" {
+		return
+	}
+	res, err := d.captureAndDetect(ctx, gameType, sourceName, false)
+	if err != nil {
+		if !errors.Is(err, gamedetect.ErrOCRUnavailable) {
+			d.logger.Debug("Game detection sample failed", "game_type", gameType, "source", sourceName, "err", err)
+		}
+		return
+	}
+	if len(res.Tags) == 0 {
+		return
+	}
+	now := time.Now().UTC()
+	if d.annotations.Record(now, res.Tags) {
+		d.mu.Lock()
+		shouldSync := d.lastAnnotationSync.IsZero() || now.Sub(d.lastAnnotationSync) >= gameDetectSyncCooldown
+		if shouldSync {
+			d.lastAnnotationSync = now
+		}
+		d.mu.Unlock()
+		if shouldSync {
+			d.NotifyDVRChanged()
+		}
+	}
+}
+
+func (d *Daemon) captureAndDetect(ctx context.Context, gameType, sourceName string, includeDebug bool) (gamedetect.DetectionResult, error) {
+	det, ok := gamedetect.ForGame(gameType)
+	if !ok {
+		return gamedetect.DetectionResult{}, fmt.Errorf("unsupported game type %q", gameType)
+	}
+	capturer, ok := d.obs.(obsSourceCapturer)
+	if !ok {
+		return gamedetect.DetectionResult{}, errors.New("OBS client does not support source screenshots")
+	}
+	shotCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	jpegBytes, err := capturer.GetSourceScreenshot(shotCtx, sourceName, 1280, 720)
+	if err != nil {
+		return gamedetect.DetectionResult{}, err
+	}
+	img, _, err := image.Decode(bytes.NewReader(jpegBytes))
+	if err != nil {
+		return gamedetect.DetectionResult{}, fmt.Errorf("decode OBS screenshot: %w", err)
+	}
+	ocrCtx, ocrCancel := context.WithTimeout(ctx, 8*time.Second)
+	defer ocrCancel()
+	return det.Detect(ocrCtx, img, d.ocr, includeDebug)
 }
 
 func (d *Daemon) autoSplitLoop(ctx context.Context) {
@@ -608,10 +719,16 @@ func (d *Daemon) putChunkSpriteToServer(ctx context.Context, chunkID, spritePath
 }
 
 func (d *Daemon) postDVRTimeline(ctx context.Context, chunks []timelineChunkPayload) error {
+	var anns []cloudstore.DVRAnnotation
+	if d.annotations != nil {
+		anns = d.annotations.Snapshot()
+	}
 	payload, err := json.Marshal(struct {
-		Chunks []timelineChunkPayload `json:"chunks"`
+		Chunks      []timelineChunkPayload     `json:"chunks"`
+		Annotations []cloudstore.DVRAnnotation `json:"annotations,omitempty"`
 	}{
-		Chunks: chunks,
+		Chunks:      chunks,
+		Annotations: anns,
 	})
 	if err != nil {
 		return err
@@ -698,15 +815,17 @@ func (p *progressReader) Read(buf []byte) (int, error) {
 }
 
 type heartbeatResponse struct {
-	CabID           string               `json:"cab_id"`
-	CabName         string               `json:"cab_name"`
-	NextPollSec     int                  `json:"next_poll_sec"`
-	ServerVersion   string               `json:"server_version"`
-	DesiredVersion  string               `json:"desired_version"`
-	ReleaseRepo     string               `json:"release_repo"`
-	PendingCommands []cloudstore.Command `json:"pending_commands"`
-	PendingClips    []cloudstore.Clip    `json:"pending_clips"`
-	PendingJobs     []cloudstore.Job     `json:"pending_jobs"`
+	CabID            string               `json:"cab_id"`
+	CabName          string               `json:"cab_name"`
+	GameType         string               `json:"game_type"`
+	OBSCaptureSource string               `json:"obs_capture_source"`
+	NextPollSec      int                  `json:"next_poll_sec"`
+	ServerVersion    string               `json:"server_version"`
+	DesiredVersion   string               `json:"desired_version"`
+	ReleaseRepo      string               `json:"release_repo"`
+	PendingCommands  []cloudstore.Command `json:"pending_commands"`
+	PendingClips     []cloudstore.Clip    `json:"pending_clips"`
+	PendingJobs      []cloudstore.Job     `json:"pending_jobs"`
 }
 
 // PollOnce sends one heartbeat to Cloud Run and dispatches any pending commands, clip extractions, or YouTube upload jobs.
@@ -753,6 +872,7 @@ func (d *Daemon) PollOnce(ctx context.Context) (time.Duration, error) {
 		DVRSpanSec:        dvrStats.TotalSpanSec,
 		OBSVersion:        obsSt.OBSVersion,
 		DaemonVersion:     d.cfg.DaemonVersion,
+		OBSSources:        obsSt.InputSources,
 		SeenAt:            time.Now().UTC(),
 	}
 	payload, err := json.Marshal(hbPayload)
@@ -781,6 +901,11 @@ func (d *Daemon) PollOnce(ctx context.Context) (time.Duration, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&hb); err != nil {
 		return 0, err
 	}
+
+	d.mu.Lock()
+	d.gameType = strings.TrimSpace(strings.ToLower(hb.GameType))
+	d.obsCaptureSource = strings.TrimSpace(hb.OBSCaptureSource)
+	d.mu.Unlock()
 
 	versionMismatch := d.cfg.ApplyUpdate != nil && updater.IsValidTag(hb.DesiredVersion) && hb.DesiredVersion != d.cfg.DaemonVersion
 	if versionMismatch {
@@ -895,6 +1020,32 @@ func (d *Daemon) dispatchCommand(ctx context.Context, cmd cloudstore.Command) {
 }
 
 func (d *Daemon) executeCommand(ctx context.Context, cmd cloudstore.Command) {
+	if cmd.Type == "test_detection" {
+		_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandRunning, "Capturing live OBS source frame…", "")
+		d.mu.Lock()
+		gameType := d.gameType
+		sourceName := d.obsCaptureSource
+		d.mu.Unlock()
+		if gameType == "" || sourceName == "" {
+			errMsg := "Game profile or OBS capture source is not configured."
+			_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandFailed, errMsg, errMsg)
+			return
+		}
+		res, err := d.captureAndDetect(ctx, gameType, sourceName, true)
+		if err != nil {
+			d.logger.Warn("test_detection failed", "cmd_id", cmd.ID, "err", err)
+			_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandFailed, err.Error(), err.Error())
+			return
+		}
+		resBytes, _ := json.Marshal(res)
+		detail := "No AMPass tags detected on the current frame (make sure Song Select or Play Result is visible)."
+		if len(res.Tags) > 0 {
+			detail = "Detected: " + strings.Join(res.Tags, ", ")
+		}
+		_ = d.reportCommandWithResult(ctx, cmd.ID, cloudstore.CommandDone, detail, "", string(resBytes))
+		return
+	}
+
 	if cmd.Type != "split_now" {
 		d.logger.Warn("Unsupported command type received", "cmd_id", cmd.ID, "type", cmd.Type, "requested_by_sub", cmd.RequestedBySub)
 		errMsg := "Unsupported command type: " + cmd.Type
@@ -925,11 +1076,19 @@ func (d *Daemon) executeCommand(ctx context.Context, cmd cloudstore.Command) {
 }
 
 func (d *Daemon) reportCommand(ctx context.Context, cmdID string, status cloudstore.CommandStatus, statusDetail, errMsg string) error {
-	payload, err := json.Marshal(map[string]any{
+	return d.reportCommandWithResult(ctx, cmdID, status, statusDetail, errMsg, "")
+}
+
+func (d *Daemon) reportCommandWithResult(ctx context.Context, cmdID string, status cloudstore.CommandStatus, statusDetail, errMsg, resultJSON string) error {
+	body := map[string]any{
 		"status":        status,
 		"status_detail": statusDetail,
 		"error_message": errMsg,
-	})
+	}
+	if resultJSON != "" {
+		body["result_json"] = resultJSON
+	}
+	payload, err := json.Marshal(body)
 	if err != nil {
 		d.logger.Warn("Failed to marshal command status report", "cmd_id", cmdID, "status", status, "err", err)
 		return err

@@ -290,6 +290,25 @@ export function createArcadeAPI(slug: string) {
       });
     },
 
+    testCabDetection(cabID: string): Promise<{ command: CommandStatus }> {
+      return fetchJSON<{ command: CommandStatus }>(
+        `${base}/admin/cabs/${encodeURIComponent(cabID)}/test-detection`,
+        { method: "POST" },
+      );
+    },
+
+    setMemberGameTag(
+      userSub: string,
+      gameType: string,
+      tag: string,
+    ): Promise<{ ok: boolean; tag: string }> {
+      return fetchJSON<{ ok: boolean; tag: string }>(`${base}/admin/game-tags`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ user_sub: userSub, game_type: gameType, tag }),
+      });
+    },
+
     updateMember(
       cabID: string,
       userSub: string,

@@ -12,9 +12,13 @@ import { ensureTimezoneOption, getSortedTimezones } from "../lib/timezones";
 import type {
   AdminArcadeSettings,
   AdminCabSummary,
+  AdminGameTagMember,
+  AdminUnmappedTag,
   ArcadeAdminUser,
   CabMemberView,
+  GameProfile,
   InviteCodeItem,
+  TestDetectionResult,
 } from "../types";
 
 export interface AdminViewProps {
@@ -30,7 +34,16 @@ export interface AdminViewProps {
 
 interface CabDraft {
   name: string;
+  gameType: string;
+  obsCaptureSource: string;
   dirty: boolean;
+}
+
+interface DetectTestState {
+  testing: boolean;
+  kind?: "pending" | "ok" | "err";
+  message?: string;
+  result?: TestDetectionResult | null;
 }
 
 interface ArcadeSettingsDraft {
@@ -62,6 +75,8 @@ function sleep(ms: number): Promise<void> {
 function draftFromCab(cab: AdminCabSummary): CabDraft {
   return {
     name: cab.name || "",
+    gameType: cab.game_type || "",
+    obsCaptureSource: cab.obs_capture_source || "",
     dirty: false,
   };
 }
@@ -186,6 +201,16 @@ export function AdminView({
   const [newCabName, setNewCabName] = useState("");
   const [creatingCab, setCreatingCab] = useState(false);
 
+  // Game detection & AMPass tag mappings
+  const [supportedGames, setSupportedGames] = useState<GameProfile[]>([]);
+  const [gameTagMembers, setGameTagMembers] = useState<AdminGameTagMember[]>([]);
+  const [recentUnmappedTags, setRecentUnmappedTags] = useState<AdminUnmappedTag[]>([]);
+  const [activeGameTab, setActiveGameTab] = useState("piu_phoenix_2");
+  const [tagDrafts, setTagDrafts] = useState<Record<string, string>>({});
+  const [unmappedSelects, setUnmappedSelects] = useState<Record<string, string>>({});
+  const [busyGameTags, setBusyGameTags] = useState<Record<string, boolean>>({});
+  const [detectTestStates, setDetectTestStates] = useState<Record<string, DetectTestState>>({});
+
   // Per-cab transient UI state
   const [testStates, setTestStates] = useState<Record<string, TestState>>({});
   const [savingCabs, setSavingCabs] = useState<Record<string, "saving" | "saved" | "failed">>({});
@@ -223,6 +248,9 @@ export function AdminView({
         setIsArcadeOwner(Boolean(data.is_arcade_owner));
         setAdminUsers(data.admin_users || []);
         setCoAdminInvites(data.coadmin_invites || []);
+        setSupportedGames(data.supported_games || []);
+        setGameTagMembers(data.game_tag_members || []);
+        setRecentUnmappedTags(data.recent_unmapped_tags || []);
         setServerVersion(data.server_version || "");
         setDesiredDaemonVersion(data.desired_daemon_version || "");
         setPublicURL(trimTrailingSlash(data.public_url || ""));
@@ -447,13 +475,20 @@ export function AdminView({
     try {
       const res = await api.updateCab(cab.id, {
         name: draft.name.trim() || cab.id,
+        game_type: draft.gameType,
+        obs_capture_source: draft.obsCaptureSource.trim(),
       });
       if (!mountedRef.current) return;
-      const updatedCab = res.cab;
-      setCabs((prev) => prev.map((c) => (c.id === cab.id ? updatedCab : c)));
+      const merged: AdminCabSummary = {
+        ...cab,
+        name: res.cab.name || cab.name,
+        game_type: res.cab.game_type ?? draft.gameType,
+        obs_capture_source: res.cab.obs_capture_source ?? draft.obsCaptureSource.trim(),
+      };
+      setCabs((prev) => prev.map((c) => (c.id === cab.id ? merged : c)));
       setDrafts((prev) => ({
         ...prev,
-        [cab.id]: draftFromCab(updatedCab),
+        [cab.id]: draftFromCab(merged),
       }));
       setSavingCabs((prev) => ({ ...prev, [cab.id]: "saved" }));
       onCabsChanged?.();
@@ -471,6 +506,112 @@ export function AdminView({
           });
         }
       }, 1800);
+    }
+  };
+
+  const handleTestDetection = async (cab: AdminCabSummary) => {
+    onAlert("");
+    setDetectTestStates((prev) => ({
+      ...prev,
+      [cab.id]: { testing: true, kind: "pending", message: "Queueing OBS source snapshot…", result: null },
+    }));
+    try {
+      const { command } = await api.testCabDetection(cab.id);
+      const deadline = Date.now() + 45_000;
+      let latest = command;
+      while (Date.now() < deadline && mountedRef.current) {
+        if (latest.status === "done" || latest.status === "failed") {
+          break;
+        }
+        setDetectTestStates((prev) => ({
+          ...prev,
+          [cab.id]: {
+            testing: true,
+            kind: "pending",
+            message: latest.status_detail || "Waiting for cab daemon…",
+          },
+        }));
+        await sleep(TEST_POLL_INTERVAL_MS);
+        if (!mountedRef.current) return;
+        const polled = await api.getCommand(latest.id);
+        latest = polled.command;
+      }
+      if (!mountedRef.current) return;
+      if (latest.status === "done") {
+        let parsed: TestDetectionResult | null = null;
+        if (latest.result_json) {
+          try {
+            parsed = JSON.parse(latest.result_json) as TestDetectionResult;
+          } catch {
+            parsed = null;
+          }
+        }
+        setDetectTestStates((prev) => ({
+          ...prev,
+          [cab.id]: {
+            testing: false,
+            kind: "ok",
+            message: latest.status_detail || "Detection test finished.",
+            result: parsed,
+          },
+        }));
+      } else if (latest.status === "failed") {
+        setDetectTestStates((prev) => ({
+          ...prev,
+          [cab.id]: {
+            testing: false,
+            kind: "err",
+            message: latest.error_message || latest.status_detail || "Detection test failed.",
+          },
+        }));
+      } else {
+        setDetectTestStates((prev) => ({
+          ...prev,
+          [cab.id]: {
+            testing: false,
+            kind: "err",
+            message: "Timed out waiting for cab daemon.",
+          },
+        }));
+      }
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setDetectTestStates((prev) => ({
+        ...prev,
+        [cab.id]: {
+          testing: false,
+          kind: "err",
+          message: err instanceof Error ? err.message : "Detection test failed.",
+        },
+      }));
+    }
+  };
+
+  const handleSaveGameTag = async (userSub: string, gameType: string, tag: string) => {
+    const busyKey = `${gameType}:${userSub}`;
+    onAlert("");
+    setBusyGameTags((prev) => ({ ...prev, [busyKey]: true }));
+    try {
+      await api.setMemberGameTag(userSub, gameType, tag);
+      if (!mountedRef.current) return;
+      setTagDrafts((prev) => {
+        const next = { ...prev };
+        delete next[busyKey];
+        return next;
+      });
+      await loadOverview(true);
+    } catch (err) {
+      if (mountedRef.current) {
+        onAlert(err instanceof Error ? err.message : "Failed to save game tag mapping.");
+      }
+    } finally {
+      if (mountedRef.current) {
+        setBusyGameTags((prev) => {
+          const next = { ...prev };
+          delete next[busyKey];
+          return next;
+        });
+      }
     }
   };
 
@@ -1470,6 +1611,155 @@ export function AdminView({
                   </div>
                 </div>
 
+                {/* Per-Cab Game Detection (e.g. Pump It Up Phoenix 2 AMPass OCR) */}
+                {(() => {
+                  const detectState = detectTestStates[cab.id];
+                  const sources = cab.obs_sources || [];
+                  const sourceOptions =
+                    draft.obsCaptureSource && !sources.includes(draft.obsCaptureSource)
+                      ? [draft.obsCaptureSource, ...sources]
+                      : sources;
+                  const canTestDetect =
+                    cab.online &&
+                    cab.obs_connected &&
+                    Boolean(cab.game_type) &&
+                    Boolean(cab.obs_capture_source) &&
+                    !detectState?.testing;
+                  const needsSaveForTest =
+                    draft.gameType !== (cab.game_type || "") ||
+                    draft.obsCaptureSource.trim() !== (cab.obs_capture_source || "");
+                  return (
+                    <div className="space-y-3 rounded-xl border border-border bg-bg/50 p-3.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <h4 className="text-xs font-semibold uppercase tracking-wide text-muted">
+                            Game Detection (Optional)
+                          </h4>
+                          <p className="mt-0.5 text-[11px] text-subtle">
+                            Reads player tags directly from a raw OBS capture source (layout-independent) during Song Select &amp; Play Result.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={!canTestDetect || needsSaveForTest}
+                          title={
+                            needsSaveForTest
+                              ? "Save Changes first before testing"
+                              : !cab.online || !cab.obs_connected
+                                ? "Cab daemon and OBS must be online"
+                                : !cab.game_type || !cab.obs_capture_source
+                                  ? "Select a game profile and OBS capture source first"
+                                  : "Capture one frame from the OBS source and run OCR"
+                          }
+                          onClick={() => void handleTestDetection(cab)}
+                          className="rounded-xl border border-border-strong bg-elevated px-3 py-1.5 text-xs font-semibold text-ink transition hover:bg-border disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          {detectState?.testing ? "Testing…" : "Test Detection"}
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <label className="block space-y-1">
+                          <span className="text-[11px] font-medium text-muted">Game Profile</span>
+                          <select
+                            value={draft.gameType}
+                            onChange={(e) =>
+                              updateCabDraft(cab.id, cab, { gameType: e.target.value })
+                            }
+                            className="w-full rounded-xl border border-border-strong bg-elevated px-3 py-2 text-xs text-ink focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
+                          >
+                            <option value="">Disabled</option>
+                            {supportedGames.map((g) => (
+                              <option key={g.id} value={g.id}>
+                                {g.name}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+
+                        <label className="block space-y-1">
+                          <span className="text-[11px] font-medium text-muted">
+                            OBS Capture Source
+                          </span>
+                          {sources.length > 0 ? (
+                            <select
+                              value={draft.obsCaptureSource}
+                              onChange={(e) =>
+                                updateCabDraft(cab.id, cab, { obsCaptureSource: e.target.value })
+                              }
+                              className="w-full rounded-xl border border-border-strong bg-elevated px-3 py-2 text-xs text-ink focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
+                            >
+                              <option value="">Select source…</option>
+                              {sourceOptions.map((src) => (
+                                <option key={src} value={src}>
+                                  {src}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            <input
+                              type="text"
+                              value={draft.obsCaptureSource}
+                              onChange={(e) =>
+                                updateCabDraft(cab.id, cab, { obsCaptureSource: e.target.value })
+                              }
+                              placeholder="e.g. Capture Card (connect OBS for list)"
+                              className="w-full rounded-xl border border-border-strong bg-elevated px-3 py-2 text-xs text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
+                            />
+                          )}
+                        </label>
+                      </div>
+
+                      {detectState?.message ? (
+                        <div
+                          className={`rounded-xl border px-3 py-2 text-xs ${
+                            detectState.kind === "ok"
+                              ? "border-ok/35 bg-ok/10 text-emerald-200"
+                              : detectState.kind === "err"
+                                ? "border-danger/35 bg-danger/10 text-red-200"
+                                : "border-accent/35 bg-accent/10 text-indigo-200"
+                          }`}
+                        >
+                          {detectState.message}
+                          {detectState.result?.ignored_rivals &&
+                          detectState.result.ignored_rivals.length > 0 ? (
+                            <div className="mt-1 text-[11px] text-muted">
+                              Ignored rivals: {detectState.result.ignored_rivals.join(", ")}
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : null}
+
+                      {detectState?.result?.regions && detectState.result.regions.length > 0 ? (
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                          {detectState.result.regions.map((reg) => (
+                            <div
+                              key={reg.key}
+                              className="space-y-1 rounded-lg border border-border bg-surface p-2"
+                            >
+                              <div className="flex items-center justify-between gap-2 text-[10px]">
+                                <span className="font-semibold uppercase tracking-wide text-muted">
+                                  {reg.label}
+                                </span>
+                                <code className="truncate font-mono text-ink">
+                                  {reg.ocr_text || "(empty)"}
+                                </code>
+                              </div>
+                              {reg.image_data_url ? (
+                                <img
+                                  src={reg.image_data_url}
+                                  alt={reg.label}
+                                  className="w-full rounded border border-white/10 bg-black object-contain"
+                                />
+                              ) : null}
+                            </div>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })()}
+
                 {/* Pending Join Requests (ZERO PII: display_name + relative time only) */}
                 {pendingMembers.length > 0 ? (
                   <div className="space-y-2 rounded-xl border border-warn/35 bg-warn/8 p-3.5">
@@ -1687,6 +1977,167 @@ export function AdminView({
           })}
         </div>
       )}
+
+      {/* Arcade-wide Game Tag Mappings (admin-only to prevent spoofing) */}
+      {arcadeAdmin && supportedGames.length > 0 ? (() => {
+        const activeGame =
+          supportedGames.find((g) => g.id === activeGameTab) || supportedGames[0];
+        const gameID = activeGame.id;
+        const unmappedForGame = recentUnmappedTags.filter((u) => u.game_type === gameID);
+        return (
+          <section className="space-y-4 rounded-2xl border border-border bg-surface p-5 shadow-lg shadow-black/20">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold text-ink">
+                  Game Tag Mappings (AMPass)
+                </h2>
+                <p className="mt-0.5 text-xs text-muted">
+                  Admin-only mappings link detected in-game tags to arcade members so the timeline annotates their sets retroactively.
+                </p>
+              </div>
+              {supportedGames.length > 1 ? (
+                <select
+                  value={gameID}
+                  onChange={(e) => setActiveGameTab(e.target.value)}
+                  className="rounded-xl border border-border-strong bg-elevated px-3 py-1.5 text-xs text-ink"
+                >
+                  {supportedGames.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.name}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <span className="rounded-full border border-border bg-bg px-2.5 py-0.5 text-[11px] font-medium text-muted">
+                  {activeGame.name}
+                </span>
+              )}
+            </div>
+
+            {unmappedForGame.length > 0 ? (
+              <div className="space-y-2 rounded-xl border border-warn/35 bg-warn/8 p-3.5">
+                <h3 className="text-xs font-semibold uppercase tracking-wide text-amber-200">
+                  Recently Seen Unmapped Tags ({unmappedForGame.length})
+                </h3>
+                <ul className="divide-y divide-warn/20">
+                  {unmappedForGame.map((item) => {
+                    const key = `${item.game_type}|${item.tag}`;
+                    const selectedSub = unmappedSelects[key] || "";
+                    const busy = Boolean(busyGameTags[`${item.game_type}:${selectedSub}`]);
+                    return (
+                      <li
+                        key={key}
+                        className="flex flex-col gap-2 py-2.5 first:pt-1 last:pb-0 sm:flex-row sm:items-center sm:justify-between"
+                      >
+                        <div className="min-w-0">
+                          <code className="font-mono text-xs font-semibold text-ink">
+                            {item.tag}
+                          </code>
+                          <div className="text-[11px] text-amber-100/75">
+                            {item.cab_name} · seen {formatRelativeTime(item.last_seen_at)}
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <select
+                            value={selectedSub}
+                            onChange={(e) =>
+                              setUnmappedSelects((prev) => ({ ...prev, [key]: e.target.value }))
+                            }
+                            className="rounded-lg border border-border-strong bg-elevated px-2.5 py-1.5 text-xs text-ink"
+                          >
+                            <option value="">Choose member…</option>
+                            {gameTagMembers.map((m) => (
+                              <option key={m.user_sub} value={m.user_sub}>
+                                {m.display_name}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            disabled={!selectedSub || busy}
+                            onClick={() =>
+                              void handleSaveGameTag(selectedSub, item.game_type, item.tag)
+                            }
+                            className="rounded-lg bg-accent px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-45"
+                          >
+                            Link
+                          </button>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            ) : null}
+
+            {gameTagMembers.length > 0 ? (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-border text-[10px] uppercase tracking-wide text-subtle">
+                      <th className="py-2 pr-3 font-semibold">Member</th>
+                      <th className="py-2 pr-3 font-semibold">Tag (e.g. OCTANE#5357)</th>
+                      <th className="py-2 text-right font-semibold">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border/60">
+                    {gameTagMembers.map((m) => {
+                      const busyKey = `${gameID}:${m.user_sub}`;
+                      const currentTag = m.game_tags?.[gameID] || "";
+                      const draftVal = tagDrafts[busyKey] ?? currentTag;
+                      const busy = Boolean(busyGameTags[busyKey]);
+                      return (
+                        <tr key={m.user_sub}>
+                          <td className="py-2.5 pr-3 font-medium text-ink">
+                            {m.display_name}
+                          </td>
+                          <td className="py-2.5 pr-3">
+                            <input
+                              type="text"
+                              value={draftVal}
+                              onChange={(e) =>
+                                setTagDrafts((prev) => ({ ...prev, [busyKey]: e.target.value }))
+                              }
+                              placeholder="NAME#1234"
+                              className="w-full max-w-[200px] rounded-lg border border-border-strong bg-elevated px-2.5 py-1.5 font-mono text-xs uppercase text-ink placeholder:text-subtle focus:border-accent focus:outline-none"
+                            />
+                          </td>
+                          <td className="py-2.5 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={busy || draftVal.trim() === currentTag}
+                                onClick={() =>
+                                  void handleSaveGameTag(m.user_sub, gameID, draftVal.trim())
+                                }
+                                className="rounded-lg bg-accent px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-45"
+                              >
+                                Save
+                              </button>
+                              {currentTag ? (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => void handleSaveGameTag(m.user_sub, gameID, "")}
+                                  className="rounded-lg border border-border bg-bg px-2.5 py-1 text-[11px] font-medium text-muted transition hover:border-border-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-45"
+                                >
+                                  Clear
+                                </button>
+                              ) : null}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <p className="text-xs text-subtle">No arcade members yet.</p>
+            )}
+          </section>
+        );
+      })() : null}
 
       {isArcadeOwner ? (
         <section className="rounded-2xl border border-danger/35 bg-surface p-5 shadow-lg shadow-black/20">

@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +30,7 @@ import (
 	"github.com/kevinmost/stream-cab/internal/auth"
 	"github.com/kevinmost/stream-cab/internal/cloudstore"
 	"github.com/kevinmost/stream-cab/internal/crypto"
+	"github.com/kevinmost/stream-cab/internal/gamedetect"
 	"github.com/kevinmost/stream-cab/internal/updater"
 	"github.com/kevinmost/stream-cab/internal/webui"
 )
@@ -371,6 +373,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/arcades/{slug}/admin/admins/{userSub}", s.handleAdminRemoveArcadeAdmin)
 	s.mux.HandleFunc("POST /api/arcades/{slug}/admin/cabs", s.handleAdminCreateCab)
 	s.mux.HandleFunc("PUT /api/arcades/{slug}/admin/cabs/{cabId}", s.handleAdminUpdateCab)
+	s.mux.HandleFunc("POST /api/arcades/{slug}/admin/cabs/{cabId}/test-detection", s.handleAdminTestCabDetection)
+	s.mux.HandleFunc("PUT /api/arcades/{slug}/admin/game-tags", s.handleAdminSetGameTag)
 	s.mux.HandleFunc("PUT /api/arcades/{slug}/admin/cabs/{cabId}/members/{userSub}", s.handleAdminUpdateCabMember)
 	s.mux.HandleFunc("DELETE /api/arcades/{slug}/admin/cabs/{cabId}/members/{userSub}", s.handleAdminDeleteCabMember)
 	s.mux.HandleFunc("POST /api/arcades/{slug}/admin/cabs/{cabId}/rotate-token", s.handleAdminRotateToken)
@@ -1740,6 +1744,9 @@ func (s *Server) setArcadeDisplayName(ctx context.Context, arcadeSlug, userSub, 
 type cabView struct {
 	ID                string    `json:"id"`
 	Name              string    `json:"name"`
+	GameType          string    `json:"game_type,omitempty"`
+	OBSCaptureSource  string    `json:"obs_capture_source,omitempty"`
+	OBSSources        []string  `json:"obs_sources,omitempty"`
 	Online            bool      `json:"online"`
 	OBSConnected      bool      `json:"obs_connected"`
 	RecordingActive   bool      `json:"recording_active"`
@@ -1753,6 +1760,20 @@ type cabView struct {
 	MembershipRole    string    `json:"membership_role"`
 	DisplayName       string    `json:"display_name"`
 	CanAdmin          bool      `json:"can_admin"`
+}
+
+type dvrAnnotationPlayerView struct {
+	Label   string `json:"label"`
+	UserSub string `json:"user_sub,omitempty"`
+	RawTag  string `json:"raw_tag"`
+	Mapped  bool   `json:"mapped"`
+	IsMe    bool   `json:"is_me"`
+}
+
+type dvrAnnotationView struct {
+	StartTime time.Time                 `json:"start_time"`
+	EndTime   time.Time                 `json:"end_time"`
+	Players   []dvrAnnotationPlayerView `json:"players"`
 }
 
 type dvrChunkView struct {
@@ -1780,6 +1801,9 @@ func (s *Server) toCabView(c cloudstore.Cab, member cloudstore.CabMember, hasMem
 	return cabView{
 		ID:                c.ID,
 		Name:              c.Name,
+		GameType:          c.GameType,
+		OBSCaptureSource:  c.OBSCaptureSource,
+		OBSSources:        c.OBSSources,
 		Online:            c.Online(now),
 		OBSConnected:      c.OBSConnected,
 		RecordingActive:   c.RecordingActive,
@@ -2188,9 +2212,12 @@ func (s *Server) handleDVRTimeline(w http.ResponseWriter, r *http.Request) {
 		chunks = append(chunks, v)
 	}
 
+	annotations := resolveTimelineAnnotations(r.Context(), s.store, authRes.arcade.Slug, authRes.cab.GameType, authRes.user.GoogleSub, tl.Annotations)
+
 	resp := map[string]any{
-		"cab":    s.toCabView(authRes.cab, authRes.member, authRes.hasMember, authRes.isCabAdmin, now),
-		"chunks": chunks,
+		"cab":         s.toCabView(authRes.cab, authRes.member, authRes.hasMember, authRes.isCabAdmin, now),
+		"chunks":      chunks,
+		"annotations": annotations,
 	}
 	if r.URL.Query().Get("auto_flush") == "1" || strings.EqualFold(r.URL.Query().Get("auto_flush"), "true") {
 		if cmd := s.maybeAutoFlushDVR(r.Context(), authRes, tl.Chunks, now); cmd != nil {
@@ -2198,6 +2225,53 @@ func (s *Server) handleDVRTimeline(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func resolveTimelineAnnotations(ctx context.Context, store cloudstore.Store, arcadeSlug, gameType, viewerSub string, raw []cloudstore.DVRAnnotation) []dvrAnnotationView {
+	if len(raw) == 0 || strings.TrimSpace(gameType) == "" {
+		return []dvrAnnotationView{}
+	}
+	profiles, _ := store.ListArcadeProfiles(ctx, arcadeSlug)
+	out := make([]dvrAnnotationView, 0, len(raw))
+	for _, ann := range raw {
+		if len(ann.RawTags) == 0 {
+			continue
+		}
+		players := make([]dvrAnnotationPlayerView, 0, len(ann.RawTags))
+		for _, rt := range ann.RawTags {
+			normTag := gamedetect.NormalizeGameTag(rt)
+			if normTag == "" {
+				continue
+			}
+			pv := dvrAnnotationPlayerView{
+				Label:  normTag,
+				RawTag: normTag,
+			}
+			for _, p := range profiles {
+				cfgTag := p.GameTags[gameType]
+				if cfgTag != "" && gamedetect.TagsMatch(cfgTag, normTag) {
+					name := strings.TrimSpace(p.DisplayName)
+					if name == "" {
+						name = normTag
+					}
+					pv.Label = name
+					pv.UserSub = p.UserSub
+					pv.Mapped = true
+					pv.IsMe = p.UserSub == viewerSub
+					break
+				}
+			}
+			players = append(players, pv)
+		}
+		if len(players) > 0 {
+			out = append(out, dvrAnnotationView{
+				StartTime: ann.StartTime.UTC(),
+				EndTime:   ann.EndTime.UTC(),
+				Players:   players,
+			})
+		}
+	}
+	return out
 }
 
 func (s *Server) maybeAutoFlushDVR(ctx context.Context, authRes cabAuthResult, chunks []cloudstore.DVRChunkMeta, now time.Time) *cloudstore.Command {
@@ -2906,6 +2980,9 @@ func (s *Server) toAdminArcadeView(a cloudstore.Arcade) adminArcadeView {
 type adminCabView struct {
 	ID                string                 `json:"id"`
 	Name              string                 `json:"name"`
+	GameType          string                 `json:"game_type,omitempty"`
+	OBSCaptureSource  string                 `json:"obs_capture_source,omitempty"`
+	OBSSources        []string               `json:"obs_sources,omitempty"`
 	Online            bool                   `json:"online"`
 	OBSConnected      bool                   `json:"obs_connected"`
 	RecordingActive   bool                   `json:"recording_active"`
@@ -2919,6 +2996,19 @@ type adminCabView struct {
 	LastSeenAt        time.Time              `json:"last_seen_at"`
 	CanDelete         bool                   `json:"can_delete"`
 	Members           []cloudstore.CabMember `json:"members"`
+}
+
+type adminGameTagMember struct {
+	UserSub     string            `json:"user_sub"`
+	DisplayName string            `json:"display_name"`
+	GameTags    map[string]string `json:"game_tags,omitempty"`
+}
+
+type adminUnmappedTagView struct {
+	GameType   string    `json:"game_type"`
+	Tag        string    `json:"tag"`
+	LastSeenAt time.Time `json:"last_seen_at"`
+	CabName    string    `json:"cab_name"`
 }
 
 func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
@@ -2943,9 +3033,11 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 	isArcadeOwner := s.isArcadeOwner(r.Context(), arcade, u.GoogleSub)
 	_ = s.resolveArcadeDisplayName(r.Context(), arcade.Slug, u.GoogleSub, nil, isArcadeAdmin)
 	profileBySub := make(map[string]string)
-	if profiles, pErr := s.store.ListArcadeProfiles(r.Context(), arcade.Slug); pErr != nil {
+	var profiles []cloudstore.ArcadeProfile
+	if pList, pErr := s.store.ListArcadeProfiles(r.Context(), arcade.Slug); pErr != nil {
 		s.cfg.Logger.Warn("ListArcadeProfiles failed in admin overview", "arcade", arcade.Slug, "err", pErr)
 	} else {
+		profiles = pList
 		for _, p := range profiles {
 			if dn := strings.TrimSpace(p.DisplayName); dn != "" {
 				profileBySub[p.UserSub] = dn
@@ -2956,6 +3048,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 	activeUntil := now.Add(s.cfg.ActiveWindow)
 
 	adminCabs := make([]adminCabView, 0)
+	unmappedByKey := map[string]adminUnmappedTagView{}
 	for _, c := range cabs {
 		_, _, _, isCabAdmin := s.cabAccess(r.Context(), arcade, c, u.GoogleSub)
 		if !isArcadeAdmin && !isCabAdmin {
@@ -2977,9 +3070,44 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 				members[i].DisplayName = dn
 			}
 		}
+		if isArcadeAdmin && c.GameType != "" {
+			if tl, tlErr := s.store.GetCabTimeline(r.Context(), c.ID); tlErr == nil {
+				for _, ann := range tl.Annotations {
+					for _, rt := range ann.RawTags {
+						normTag := gamedetect.NormalizeGameTag(rt)
+						if normTag == "" {
+							continue
+						}
+						matched := false
+						for _, p := range profiles {
+							if cfgTag := p.GameTags[c.GameType]; cfgTag != "" && gamedetect.TagsMatch(cfgTag, normTag) {
+								matched = true
+								break
+							}
+						}
+						if matched {
+							continue
+						}
+						key := c.GameType + "|" + normTag
+						existing, ok := unmappedByKey[key]
+						if !ok || ann.EndTime.After(existing.LastSeenAt) {
+							unmappedByKey[key] = adminUnmappedTagView{
+								GameType:   c.GameType,
+								Tag:        normTag,
+								LastSeenAt: ann.EndTime.UTC(),
+								CabName:    c.Name,
+							}
+						}
+					}
+				}
+			}
+		}
 		adminCabs = append(adminCabs, adminCabView{
 			ID:                c.ID,
 			Name:              c.Name,
+			GameType:          c.GameType,
+			OBSCaptureSource:  c.OBSCaptureSource,
+			OBSSources:        c.OBSSources,
 			Online:            c.Online(now),
 			OBSConnected:      c.OBSConnected,
 			RecordingActive:   c.RecordingActive,
@@ -3000,6 +3128,27 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	recentUnmapped := make([]adminUnmappedTagView, 0, len(unmappedByKey))
+	for _, item := range unmappedByKey {
+		recentUnmapped = append(recentUnmapped, item)
+	}
+	sort.Slice(recentUnmapped, func(i, j int) bool {
+		return recentUnmapped[i].LastSeenAt.After(recentUnmapped[j].LastSeenAt)
+	})
+
+	gameTagMembers := make([]adminGameTagMember, 0, len(profiles))
+	for _, p := range profiles {
+		name := strings.TrimSpace(p.DisplayName)
+		if name == "" {
+			name = "Arcade Member"
+		}
+		gameTagMembers = append(gameTagMembers, adminGameTagMember{
+			UserSub:     p.UserSub,
+			DisplayName: name,
+			GameTags:    p.GameTags,
+		})
+	}
+
 	resp := map[string]any{
 		"arcade":                 s.toAdminArcadeView(arcade),
 		"is_arcade_admin":        isArcadeAdmin,
@@ -3007,10 +3156,13 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		"server_version":         s.cfg.ServerVersion,
 		"desired_daemon_version": s.desiredDaemonVersion(r.Context()),
 		"public_url":             s.cfg.PublicBaseURL,
+		"supported_games":        gamedetect.SupportedGames(),
 		"cabs":                   adminCabs,
 	}
 	if isArcadeAdmin {
 		resp["admin_users"] = buildArcadeAdminUsers(arcade, profileBySub)
+		resp["game_tag_members"] = gameTagMembers
+		resp["recent_unmapped_tags"] = recentUnmapped
 		invites, err := s.store.ListInviteCodes(r.Context(), cloudstore.InviteArcadeCoAdmin, arcade.Slug)
 		if err != nil {
 			s.cfg.Logger.Warn("ListInviteCodes failed in admin overview", "arcade", arcade.Slug, "err", err)
@@ -3399,7 +3551,9 @@ func (s *Server) handleAdminUpdateCab(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name string `json:"name"`
+		Name             string  `json:"name"`
+		GameType         *string `json:"game_type"`
+		OBSCaptureSource *string `json:"obs_capture_source"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
 		s.cfg.Logger.Warn("Invalid JSON in update cab", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
@@ -3413,12 +3567,116 @@ func (s *Server) handleAdminUpdateCab(w http.ResponseWriter, r *http.Request) {
 		}
 		cab.Name = name
 	}
+	if req.GameType != nil {
+		gt := strings.ToLower(strings.TrimSpace(*req.GameType))
+		if !gamedetect.IsValidGameType(gt) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Unsupported game detection profile."})
+			return
+		}
+		cab.GameType = gt
+	}
+	if req.OBSCaptureSource != nil {
+		src := strings.TrimSpace(*req.OBSCaptureSource)
+		if len([]rune(src)) > 128 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "OBS capture source name must be 128 characters or fewer."})
+			return
+		}
+		cab.OBSCaptureSource = src
+	}
 	if err := s.store.UpsertCab(r.Context(), cab); err != nil {
 		s.cfg.Logger.Error("UpsertCab failed on update", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to update cab."})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"cab": cab})
+}
+
+func (s *Server) handleAdminTestCabDetection(w http.ResponseWriter, r *http.Request) {
+	arcade, cab, ok := s.authorizeCabAdmin(w, r)
+	if !ok {
+		return
+	}
+	u, _ := s.currentUser(r)
+	now := time.Now().UTC()
+	if !cab.Online(now) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Cab daemon is offline."})
+		return
+	}
+	if !cab.OBSConnected {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "OBS is not connected on this cab."})
+		return
+	}
+	if cab.GameType == "" || cab.OBSCaptureSource == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Select both a game profile and an OBS capture source first."})
+		return
+	}
+	cmd := cloudstore.Command{
+		ID:             uuid.NewString(),
+		ArcadeSlug:     arcade.Slug,
+		CabID:          cab.ID,
+		Type:           "test_detection",
+		RequestedBySub: u.GoogleSub,
+		Status:         cloudstore.CommandPending,
+		StatusDetail:   "Waiting for cab daemon to sample OBS source…",
+		CreatedAt:      now,
+		UpdatedAt:      now,
+		ExpiresAt:      now.Add(45 * time.Second),
+	}
+	if err := s.store.CreateCommand(r.Context(), cmd); err != nil {
+		s.cfg.Logger.Error("CreateCommand failed for test_detection", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to queue detection test."})
+		return
+	}
+	if err := s.store.TouchCabActivity(r.Context(), cab.ID, now.Add(s.cfg.ActiveWindow)); err != nil {
+		s.cfg.Logger.Warn("TouchCabActivity failed for test_detection", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"command": cmd})
+}
+
+func (s *Server) handleAdminSetGameTag(w http.ResponseWriter, r *http.Request) {
+	arcade, ok := s.loadArcade(w, r)
+	if !ok {
+		return
+	}
+	u, authed := s.currentUser(r)
+	if !authed {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
+		return
+	}
+	if !s.isArcadeAdmin(r.Context(), arcade, u.GoogleSub) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Arcade admin access required."})
+		return
+	}
+	var req struct {
+		UserSub  string `json:"user_sub"`
+		GameType string `json:"game_type"`
+		Tag      string `json:"tag"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
+		return
+	}
+	userSub := strings.TrimSpace(req.UserSub)
+	gameType := strings.ToLower(strings.TrimSpace(req.GameType))
+	if userSub == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "user_sub is required."})
+		return
+	}
+	if gameType == "" || !gamedetect.IsValidGameType(gameType) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Unsupported game_type."})
+		return
+	}
+	tag := gamedetect.NormalizeGameTag(req.Tag)
+	if len([]rune(tag)) > 32 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Game tag must be 32 characters or fewer."})
+		return
+	}
+	if err := s.store.SetArcadeProfileGameTag(r.Context(), arcade.Slug, userSub, gameType, tag); err != nil {
+		s.cfg.Logger.Error("SetArcadeProfileGameTag failed", "arcade", arcade.Slug, "user_sub", userSub, "game_type", gameType, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to save game tag mapping."})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "tag": tag})
 }
 
 func (s *Server) handleAdminUpdateCabMember(w http.ResponseWriter, r *http.Request) {
@@ -3611,15 +3869,17 @@ func (s *Server) handleDaemonHeartbeat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"cab_id":           cab.ID,
-		"cab_name":         cab.Name,
-		"next_poll_sec":    nextPoll,
-		"server_version":   s.cfg.ServerVersion,
-		"desired_version":  s.desiredDaemonVersion(r.Context()),
-		"release_repo":     s.cfg.ReleaseRepo,
-		"pending_commands": pendingCmds,
-		"pending_clips":    pendingClips,
-		"pending_jobs":     pendingJobs,
+		"cab_id":             cab.ID,
+		"cab_name":           cab.Name,
+		"game_type":          cab.GameType,
+		"obs_capture_source": cab.OBSCaptureSource,
+		"next_poll_sec":      nextPoll,
+		"server_version":     s.cfg.ServerVersion,
+		"desired_version":    s.desiredDaemonVersion(r.Context()),
+		"release_repo":       s.cfg.ReleaseRepo,
+		"pending_commands":   pendingCmds,
+		"pending_clips":      pendingClips,
+		"pending_jobs":       pendingJobs,
 	})
 }
 
@@ -3725,7 +3985,8 @@ func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Re
 		return
 	}
 	var req struct {
-		Chunks []daemonChunkInput `json:"chunks"`
+		Chunks      []daemonChunkInput         `json:"chunks"`
+		Annotations []cloudstore.DVRAnnotation `json:"annotations,omitempty"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
@@ -3791,11 +4052,46 @@ func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Re
 			WaveformIntervalMs: waveformIntervalMs,
 		})
 	}
+	var annotations []cloudstore.DVRAnnotation
+	if len(req.Annotations) > 0 {
+		rawAnns := req.Annotations
+		if len(rawAnns) > 500 {
+			rawAnns = rawAnns[len(rawAnns)-500:]
+		}
+		for _, a := range rawAnns {
+			if a.StartTime.IsZero() || a.EndTime.IsZero() || len(a.RawTags) == 0 {
+				continue
+			}
+			tags := make([]string, 0, min(4, len(a.RawTags)))
+			for _, rt := range a.RawTags {
+				if len(tags) >= 4 {
+					break
+				}
+				if norm := gamedetect.NormalizeGameTag(rt); norm != "" && len([]rune(norm)) <= 32 {
+					tags = append(tags, norm)
+				}
+			}
+			if len(tags) == 0 {
+				continue
+			}
+			start := a.StartTime.UTC()
+			end := a.EndTime.UTC()
+			if end.Before(start) {
+				end = start
+			}
+			annotations = append(annotations, cloudstore.DVRAnnotation{
+				StartTime: start,
+				EndTime:   end,
+				RawTags:   tags,
+			})
+		}
+	}
 	tl := cloudstore.CabTimeline{
-		CabID:      cab.ID,
-		ArcadeSlug: cab.ArcadeSlug,
-		Chunks:     chunks,
-		UpdatedAt:  time.Now().UTC(),
+		CabID:       cab.ID,
+		ArcadeSlug:  cab.ArcadeSlug,
+		Chunks:      chunks,
+		Annotations: annotations,
+		UpdatedAt:   time.Now().UTC(),
 	}
 	if err := s.store.UpsertCabTimeline(r.Context(), tl); err != nil {
 		s.cfg.Logger.Error("UpsertCabTimeline failed", "cab_id", cab.ID, "err", err)
@@ -3824,8 +4120,9 @@ func (s *Server) handleDaemonCommandResult(w http.ResponseWriter, r *http.Reques
 		Status       cloudstore.CommandStatus `json:"status"`
 		StatusDetail string                   `json:"status_detail"`
 		ErrorMessage string                   `json:"error_message"`
+		ResultJSON   string                   `json:"result_json"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 512<<10)).Decode(&req); err != nil {
 		s.cfg.Logger.Warn("Invalid JSON in daemon command result", "cab_id", cab.ID, "cmd_id", cmd.ID, "err", err)
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
 		return
@@ -3835,15 +4132,22 @@ func (s *Server) handleDaemonCommandResult(w http.ResponseWriter, r *http.Reques
 	if detail == "" {
 		switch req.Status {
 		case cloudstore.CommandRunning:
-			detail = "Splitting active recording chunk…"
+			detail = "Running command…"
 		case cloudstore.CommandDone:
-			detail = "Live chunk flushed to timeline."
+			if cmd.Type == "test_detection" {
+				detail = "Detection test completed."
+			} else {
+				detail = "Live chunk flushed to timeline."
+			}
 		case cloudstore.CommandFailed:
 			detail = req.ErrorMessage
 		}
 	}
 	cmd.StatusDetail = detail
 	cmd.ErrorMessage = req.ErrorMessage
+	if len(req.ResultJSON) <= 500<<10 {
+		cmd.ResultJSON = req.ResultJSON
+	}
 	if cmd.Status == cloudstore.CommandFailed {
 		s.cfg.Logger.Warn("Cab command reported failed", "cab_id", cab.ID, "cmd_id", cmd.ID, "error_message", cmd.ErrorMessage)
 	}

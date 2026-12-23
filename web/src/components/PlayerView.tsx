@@ -8,7 +8,7 @@ import {
   formatExpiresIn,
   formatSpanDuration,
 } from "../lib/hub";
-import type { CabView, ClipItem, CommandStatus, DVRChunkItem, JobItem } from "../types";
+import type { CabView, ClipItem, CommandStatus, DVRAnnotationItem, DVRChunkItem, JobItem } from "../types";
 import { ClipPlayer } from "./ClipPlayer";
 import { DvrTimeline, type SplitBannerStatus } from "./DvrTimeline";
 
@@ -198,6 +198,7 @@ export function PlayerView({
 
   // Timeline state
   const [chunks, setChunks] = useState<DVRChunkItem[]>([]);
+  const [annotations, setAnnotations] = useState<DVRAnnotationItem[]>([]);
   const [loadingTimeline, setLoadingTimeline] = useState(false);
   const [extracting, setExtracting] = useState(false);
   const [splitting, setSplitting] = useState(false);
@@ -422,6 +423,7 @@ export function PlayerView({
         if (!mountedRef.current || reqID !== timelineReqSeqRef.current) return;
         if (selectedCabIDRef.current === cabID) {
           setChunks(data.chunks || []);
+          setAnnotations(data.annotations || []);
         }
         if (data.cab && onCabsUpdated) {
           onCabsUpdated((prev) => prev.map((c) => (c.id === data.cab.id ? data.cab : c)));
@@ -451,6 +453,7 @@ export function PlayerView({
   useEffect(() => {
     if (!selectedCab?.id || !approvedForSelected) {
       setChunks([]);
+      setAnnotations([]);
       return;
     }
     void loadTimeline(selectedCab.id, { silent: false, autoFlush: true });
@@ -855,6 +858,7 @@ export function PlayerView({
         <DvrTimeline
           cab={selectedCab}
           chunks={chunks}
+          annotations={annotations}
           timezone={timezone}
           loading={loadingTimeline}
           extracting={extracting}

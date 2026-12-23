@@ -114,6 +114,9 @@ export type MembershipRole = "" | "member" | "admin";
 export interface CabView {
   id: string;
   name: string;
+  game_type?: string;
+  obs_capture_source?: string;
+  obs_sources?: string[];
   online: boolean;
   obs_connected: boolean;
   recording_active: boolean;
@@ -127,6 +130,38 @@ export interface CabView {
   membership_role: MembershipRole;
   display_name: string;
   can_admin: boolean;
+}
+
+export interface GameProfile {
+  id: string;
+  name: string;
+}
+
+export interface DVRAnnotationPlayer {
+  label: string;
+  user_sub?: string;
+  raw_tag: string;
+  mapped: boolean;
+  is_me: boolean;
+}
+
+export interface DVRAnnotationItem {
+  start_time: string;
+  end_time: string;
+  players: DVRAnnotationPlayer[];
+}
+
+export interface TestDetectionRegion {
+  key: string;
+  label: string;
+  ocr_text: string;
+  image_data_url?: string;
+}
+
+export interface TestDetectionResult {
+  tags: string[];
+  ignored_rivals?: string[];
+  regions?: TestDetectionRegion[];
 }
 
 export type CabMemberStatus = "pending" | "approved" | "blocked";
@@ -174,6 +209,7 @@ export interface DVRChunkItem {
 export interface CabTimelineResponse {
   cab: CabView;
   chunks: DVRChunkItem[];
+  annotations?: DVRAnnotationItem[];
   auto_flush_command?: CommandStatus;
 }
 
@@ -247,6 +283,7 @@ export interface CommandStatus {
   status: CommandStatusValue;
   status_detail?: string;
   error_message?: string;
+  result_json?: string;
   created_at: string;
   updated_at: string;
   expires_at: string;
@@ -263,6 +300,9 @@ export interface AdminArcadeSettings {
 export interface AdminCabSummary {
   id: string;
   name: string;
+  game_type?: string;
+  obs_capture_source?: string;
+  obs_sources?: string[];
   online: boolean;
   obs_connected: boolean;
   recording_active: boolean;
@@ -284,12 +324,28 @@ export interface ArcadeAdminUser {
   is_owner: boolean;
 }
 
+export interface AdminGameTagMember {
+  user_sub: string;
+  display_name: string;
+  game_tags?: Record<string, string>;
+}
+
+export interface AdminUnmappedTag {
+  game_type: string;
+  tag: string;
+  last_seen_at: string;
+  cab_name: string;
+}
+
 export interface AdminOverviewResponse {
   arcade: AdminArcadeSettings;
   is_arcade_admin: boolean;
   is_arcade_owner: boolean;
   admin_users?: ArcadeAdminUser[];
   coadmin_invites?: InviteCodeItem[];
+  supported_games?: GameProfile[];
+  game_tag_members?: AdminGameTagMember[];
+  recent_unmapped_tags?: AdminUnmappedTag[];
   server_version: string;
   desired_daemon_version: string;
   public_url: string;
@@ -317,7 +373,9 @@ export interface CreateCabResponse {
 }
 
 export interface UpdateCabRequest {
-  name: string;
+  name?: string;
+  game_type?: string;
+  obs_capture_source?: string;
 }
 
 export interface UpdateCabResponse {
