@@ -110,6 +110,7 @@ type fsJobDoc struct {
 	YouTubeVideoID string    `firestore:"youtube_video_id"`
 	ErrorCode      string    `firestore:"error_code"`
 	ErrorMessage   string    `firestore:"error_message"`
+	Archived       bool      `firestore:"archived,omitempty"`
 	CreatedAt      time.Time `firestore:"created_at"`
 	UpdatedAt      time.Time `firestore:"updated_at"`
 }
@@ -1645,6 +1646,7 @@ func toFSJob(j Job) fsJobDoc {
 		YouTubeVideoID: j.YouTubeVideoID,
 		ErrorCode:      j.ErrorCode,
 		ErrorMessage:   j.ErrorMessage,
+		Archived:       j.Archived,
 		CreatedAt:      j.CreatedAt.UTC(),
 		UpdatedAt:      j.UpdatedAt.UTC(),
 	}
@@ -1667,6 +1669,7 @@ func fromFSJob(d fsJobDoc) Job {
 		YouTubeVideoID: d.YouTubeVideoID,
 		ErrorCode:      d.ErrorCode,
 		ErrorMessage:   d.ErrorMessage,
+		Archived:       d.Archived,
 		CreatedAt:      d.CreatedAt.UTC(),
 		UpdatedAt:      d.UpdatedAt.UTC(),
 	}

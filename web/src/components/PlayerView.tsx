@@ -208,6 +208,9 @@ export function PlayerView({
   const [uploadingClipIDs, setUploadingClipIDs] = useState<Set<string>>(() => new Set());
   const [deletingClipIDs, setDeletingClipIDs] = useState<Set<string>>(() => new Set());
   const [retryingJobIDs, setRetryingJobIDs] = useState<Set<string>>(() => new Set());
+  const [archivingJobIDs, setArchivingJobIDs] = useState<Set<string>>(() => new Set());
+  const [archivingAllJobs, setArchivingAllJobs] = useState(false);
+  const [showArchivedJobs, setShowArchivedJobs] = useState(false);
   const [disconnectingYT, setDisconnectingYT] = useState(false);
 
   const mountedRef = useRef(true);
@@ -654,6 +657,50 @@ export function PlayerView({
     }
   };
 
+  const handleSetJobArchived = async (jobID: string, archived: boolean) => {
+    onAlert("");
+    setArchivingJobIDs((prev) => new Set(prev).add(jobID));
+    try {
+      const { job } = await api.setJobArchived(jobID, archived);
+      if (!mountedRef.current) return;
+      if (job) {
+        onJobsUpdated((prev) => upsertByID(prev, job));
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        onAlert(err instanceof Error ? err.message : "Failed to update archive status.");
+      }
+    } finally {
+      if (mountedRef.current) {
+        setArchivingJobIDs((prev) => {
+          const next = new Set(prev);
+          next.delete(jobID);
+          return next;
+        });
+      }
+    }
+  };
+
+  const handleArchiveAllJobs = async () => {
+    onAlert("");
+    setArchivingAllJobs(true);
+    try {
+      await api.archiveAllJobs();
+      if (!mountedRef.current) return;
+      onJobsUpdated((prev) =>
+        prev.map((j) => (j.status === "done" && !j.archived ? { ...j, archived: true } : j)),
+      );
+    } catch (err) {
+      if (mountedRef.current) {
+        onAlert(err instanceof Error ? err.message : "Failed to archive uploads.");
+      }
+    } finally {
+      if (mountedRef.current) {
+        setArchivingAllJobs(false);
+      }
+    }
+  };
+
   const handleDisconnectYouTube = async () => {
     if (disconnectingYT) return;
     onAlert("");
@@ -1031,135 +1078,204 @@ export function PlayerView({
       ) : null}
 
       {/* Your YouTube Uploads */}
-      {sortedJobs.length > 0 ? (
-        <section ref={uploadsSectionRef} className="space-y-3">
-          <h2 className="text-base font-semibold text-ink">Your YouTube Uploads</h2>
-          <div className="space-y-3">
-            {sortedJobs.map((job) => {
-              const badge = jobBadge(job);
-              const isActive = job.status === "queued" || job.status === "uploading";
-              const pct =
-                job.bytes_total > 0
-                  ? Math.min(100, Math.round((job.bytes_uploaded / job.bytes_total) * 100))
-                  : 0;
-              const metaParts = [
-                job.cab_name || "",
-                job.duration_sec > 0 ? formatDuration(job.duration_sec) : "",
-                job.bytes_total > 0 ? formatBytes(job.bytes_total) : "",
-              ].filter(Boolean);
-              const needsReauth =
-                job.error_code === "reauth_required" ||
-                job.error_code === "youtube_not_connected" ||
-                job.error_code === "authError" ||
-                job.error_code === "forbidden";
-              const isVideoTooLong = job.error_code === "videoTooLong";
-              const isRetrying = retryingJobIDs.has(job.id);
+      {sortedJobs.length > 0 ? (() => {
+        const activeJobs = sortedJobs.filter((j) => !j.archived);
+        const archivedJobs = sortedJobs.filter((j) => Boolean(j.archived));
+        const archivableCount = activeJobs.filter((j) => j.status === "done").length;
 
-              return (
-                <article
-                  key={job.id}
-                  className="rounded-2xl border border-border bg-surface p-4 shadow-md shadow-black/20"
+        const renderJobCard = (job: (typeof sortedJobs)[number], muted = false) => {
+          const badge = jobBadge(job);
+          const isActive = job.status === "queued" || job.status === "uploading";
+          const pct =
+            job.bytes_total > 0
+              ? Math.min(100, Math.round((job.bytes_uploaded / job.bytes_total) * 100))
+              : 0;
+          const metaParts = [
+            job.cab_name || "",
+            job.duration_sec > 0 ? formatDuration(job.duration_sec) : "",
+            job.bytes_total > 0 ? formatBytes(job.bytes_total) : "",
+          ].filter(Boolean);
+          const needsReauth =
+            job.error_code === "reauth_required" ||
+            job.error_code === "youtube_not_connected" ||
+            job.error_code === "authError" ||
+            job.error_code === "forbidden";
+          const isVideoTooLong = job.error_code === "videoTooLong";
+          const isRetrying = retryingJobIDs.has(job.id);
+          const isArchiving = archivingJobIDs.has(job.id) || archivingAllJobs;
+
+          return (
+            <article
+              key={job.id}
+              className={`rounded-2xl border border-border bg-surface p-4 shadow-md shadow-black/20 ${
+                muted ? "opacity-80" : ""
+              }`}
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="truncate text-sm font-semibold text-ink">{job.title}</div>
+                  {metaParts.length > 0 ? (
+                    <div className="mt-0.5 text-xs text-muted">{metaParts.join(" · ")}</div>
+                  ) : null}
+                </div>
+                <span
+                  className={`shrink-0 rounded-full border px-2.5 py-0.5 text-xs font-medium ${badge.className}`}
                 >
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0">
-                      <div className="truncate text-sm font-semibold text-ink">{job.title}</div>
-                      {metaParts.length > 0 ? (
-                        <div className="mt-0.5 text-xs text-muted">{metaParts.join(" · ")}</div>
-                      ) : null}
-                    </div>
-                    <span
-                      className={`shrink-0 rounded-full border px-2.5 py-0.5 text-xs font-medium ${badge.className}`}
-                    >
-                      {badge.label}
-                    </span>
+                  {badge.label}
+                </span>
+              </div>
+
+              {isActive ? (
+                <div className="mt-3 space-y-1.5">
+                  <div className="h-2 w-full overflow-hidden rounded-full bg-elevated">
+                    {job.status === "uploading" && job.bytes_total > 0 ? (
+                      <div
+                        className="h-full rounded-full bg-accent transition-all duration-300"
+                        style={{ width: `${pct}%` }}
+                      />
+                    ) : (
+                      <div className="h-full w-2/5 animate-pulse rounded-full bg-accent/80" />
+                    )}
                   </div>
+                  <div className="text-xs text-muted">
+                    {job.status === "uploading" && job.bytes_total > 0
+                      ? `${pct}% · ${formatBytes(job.bytes_uploaded)} / ${formatBytes(job.bytes_total)} — ${job.status_detail || "Uploading…"}`
+                      : job.status_detail || "Working…"}
+                  </div>
+                </div>
+              ) : null}
 
-                  {isActive ? (
-                    <div className="mt-3 space-y-1.5">
-                      <div className="h-2 w-full overflow-hidden rounded-full bg-elevated">
-                        {job.status === "uploading" && job.bytes_total > 0 ? (
-                          <div
-                            className="h-full rounded-full bg-accent transition-all duration-300"
-                            style={{ width: `${pct}%` }}
-                          />
-                        ) : (
-                          <div className="h-full w-2/5 animate-pulse rounded-full bg-accent/80" />
-                        )}
-                      </div>
-                      <div className="text-xs text-muted">
-                        {job.status === "uploading" && job.bytes_total > 0
-                          ? `${pct}% · ${formatBytes(job.bytes_uploaded)} / ${formatBytes(job.bytes_total)} — ${job.status_detail || "Uploading…"}`
-                          : job.status_detail || "Working…"}
-                      </div>
-                    </div>
-                  ) : null}
+              {job.status === "done" && job.youtube_video_id ? (
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <a
+                    href={`https://studio.youtube.com/video/${encodeURIComponent(job.youtube_video_id)}/edit`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center rounded-xl bg-accent px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-accent-hover"
+                  >
+                    Edit in YouTube Studio
+                  </a>
+                  <a
+                    href={`https://youtu.be/${encodeURIComponent(job.youtube_video_id)}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center rounded-xl border border-border-strong bg-elevated px-3.5 py-1.5 text-xs font-semibold text-ink transition hover:bg-border"
+                  >
+                    Watch Unlisted
+                  </a>
+                  <button
+                    type="button"
+                    disabled={isArchiving}
+                    onClick={() => void handleSetJobArchived(job.id, !job.archived)}
+                    className="ml-auto inline-flex items-center rounded-xl border border-border bg-bg px-3 py-1.5 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {archivingJobIDs.has(job.id)
+                      ? job.archived
+                        ? "Restoring…"
+                        : "Archiving…"
+                      : job.archived
+                        ? "Unarchive"
+                        : "Archive"}
+                  </button>
+                </div>
+              ) : null}
 
-                  {job.status === "done" && job.youtube_video_id ? (
-                    <div className="mt-3 flex flex-wrap gap-2">
-                      <a
-                        href={`https://studio.youtube.com/video/${encodeURIComponent(job.youtube_video_id)}/edit`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center rounded-xl bg-accent px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-accent-hover"
-                      >
-                        Edit in YouTube Studio
-                      </a>
-                      <a
-                        href={`https://youtu.be/${encodeURIComponent(job.youtube_video_id)}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center rounded-xl border border-border-strong bg-elevated px-3.5 py-1.5 text-xs font-semibold text-ink transition hover:bg-border"
-                      >
-                        Watch Unlisted
-                      </a>
-                    </div>
-                  ) : null}
-
-                  {job.status === "failed" ? (
-                    <div className="mt-3 space-y-2.5">
-                      <div className="rounded-xl border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-red-200">
-                        {job.error_message || "Upload failed."}
-                      </div>
-                      {needsReauth || isVideoTooLong || job.can_retry ? (
-                        <div className="flex flex-wrap gap-2">
-                          {isVideoTooLong ? (
-                            <a
-                              href="https://www.youtube.com/verify"
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center rounded-xl border border-warn/40 bg-warn/15 px-3.5 py-1.5 text-xs font-semibold text-amber-100 transition hover:bg-warn/25"
-                            >
-                              Verify YouTube Account →
-                            </a>
-                          ) : null}
-                          {needsReauth ? (
-                            <a
-                              href={connectHref}
-                              className="inline-flex items-center rounded-xl bg-accent px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-accent-hover"
-                            >
-                              Connect YouTube to Upload
-                            </a>
-                          ) : null}
-                          {job.can_retry ? (
-                            <button
-                              type="button"
-                              disabled={isRetrying}
-                              onClick={() => void handleRetryJob(job.id)}
-                              className="inline-flex items-center rounded-xl border border-border-strong bg-elevated px-3.5 py-1.5 text-xs font-semibold text-ink transition hover:bg-border disabled:cursor-not-allowed disabled:opacity-50"
-                            >
-                              {isRetrying ? "Retrying…" : "Retry Upload"}
-                            </button>
-                          ) : null}
-                        </div>
+              {job.status === "failed" ? (
+                <div className="mt-3 space-y-2.5">
+                  <div className="rounded-xl border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-red-200">
+                    {job.error_message || "Upload failed."}
+                  </div>
+                  {needsReauth || isVideoTooLong || job.can_retry ? (
+                    <div className="flex flex-wrap gap-2">
+                      {isVideoTooLong ? (
+                        <a
+                          href="https://www.youtube.com/verify"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center rounded-xl border border-warn/40 bg-warn/15 px-3.5 py-1.5 text-xs font-semibold text-amber-100 transition hover:bg-warn/25"
+                        >
+                          Verify YouTube Account →
+                        </a>
+                      ) : null}
+                      {needsReauth ? (
+                        <a
+                          href={connectHref}
+                          className="inline-flex items-center rounded-xl bg-accent px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-accent-hover"
+                        >
+                          Connect YouTube to Upload
+                        </a>
+                      ) : null}
+                      {job.can_retry ? (
+                        <button
+                          type="button"
+                          disabled={isRetrying}
+                          onClick={() => void handleRetryJob(job.id)}
+                          className="inline-flex items-center rounded-xl border border-border-strong bg-elevated px-3.5 py-1.5 text-xs font-semibold text-ink transition hover:bg-border disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {isRetrying ? "Retrying…" : "Retry Upload"}
+                        </button>
                       ) : null}
                     </div>
                   ) : null}
-                </article>
-              );
-            })}
-          </div>
-        </section>
-      ) : null}
+                </div>
+              ) : null}
+            </article>
+          );
+        };
+
+        return (
+          <section ref={uploadsSectionRef} className="space-y-3">
+            <div className="flex items-center justify-between gap-3">
+              <h2 className="text-base font-semibold text-ink">Your YouTube Uploads</h2>
+              {archivableCount > 0 ? (
+                <button
+                  type="button"
+                  disabled={archivingAllJobs}
+                  onClick={() => void handleArchiveAllJobs()}
+                  className="rounded-xl border border-border bg-bg px-3 py-1.5 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {archivingAllJobs ? "Archiving…" : "Archive All"}
+                </button>
+              ) : null}
+            </div>
+
+            {activeJobs.length > 0 ? (
+              <div className="space-y-3">{activeJobs.map((job) => renderJobCard(job))}</div>
+            ) : null}
+
+            {archivedJobs.length > 0 ? (
+              <div className="pt-1">
+                <button
+                  type="button"
+                  aria-expanded={showArchivedJobs}
+                  onClick={() => setShowArchivedJobs((prev) => !prev)}
+                  className="inline-flex items-center gap-2 rounded-xl border border-border bg-surface/60 px-3.5 py-2 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink"
+                >
+                  <svg
+                    viewBox="0 0 20 20"
+                    fill="currentColor"
+                    aria-hidden="true"
+                    className={`h-4 w-4 transition-transform ${showArchivedJobs ? "rotate-90" : ""}`}
+                  >
+                    <path
+                      fillRule="evenodd"
+                      d="M7.21 14.77a.75.75 0 0 1 .02-1.06L11.168 10 7.23 6.29a.75.75 0 1 1 1.04-1.08l4.5 4.25a.75.75 0 0 1 0 1.08l-4.5 4.25a.75.75 0 0 1-1.06-.02Z"
+                      clipRule="evenodd"
+                    />
+                  </svg>
+                  <span>Archived ({archivedJobs.length})</span>
+                </button>
+
+                {showArchivedJobs ? (
+                  <div className="mt-3 space-y-3">
+                    {archivedJobs.map((job) => renderJobCard(job, true))}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </section>
+        );
+      })() : null}
     </div>
   );
 }

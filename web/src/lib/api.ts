@@ -218,6 +218,20 @@ export function createArcadeAPI(slug: string) {
       });
     },
 
+    setJobArchived(jobID: string, archived: boolean): Promise<{ job: JobItem }> {
+      return fetchJSON<{ job: JobItem }>(`${base}/jobs/${encodeURIComponent(jobID)}/archive`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ archived }),
+      });
+    },
+
+    archiveAllJobs(): Promise<{ archived_count: number }> {
+      return fetchJSON<{ archived_count: number }>(`${base}/jobs/archive-all`, {
+        method: "POST",
+      });
+    },
+
     getAdminOverview(): Promise<AdminOverviewResponse> {
       return fetchJSON<AdminOverviewResponse>(`${base}/admin/overview`);
     },

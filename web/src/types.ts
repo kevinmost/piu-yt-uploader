@@ -221,6 +221,7 @@ export interface JobItem {
   youtube_video_id?: string;
   error_code?: string;
   error_message?: string;
+  archived?: boolean;
   can_retry: boolean;
   created_at: string;
   updated_at: string;

@@ -1969,3 +1969,124 @@ func TestPackedPreviewEndpoints(t *testing.T) {
 		t.Fatalf("GET frame 2 (OOB) = %d, want 404", codeOOB)
 	}
 }
+
+func TestArchiveUploadJobs(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	mockGoogle := newMockGoogleServer(t)
+
+	key, _ := crypto.LoadOrCreateKey("", filepath.Join(dir, "secret.key"))
+	box, _ := crypto.NewBox(key)
+	st, err := cloudstore.OpenSQLite(filepath.Join(dir, "cloud.db"), box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	blobs, err := cloudstore.OpenDiskBlobStore(filepath.Join(dir, "blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blobs.Close()
+
+	googleClient := &auth.GoogleClient{
+		ClientID:     "cid",
+		ClientSecret: "csec",
+		RedirectURL:  "http://cloud.local/auth/google/callback",
+		HTTPClient:   mockGoogle.Client(),
+		AuthURL:      mockGoogle.URL + "/auth",
+		TokenURL:     mockGoogle.URL + "/token",
+		UserInfoURL:  mockGoogle.URL + "/userinfo",
+	}
+	srv := New(st, blobs, googleClient, Config{
+		PublicBaseURL: "http://cloud.local",
+		SessionTTL:    24 * time.Hour,
+	})
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	if err := st.CreateArcade(ctx, cloudstore.Arcade{
+		Slug:     "arch-arc",
+		Name:     "Archive Arcade",
+		OwnerSub: "sub-owner-a",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	seedJobs := []cloudstore.Job{
+		{ID: "job-done-1", ArcadeSlug: "arch-arc", CabID: "cab-1", ClipID: "clip-1", UserSub: "sub-owner-a", Title: "Song 1", Status: cloudstore.JobStatusDone, YouTubeVideoID: "vid1", CreatedAt: now},
+		{ID: "job-done-2", ArcadeSlug: "arch-arc", CabID: "cab-1", ClipID: "clip-2", UserSub: "sub-owner-a", Title: "Song 2", Status: cloudstore.JobStatusDone, YouTubeVideoID: "vid2", CreatedAt: now.Add(time.Second)},
+		{ID: "job-uploading", ArcadeSlug: "arch-arc", CabID: "cab-1", ClipID: "clip-3", UserSub: "sub-owner-a", Title: "Song 3", Status: cloudstore.JobStatusUploading, CreatedAt: now.Add(2 * time.Second)},
+	}
+	for _, j := range seedJobs {
+		if err := st.CreateJob(ctx, j); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ownerCl, _ := loginClient(t, ts.URL, "owner-a", "return_to=/arch-arc")
+
+	// 1. Archiving an in-progress job is rejected with 400.
+	resp, err := ownerCl.Post(ts.URL+"/api/arcades/arch-arc/jobs/job-uploading/archive", "application/json", strings.NewReader(`{"archived":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("archive uploading job status = %d, want 400", resp.StatusCode)
+	}
+
+	// 2. Archiving and unarchiving a completed job works.
+	resp, err = ownerCl.Post(ts.URL+"/api/arcades/arch-arc/jobs/job-done-1/archive", "application/json", strings.NewReader(`{"archived":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var oneOut struct {
+		Job cloudstore.Job `json:"job"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&oneOut); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !oneOut.Job.Archived {
+		t.Fatalf("archive job-done-1 = (%d, archived=%v), want (200, true)", resp.StatusCode, oneOut.Job.Archived)
+	}
+
+	resp, err = ownerCl.Post(ts.URL+"/api/arcades/arch-arc/jobs/job-done-1/archive", "application/json", strings.NewReader(`{"archived":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var unarchOut struct {
+		Job cloudstore.Job `json:"job"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&unarchOut); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || unarchOut.Job.Archived {
+		t.Fatalf("unarchive job-done-1 = (%d, archived=%v), want (200, false)", resp.StatusCode, unarchOut.Job.Archived)
+	}
+
+	// 3. Archive-all archives both done jobs and leaves the uploading job active.
+	resp, err = ownerCl.Post(ts.URL+"/api/arcades/arch-arc/jobs/archive-all", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var allOut struct {
+		ArchivedCount int `json:"archived_count"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&allOut); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || allOut.ArchivedCount != 2 {
+		t.Fatalf("archive-all = (%d, count=%d), want (200, 2)", resp.StatusCode, allOut.ArchivedCount)
+	}
+
+	j1, _ := st.GetJob(ctx, "job-done-1")
+	j2, _ := st.GetJob(ctx, "job-done-2")
+	j3, _ := st.GetJob(ctx, "job-uploading")
+	if !j1.Archived || !j2.Archived || j3.Archived {
+		t.Fatalf("unexpected archived flags: done1=%v done2=%v uploading=%v", j1.Archived, j2.Archived, j3.Archived)
+	}
+}

@@ -355,6 +355,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/arcades/{slug}/clips/{clipId}/upload", s.handleUploadClip)
 	s.mux.HandleFunc("DELETE /api/arcades/{slug}/clips/{clipId}", s.handleDeleteClip)
 	s.mux.HandleFunc("POST /api/arcades/{slug}/jobs/{jobId}/retry", s.handleRetryJob)
+	s.mux.HandleFunc("POST /api/arcades/{slug}/jobs/{jobId}/archive", s.handleSetJobArchived)
+	s.mux.HandleFunc("POST /api/arcades/{slug}/jobs/archive-all", s.handleArchiveAllJobs)
 
 	// Arcade Admin APIs (multi-tenant, strictly scoped by slug).
 	s.mux.HandleFunc("GET /api/arcades/{slug}/admin/overview", s.handleAdminOverview)
@@ -1891,7 +1893,7 @@ func (s *Server) handleArcadeMe(w http.ResponseWriter, r *http.Request) {
 		clips = append(clips, cv)
 	}
 
-	userJobs, err := s.store.ListJobsByUserAndArcade(r.Context(), u.GoogleSub, arcade.Slug, 25)
+	userJobs, err := s.store.ListJobsByUserAndArcade(r.Context(), u.GoogleSub, arcade.Slug, 100)
 	if err != nil {
 		s.cfg.Logger.Error("ListJobsByUserAndArcade failed", "arcade", arcade.Slug, "err", err)
 		userJobs = nil
@@ -2799,6 +2801,76 @@ func (s *Server) handleRetryJob(w http.ResponseWriter, r *http.Request) {
 		s.cfg.Logger.Warn("TouchCabActivity failed during retry", "arcade", arcade.Slug, "cab_id", job.CabID, "job_id", job.ID, "err", err)
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"job": job})
+}
+
+func (s *Server) handleSetJobArchived(w http.ResponseWriter, r *http.Request) {
+	arcade, ok := s.loadArcade(w, r)
+	if !ok {
+		return
+	}
+	u, authed := s.currentUser(r)
+	if !authed {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Please sign in with Google first."})
+		return
+	}
+	job, err := s.store.GetJob(r.Context(), r.PathValue("jobId"))
+	if err != nil || job.ArcadeSlug != arcade.Slug || job.UserSub != u.GoogleSub {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Upload job not found."})
+		return
+	}
+	var req struct {
+		Archived *bool `json:"archived"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req)
+	}
+	archived := true
+	if req.Archived != nil {
+		archived = *req.Archived
+	}
+	if archived && job.Status != cloudstore.JobStatusDone {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Only completed uploads can be archived."})
+		return
+	}
+	job.Archived = archived
+	if err := s.store.UpdateJob(r.Context(), job); err != nil {
+		s.cfg.Logger.Error("UpdateJob failed during archive toggle", "arcade", arcade.Slug, "job_id", job.ID, "archived", archived, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to update upload archive state."})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"job": job})
+}
+
+func (s *Server) handleArchiveAllJobs(w http.ResponseWriter, r *http.Request) {
+	arcade, ok := s.loadArcade(w, r)
+	if !ok {
+		return
+	}
+	u, authed := s.currentUser(r)
+	if !authed {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Please sign in with Google first."})
+		return
+	}
+	jobs, err := s.store.ListJobsByUserAndArcade(r.Context(), u.GoogleSub, arcade.Slug, 100)
+	if err != nil {
+		s.cfg.Logger.Error("ListJobsByUserAndArcade failed during archive-all", "arcade", arcade.Slug, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to list uploads."})
+		return
+	}
+	archivedCount := 0
+	for _, job := range jobs {
+		if job.Status != cloudstore.JobStatusDone || job.Archived {
+			continue
+		}
+		job.Archived = true
+		if err := s.store.UpdateJob(r.Context(), job); err != nil {
+			s.cfg.Logger.Error("UpdateJob failed during archive-all", "arcade", arcade.Slug, "job_id", job.ID, "err", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to archive uploads."})
+			return
+		}
+		archivedCount++
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"archived_count": archivedCount})
 }
 
 // --- Arcade Admin APIs ---

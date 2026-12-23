@@ -281,6 +281,7 @@ type Job struct {
 	YouTubeVideoID string    `json:"youtube_video_id,omitempty" firestore:"youtube_video_id"`
 	ErrorCode      string    `json:"error_code,omitempty" firestore:"error_code"`
 	ErrorMessage   string    `json:"error_message,omitempty" firestore:"error_message"`
+	Archived       bool      `json:"archived,omitempty" firestore:"archived,omitempty"`
 	CanRetry       bool      `json:"can_retry" firestore:"-"`
 	CreatedAt      time.Time `json:"created_at" firestore:"created_at"`
 	UpdatedAt      time.Time `json:"updated_at" firestore:"updated_at"`
