@@ -222,6 +222,7 @@ type DVRChunkMeta struct {
 type DVRAnnotation struct {
 	StartTime time.Time `json:"start_time" firestore:"start_time"`
 	EndTime   time.Time `json:"end_time" firestore:"end_time"`
+	Side      int       `json:"side,omitempty" firestore:"side,omitempty"`
 	RawTags   []string  `json:"raw_tags" firestore:"raw_tags"`
 }
 

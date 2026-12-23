@@ -237,97 +237,147 @@ export function DvrTimeline({
   const spanMs = Math.max(0, maxEndMs - minStartMs);
   const minSelectionMs = Math.min(MIN_CLIP_MS, Math.max(1000, spanMs));
 
-  const parsedAnnotations = useMemo(() => {
-    if (spanMs <= 0 || annotations.length === 0) return [];
-    return annotations
-      .map((ann, idx) => {
-        const rawStart = Date.parse(ann.start_time);
-        const rawEnd = Date.parse(ann.end_time);
-        if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) return null;
-        if (rawEnd < minStartMs || rawStart > maxEndMs) return null;
-        const start = clamp(rawStart, minStartMs, maxEndMs);
-        const end = clamp(Math.max(rawStart, rawEnd), minStartMs, maxEndMs);
-        const leftPct = ((start - minStartMs) / spanMs) * 100;
-        const widthPct = Math.max(0.8, ((end - start) / spanMs) * 100);
-        const isMe = ann.players.some((p) => p.is_me);
-        const anyMapped = ann.players.some((p) => p.mapped);
-        const label = ann.players.map((p) => p.label).join(" · ");
-        return {
-          key: `${ann.start_time}-${idx}`,
-          startMs: start,
-          endMs: end,
-          leftPct,
-          widthPct: Math.min(widthPct, 100 - leftPct),
-          isMe,
-          anyMapped,
-          label,
-          players: ann.players,
-        };
-      })
-      .filter((x): x is NonNullable<typeof x> => x !== null);
-  }, [annotations, maxEndMs, minStartMs, spanMs]);
-
-  const parsedSongs = useMemo(() => {
-    if (spanMs <= 0 || songs.length === 0) return [];
+  const { sideLanes, mySets } = useMemo(() => {
     const formatScoreK = (score?: number): string =>
       score && score > 0 ? `${Math.floor(score / 1000)}k` : "";
-    const playerSummary = (p: DVRSongItem["players"][number]): string =>
-      [p.chart, formatScoreK(p.score)].filter(Boolean).join(" ");
 
-    return songs
-      .map((song, idx) => {
-        const rawStart = Date.parse(song.start_time);
-        const rawEnd = Date.parse(song.end_time);
-        if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) return null;
-        if (rawEnd < minStartMs || rawStart > maxEndMs) return null;
-        const start = clamp(rawStart, minStartMs, maxEndMs);
-        const end = clamp(Math.max(rawStart, rawEnd), minStartMs, maxEndMs);
-        const leftPct = ((start - minStartMs) / spanMs) * 100;
-        const widthPct = Math.max(0.8, ((end - start) / spanMs) * 100);
-        const myPlayer = song.players.find((p) => p.is_me);
-        const isMe = Boolean(myPlayer);
-        const baseTitle = song.title?.trim() || "";
+    type SidePlayerPill = {
+      key: string;
+      startMs: number;
+      endMs: number;
+      leftPct: number;
+      widthPct: number;
+      isMe: boolean;
+      anyMapped: boolean;
+      label: string;
+    };
+    type SideSongPill = {
+      key: string;
+      startMs: number;
+      endMs: number;
+      leftPct: number;
+      widthPct: number;
+      isMe: boolean;
+      pillLabel: string;
+      clipTitle: string;
+      tooltip: string;
+    };
+    type SideLane = {
+      side: 1 | 2;
+      label: "P1" | "P2";
+      players: SidePlayerPill[];
+      songs: SideSongPill[];
+    };
 
-        let statsPart = "";
-        if (myPlayer) {
-          statsPart = playerSummary(myPlayer);
-        } else if (song.players.length === 1) {
-          statsPart = playerSummary(song.players[0]);
-        } else if (song.players.length > 1) {
-          statsPart = song.players.map(playerSummary).filter(Boolean).join(" / ");
+    const lanes: SideLane[] = [
+      { side: 1, label: "P1", players: [], songs: [] },
+      { side: 2, label: "P2", players: [], songs: [] },
+    ];
+    if (spanMs <= 0) {
+      return { sideLanes: lanes, mySets: [] as SidePlayerPill[] };
+    }
+
+    const pushPlayer = (
+      laneIdx: 0 | 1,
+      key: string,
+      rawStart: number,
+      rawEnd: number,
+      p: DVRAnnotationItem["players"][number],
+    ) => {
+      if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) return;
+      if (rawEnd < minStartMs || rawStart > maxEndMs) return;
+      const start = clamp(rawStart, minStartMs, maxEndMs);
+      const end = clamp(Math.max(rawStart, rawEnd), minStartMs, maxEndMs);
+      const leftPct = ((start - minStartMs) / spanMs) * 100;
+      const widthPct = Math.max(0.8, ((end - start) / spanMs) * 100);
+      lanes[laneIdx].players.push({
+        key,
+        startMs: start,
+        endMs: end,
+        leftPct,
+        widthPct: Math.min(widthPct, 100 - leftPct),
+        isMe: p.is_me,
+        anyMapped: p.mapped,
+        label: p.label,
+      });
+    };
+
+    annotations.forEach((ann, idx) => {
+      const rawStart = Date.parse(ann.start_time);
+      const rawEnd = Date.parse(ann.end_time);
+      if (ann.side === 1 || ann.side === 2) {
+        const laneIdx: 0 | 1 = ann.side === 1 ? 0 : 1;
+        if (ann.players.length > 0) {
+          const p = ann.players[0];
+          const label = ann.players.map((x) => x.label).join(" · ");
+          pushPlayer(laneIdx, `p${ann.side}-${ann.start_time}-${idx}`, rawStart, rawEnd, {
+            ...p,
+            label,
+            is_me: ann.players.some((x) => x.is_me),
+            mapped: ann.players.some((x) => x.mapped),
+          });
         }
+        return;
+      }
+      // Legacy annotations without explicit side: map players[0] -> P1, players[1] -> P2.
+      if (ann.players[0]) {
+        pushPlayer(0, `legacy-p1-${ann.start_time}-${idx}`, rawStart, rawEnd, ann.players[0]);
+      }
+      if (ann.players[1]) {
+        pushPlayer(1, `legacy-p2-${ann.start_time}-${idx}`, rawStart, rawEnd, ann.players[1]);
+      }
+    });
 
+    songs.forEach((song, idx) => {
+      const rawStart = Date.parse(song.start_time);
+      const rawEnd = Date.parse(song.end_time);
+      if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) return;
+      if (rawEnd < minStartMs || rawStart > maxEndMs) return;
+      const start = clamp(rawStart, minStartMs, maxEndMs);
+      const end = clamp(Math.max(rawStart, rawEnd), minStartMs, maxEndMs);
+      const leftPct = ((start - minStartMs) / spanMs) * 100;
+      const widthPct = Math.min(Math.max(0.8, ((end - start) / spanMs) * 100), 100 - leftPct);
+      const baseTitle = song.title?.trim() || "";
+      const hasAnySide = song.players.some((p) => p.side === 1 || p.side === 2);
+
+      ([1, 2] as const).forEach((s) => {
+        const laneIdx: 0 | 1 = s === 1 ? 0 : 1;
+        let p = song.players.find((x) => x.side === s);
+        if (!p && !hasAnySide && s === 1 && song.players.length > 0) {
+          p = song.players[0];
+        }
+        const emptyTitleOnly = !p && s === 1 && song.players.length === 0 && Boolean(baseTitle);
+        if (!p && !emptyTitleOnly) return;
+
+        const scoreK = formatScoreK(p?.score);
+        const statsPart = [p?.chart, scoreK].filter(Boolean).join(" ");
         const clipTitle = [baseTitle, statsPart].filter(Boolean).join(" ").slice(0, 100);
-        const pillLabel = [baseTitle || "Song", statsPart].filter(Boolean).join(" · ");
-        const tooltipPlayers = song.players
-          .map((p) => {
-            const st = playerSummary(p);
-            const exact = p.score && p.score > 0 ? p.score.toLocaleString() : "";
-            const details = [p.chart, exact || formatScoreK(p.score)].filter(Boolean).join(" ");
-            return [p.label, details].filter(Boolean).join(": ") || st;
-          })
-          .filter(Boolean)
-          .join(" | ");
-        return {
-          key: `song-${song.start_time}-${idx}`,
+        const pillLabel = clipTitle || baseTitle || "Song";
+        const exactScore = p?.score && p.score > 0 ? p.score.toLocaleString() : "";
+        const tipDetails = [p?.label, p?.chart, exactScore || scoreK].filter(Boolean).join(" ");
+        const tooltip = [baseTitle || "Song", tipDetails].filter(Boolean).join(" — ");
+
+        lanes[laneIdx].songs.push({
+          key: `s${s}-song-${song.start_time}-${idx}`,
           startMs: start,
           endMs: end,
           leftPct,
-          widthPct: Math.min(widthPct, 100 - leftPct),
-          isMe,
+          widthPct,
+          isMe: Boolean(p?.is_me),
           pillLabel,
           clipTitle,
-          tooltipPlayers,
-          title: baseTitle || "Song",
-        };
-      })
-      .filter((x): x is NonNullable<typeof x> => x !== null);
-  }, [maxEndMs, minStartMs, songs, spanMs]);
+          tooltip,
+        });
+      });
+    });
 
-  const mySets = useMemo(
-    () => parsedAnnotations.filter((a) => a.isMe).slice().reverse(),
-    [parsedAnnotations],
-  );
+    const visibleLanes = lanes.filter((l) => l.players.length > 0 || l.songs.length > 0);
+    const mine = [...lanes[0].players, ...lanes[1].players]
+      .filter((p) => p.isMe)
+      .sort((a, b) => b.startMs - a.startMs);
+
+    return { sideLanes: visibleLanes, mySets: mine };
+  }, [annotations, maxEndMs, minStartMs, songs, spanMs]);
   const [mySetCursor, setMySetCursor] = useState(0);
 
   const [startMs, setStartMs] = useState(0);
@@ -1200,27 +1250,18 @@ export function DvrTimeline({
                 className="flex w-8 shrink-0 flex-col border-r border-border bg-surface/70 select-none"
               >
                 <div className="h-5 border-b border-border/60" />
-                {parsedAnnotations.length > 0 ? (
-                  <div
-                    className="flex h-7 items-center justify-center border-b border-border/60 text-subtle"
-                    title="Detected players"
-                  >
-                    <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                      <circle cx="12" cy="8" r="3.5" />
-                      <path d="M5 19c1.5-3.2 4-4.5 7-4.5s5.5 1.3 7 4.5" strokeLinecap="round" />
-                    </svg>
-                  </div>
-                ) : null}
-                {parsedSongs.length > 0 ? (
-                  <div
-                    className="flex h-7 items-center justify-center border-b border-border/60 text-subtle"
-                    title="Detected songs"
-                  >
-                    <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                      <path d="M12 3l1.9 5.8h6.1l-4.9 3.6 1.9 5.8-5-3.6-5 3.6 1.9-5.8-4.9-3.6h6.1z" strokeLinejoin="round" />
-                    </svg>
-                  </div>
-                ) : null}
+                {sideLanes.map((lane) => {
+                  const hasSongs = lane.songs.length > 0;
+                  return (
+                    <div
+                      key={`rail-${lane.side}`}
+                      className={`flex ${hasSongs ? "h-12" : "h-7"} items-center justify-center border-b border-border/60 font-mono text-[10px] font-bold tracking-tight text-muted`}
+                      title={`${lane.label} player & song annotations`}
+                    >
+                      {lane.label}
+                    </div>
+                  );
+                })}
                 <div
                   className="flex h-12 items-center justify-center border-b border-border/60 text-subtle"
                   title="Audio waveform"
@@ -1269,83 +1310,84 @@ export function DvrTimeline({
                     ))}
                   </div>
 
-                  {/* Optional detected player annotation lane */}
-                  {parsedAnnotations.length > 0 ? (
-                    <div className="relative h-7 border-b border-border/60 bg-surface/40">
-                      {parsedAnnotations.map((ann) => {
-                        const cls = ann.isMe
-                          ? "border-indigo-400/65 bg-indigo-500/25 text-indigo-100 hover:bg-indigo-500/35"
-                          : ann.anyMapped
-                            ? "border-emerald-400/50 bg-emerald-500/20 text-emerald-100 hover:bg-emerald-500/30"
-                            : "border-border-strong bg-elevated text-muted hover:text-ink";
-                        return (
-                          <button
-                            key={ann.key}
-                            type="button"
-                            title={`${ann.label} (${formatClockTime(ann.startMs, timezone, false)}–${formatClockTime(ann.endMs, timezone, false)}) — click to select`}
-                            onClick={() => {
-                              const nextStart = ann.startMs;
-                              const nextEnd = Math.min(maxEndMs, Math.max(ann.endMs, nextStart + minSelectionMs));
-                              setStartMs(nextStart);
-                              setEndMs(nextEnd);
-                              setPinnedPreview("start");
-                              setValidationError("");
-                              zoomToSelection(nextStart, nextEnd);
-                            }}
-                            style={{ left: `${ann.leftPct}%`, width: `${ann.widthPct}%` }}
-                            className={`absolute top-1 bottom-1 flex items-center overflow-clip rounded-md border px-1.5 text-[10px] font-semibold whitespace-nowrap transition ${cls}`}
-                          >
-                            <span className="sticky left-1.5 max-w-full truncate">{ann.label}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  ) : null}
-
-                  {/* Optional detected song Stage Result lane */}
-                  {parsedSongs.length > 0 ? (
-                    <div className="relative h-7 border-b border-border/60 bg-bg/60">
-                      {parsedSongs.map((song) => {
-                        const cls = song.isMe
-                          ? "border-sky-400/65 bg-sky-500/25 text-sky-100 hover:bg-sky-500/35"
-                          : "border-amber-400/45 bg-amber-500/15 text-amber-100 hover:bg-amber-500/25";
-                        const tip = [
-                          song.title,
-                          song.tooltipPlayers,
-                          `(${formatClockTime(song.startMs, timezone, false)}–${formatClockTime(song.endMs, timezone, false)}) — click to select & fill title`,
-                        ]
-                          .filter(Boolean)
-                          .join(" ");
-                        return (
-                          <button
-                            key={song.key}
-                            type="button"
-                            title={tip}
-                            onClick={() => {
-                              const nextStart = song.startMs;
-                              const nextEnd = Math.min(maxEndMs, Math.max(song.endMs, nextStart + minSelectionMs));
-                              setStartMs(nextStart);
-                              setEndMs(nextEnd);
-                              setPinnedPreview("start");
-                              setValidationError("");
-                              if (
-                                song.clipTitle &&
-                                (customTitle.trim() === "" || customTitle === lastAutoTitleRef.current)
-                              ) {
-                                setCustomTitle(song.clipTitle);
-                                lastAutoTitleRef.current = song.clipTitle;
-                              }
-                              zoomToSelection(nextStart, nextEnd);
-                            }}
-                            style={{ left: `${song.leftPct}%`, width: `${song.widthPct}%` }}
-                            className={`absolute top-1 bottom-1 flex items-center overflow-clip rounded-md border px-1.5 text-[10px] font-medium whitespace-nowrap transition ${cls}`}
-                          >
-                            <span className="sticky left-1.5 max-w-full truncate">{song.pillLabel}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  ) : null}
+                  {/* Per-side P1 / P2 bands (player row on top, song/score row underneath) */}
+                  {sideLanes.map((lane) => {
+                    const hasSongs = lane.songs.length > 0;
+                    const playerRowH = hasSongs ? "h-6" : "h-7";
+                    return (
+                      <div
+                        key={`lane-${lane.side}`}
+                        className={`${hasSongs ? "h-12" : "h-7"} flex flex-col border-b border-border/60 bg-surface/40`}
+                      >
+                        <div className={`relative ${playerRowH}`}>
+                          {lane.players.map((ann) => {
+                            const cls = ann.isMe
+                              ? "border-indigo-400/65 bg-indigo-500/25 text-indigo-100 hover:bg-indigo-500/35"
+                              : ann.anyMapped
+                                ? "border-emerald-400/50 bg-emerald-500/20 text-emerald-100 hover:bg-emerald-500/30"
+                                : "border-border-strong bg-elevated text-muted hover:text-ink";
+                            return (
+                              <button
+                                key={ann.key}
+                                type="button"
+                                title={`${lane.label} · ${ann.label} (${formatClockTime(ann.startMs, timezone, false)}–${formatClockTime(ann.endMs, timezone, false)}) — click to select`}
+                                onClick={() => {
+                                  const nextStart = ann.startMs;
+                                  const nextEnd = Math.min(maxEndMs, Math.max(ann.endMs, nextStart + minSelectionMs));
+                                  setStartMs(nextStart);
+                                  setEndMs(nextEnd);
+                                  setPinnedPreview("start");
+                                  setValidationError("");
+                                  zoomToSelection(nextStart, nextEnd);
+                                }}
+                                style={{ left: `${ann.leftPct}%`, width: `${ann.widthPct}%` }}
+                                className={`absolute top-0.5 bottom-0.5 flex items-center overflow-clip rounded-md border px-1.5 text-[10px] font-semibold whitespace-nowrap transition ${cls}`}
+                              >
+                                <span className="sticky left-1.5 max-w-full truncate">{ann.label}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                        {hasSongs ? (
+                          <div className="relative h-6 bg-bg/45">
+                            {lane.songs.map((song) => {
+                              const cls = song.isMe
+                                ? "border-sky-400/65 bg-sky-500/25 text-sky-100 hover:bg-sky-500/35"
+                                : "border-amber-400/45 bg-amber-500/15 text-amber-100 hover:bg-amber-500/25";
+                              const tip = `${lane.label} · ${song.tooltip} (${formatClockTime(song.startMs, timezone, false)}–${formatClockTime(song.endMs, timezone, false)}) — click to select & fill title`;
+                              return (
+                                <button
+                                  key={song.key}
+                                  type="button"
+                                  title={tip}
+                                  onClick={() => {
+                                    const nextStart = song.startMs;
+                                    const nextEnd = Math.min(maxEndMs, Math.max(song.endMs, nextStart + minSelectionMs));
+                                    setStartMs(nextStart);
+                                    setEndMs(nextEnd);
+                                    setPinnedPreview("start");
+                                    setValidationError("");
+                                    if (
+                                      song.clipTitle &&
+                                      (customTitle.trim() === "" || customTitle === lastAutoTitleRef.current)
+                                    ) {
+                                      setCustomTitle(song.clipTitle);
+                                      lastAutoTitleRef.current = song.clipTitle;
+                                    }
+                                    zoomToSelection(nextStart, nextEnd);
+                                  }}
+                                  style={{ left: `${song.leftPct}%`, width: `${song.widthPct}%` }}
+                                  className={`absolute top-0.5 bottom-0.5 flex items-center overflow-clip rounded-md border px-1.5 text-[10px] font-medium whitespace-nowrap transition ${cls}`}
+                                >
+                                  <span className="sticky left-1.5 max-w-full truncate">{song.pillLabel}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ) : null}
+                      </div>
+                    );
+                  })}
 
                   {/* Interactive dual-lane track */}
                   <div

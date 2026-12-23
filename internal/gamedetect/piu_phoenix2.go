@@ -40,12 +40,12 @@ var piuPhoenix2Regions = struct {
 	P2Banner:     RegionSpec{Key: "p2_banner", Label: "P2 Title/Rival", X: 0.535, Y: 0.010, W: 0.255, H: 0.036},
 	P2Tag:        RegionSpec{Key: "p2_tag", Label: "P2 AMPass", X: 0.640, Y: 0.045, W: 0.150, H: 0.032},
 	P2Hearts:     RegionSpec{Key: "p2_hearts", Label: "P2 Hearts", X: 0.535, Y: 0.048, W: 0.105, H: 0.025},
-	ResultMarker: RegionSpec{Key: "result_marker", Label: "Result Marker", X: 0.440, Y: 0.405, W: 0.120, H: 0.088},
+	ResultMarker: RegionSpec{Key: "result_marker", Label: "Result Marker (MAX COMBO)", X: 0.415, Y: 0.648, W: 0.170, H: 0.068},
 	SongTitle:    RegionSpec{Key: "song_title", Label: "Song Title", X: 0.150, Y: 0.148, W: 0.700, H: 0.062},
-	P1Chart:      RegionSpec{Key: "p1_chart", Label: "P1 Chart", X: 0.305, Y: 0.258, W: 0.072, H: 0.115},
-	P1Score:      RegionSpec{Key: "p1_score", Label: "P1 Score", X: 0.090, Y: 0.382, W: 0.195, H: 0.072},
-	P2Chart:      RegionSpec{Key: "p2_chart", Label: "P2 Chart", X: 0.625, Y: 0.258, W: 0.072, H: 0.115},
-	P2Score:      RegionSpec{Key: "p2_score", Label: "P2 Score", X: 0.715, Y: 0.382, W: 0.195, H: 0.072},
+	P1Chart:      RegionSpec{Key: "p1_chart", Label: "P1 Chart", X: 0.298, Y: 0.250, W: 0.086, H: 0.130},
+	P1Score:      RegionSpec{Key: "p1_score", Label: "P1 Score", X: 0.080, Y: 0.372, W: 0.210, H: 0.088},
+	P2Chart:      RegionSpec{Key: "p2_chart", Label: "P2 Chart", X: 0.616, Y: 0.250, W: 0.086, H: 0.130},
+	P2Score:      RegionSpec{Key: "p2_score", Label: "P2 Score", X: 0.710, Y: 0.372, W: 0.210, H: 0.088},
 }
 
 const (
@@ -96,10 +96,10 @@ func (piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, ocr OC
 	rawCrops[piuPhoenix2Regions.P1Hearts.Key] = cropNormalized(frame, piuPhoenix2Regions.P1Hearts)
 	rawCrops[piuPhoenix2Regions.P2Hearts.Key] = cropNormalized(frame, piuPhoenix2Regions.P2Hearts)
 
-	// Cheaply include the center PERFECT/GREAT marker in the same OCR batch.
+	// Cheaply include the center MAX COMBO marker in the same OCR batch.
 	resultMarkerCrop := cropNormalized(frame, piuPhoenix2Regions.ResultMarker)
 	rawCrops[piuPhoenix2Regions.ResultMarker.Key] = resultMarkerCrop
-	ocrCrops[piuPhoenix2Regions.ResultMarker.Key] = preprocessForOCR(resultMarkerCrop, true)
+	ocrCrops[piuPhoenix2Regions.ResultMarker.Key] = preprocessWhiteTextForOCR(resultMarkerCrop)
 
 	texts, err := ocr.RecognizeBatch(ctx, ocrCrops)
 	if err != nil {
@@ -168,6 +168,12 @@ func (piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, ocr OC
 		Tags:          tags,
 		IgnoredRivals: rivals,
 	}
+	if !p1Rival && p1Tag != "" {
+		res.P1Tag = p1Tag
+	}
+	if !p2Rival && p2Tag != "" {
+		res.P2Tag = p2Tag
+	}
 
 	isStageResult := isStageResultMarker(texts[piuPhoenix2Regions.ResultMarker.Key])
 	var stageDebugSpecs []RegionSpec
@@ -178,7 +184,7 @@ func (piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, ocr OC
 		addStageCrop := func(spec RegionSpec) {
 			c := cropNormalized(frame, spec)
 			rawCrops[spec.Key] = c
-			stageCrops[spec.Key] = preprocessForOCR(c, true)
+			stageCrops[spec.Key] = preprocessWhiteTextForOCR(c)
 			stageDebugSpecs = append(stageDebugSpecs, spec)
 		}
 		addStageCrop(piuPhoenix2Regions.SongTitle)
@@ -224,7 +230,7 @@ func (piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, ocr OC
 	}
 
 	if includeDebug {
-		res.Regions = make([]DebugRegion, 0, len(ocrSpecs)+len(stageDebugSpecs))
+		res.Regions = make([]DebugRegion, 0, len(ocrSpecs)+1+len(stageDebugSpecs))
 		appendRegion := func(spec RegionSpec, text string) {
 			var dataURL string
 			if img := rawCrops[spec.Key]; img != nil {
@@ -248,6 +254,7 @@ func (piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, ocr OC
 			}
 			appendRegion(spec, ocrText)
 		}
+		appendRegion(piuPhoenix2Regions.ResultMarker, strings.TrimSpace(texts[piuPhoenix2Regions.ResultMarker.Key]))
 		for _, spec := range stageDebugSpecs {
 			appendRegion(spec, strings.TrimSpace(stageTexts[spec.Key]))
 		}
@@ -260,13 +267,18 @@ func isStageResultMarker(raw string) bool {
 	if upper == "" {
 		return false
 	}
-	if strings.Contains(upper, "PERFECT") || strings.Contains(upper, "GREAT") {
-		return true
+	for _, kw := range []string{"COMBO", "KCAL", "PERFECT", "GREAT"} {
+		if strings.Contains(upper, kw) {
+			return true
+		}
 	}
 	tokens := strings.FieldsFunc(upper, func(r rune) bool {
 		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
 	})
 	for _, tok := range tokens {
+		if len(tok) >= 4 && len(tok) <= 6 && levenshtein(tok, "COMBO") <= 1 {
+			return true
+		}
 		if len(tok) >= 6 && len(tok) <= 8 && levenshtein(tok, "PERFECT") <= 1 {
 			return true
 		}
@@ -875,6 +887,66 @@ func preprocessForOCR(src image.Image, autoInvertDarkBG bool) image.Image {
 	}
 
 	return bilinearUpscaleWithBorder(gray, sw, sh, 3, 24)
+}
+
+// preprocessWhiteTextForOCR isolates white HUD text over dark or strongly colored
+// backgrounds (such as glowing green Stage Result bars or red/green chart badges)
+// by taking min(R,G,B), anchoring the background at the 50th percentile, and
+// inverting so text becomes crisp dark ink on a pure white background.
+func preprocessWhiteTextForOCR(src image.Image) image.Image {
+	b := src.Bounds()
+	sw := b.Dx()
+	sh := b.Dy()
+	if sw <= 0 || sh <= 0 {
+		return image.NewGray(image.Rect(0, 0, 1, 1))
+	}
+	n := sw * sh
+	raw := make([]uint8, n)
+	sortedVals := make([]uint8, n)
+	maxV := uint8(0)
+	for y := 0; y < sh; y++ {
+		for x := 0; x < sw; x++ {
+			r, g, bl, _ := src.At(b.Min.X+x, b.Min.Y+y).RGBA()
+			r8 := uint8(r >> 8)
+			g8 := uint8(g >> 8)
+			b8 := uint8(bl >> 8)
+			w := r8
+			if g8 < w {
+				w = g8
+			}
+			if b8 < w {
+				w = b8
+			}
+			idx := y*sw + x
+			raw[idx] = w
+			sortedVals[idx] = w
+			if w > maxV {
+				maxV = w
+			}
+		}
+	}
+	sort.Slice(sortedVals, func(i, j int) bool { return sortedVals[i] < sortedVals[j] })
+	lo := float64(sortedVals[n/2])
+	hi := float64(maxV)
+	if hi < 180 {
+		hi = 180
+	}
+	if hi <= lo+15 {
+		lo = 0
+		hi = 255
+	}
+	invSpan := 1.0 / (hi - lo)
+	inv := make([]uint8, n)
+	for i, v := range raw {
+		t := (float64(v) - lo) * invSpan
+		if t < 0 {
+			t = 0
+		} else if t > 1 {
+			t = 1
+		}
+		inv[i] = uint8((1.0-t)*255.0 + 0.5)
+	}
+	return bilinearUpscaleWithBorder(inv, sw, sh, 3, 24)
 }
 
 func bilinearUpscaleWithBorder(gray []uint8, sw, sh, scale, pad int) image.Image {

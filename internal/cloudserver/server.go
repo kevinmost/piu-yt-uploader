@@ -1773,6 +1773,7 @@ type dvrAnnotationPlayerView struct {
 type dvrAnnotationView struct {
 	StartTime time.Time                 `json:"start_time"`
 	EndTime   time.Time                 `json:"end_time"`
+	Side      int                       `json:"side,omitempty"`
 	Players   []dvrAnnotationPlayerView `json:"players"`
 }
 
@@ -2287,6 +2288,7 @@ func resolveTimelineAnnotations(ctx context.Context, store cloudstore.Store, arc
 			out = append(out, dvrAnnotationView{
 				StartTime: ann.StartTime.UTC(),
 				EndTime:   ann.EndTime.UTC(),
+				Side:      ann.Side,
 				Players:   players,
 			})
 		}
@@ -4150,9 +4152,14 @@ func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Re
 			if end.Before(start) {
 				end = start
 			}
+			side := a.Side
+			if side != 1 && side != 2 {
+				side = 0
+			}
 			annotations = append(annotations, cloudstore.DVRAnnotation{
 				StartTime: start,
 				EndTime:   end,
+				Side:      side,
 				RawTags:   tags,
 			})
 		}

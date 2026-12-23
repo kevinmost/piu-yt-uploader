@@ -114,6 +114,8 @@ func (t *AnnotationTracker) Record(now time.Time, tags []string) bool {
 }
 
 // RecordFrame records both player tag sightings and optional Stage Result song detections.
+// When P1Tag/P2Tag are populated, P1 and P2 spans are tracked independently so one player
+// joining or leaving does not split the other player's span.
 // Returns true if either player spans or song spans changed.
 func (t *AnnotationTracker) RecordFrame(now time.Time, res DetectionResult) bool {
 	now = now.UTC()
@@ -121,16 +123,25 @@ func (t *AnnotationTracker) RecordFrame(now time.Time, res DetectionResult) bool
 	defer t.mu.Unlock()
 
 	changed := false
-	if len(res.Tags) > 0 && t.recordTagsLocked(now, res.Tags) {
+	hasSideTags := res.P1Tag != "" || res.P2Tag != ""
+	if hasSideTags {
+		if t.recordSideTagLocked(now, 1, res.P1Tag) {
+			changed = true
+		}
+		if t.recordSideTagLocked(now, 2, res.P2Tag) {
+			changed = true
+		}
+	} else if len(res.Tags) > 0 && t.recordTagsLocked(now, res.Tags) {
 		changed = true
 	}
 
+	hasAnyTag := hasSideTags || len(res.Tags) > 0
 	if res.IsStageResult && res.Song != nil && (strings.TrimSpace(res.Song.Title) != "" || len(res.Song.Players) > 0) {
 		if t.recordSongLocked(now, res.Song) {
 			changed = true
 		}
 		t.inStageResult = true
-	} else if len(res.Tags) > 0 && !res.IsStageResult {
+	} else if hasAnyTag && !res.IsStageResult {
 		t.lastPreSongAt = now
 		t.inStageResult = false
 	}
@@ -139,6 +150,38 @@ func (t *AnnotationTracker) RecordFrame(now time.Time, res DetectionResult) bool
 		t.saveLocked()
 	}
 	return changed
+}
+
+func (t *AnnotationTracker) recordSideTagLocked(now time.Time, side int, rawTag string) bool {
+	tag := NormalizeGameTag(rawTag)
+	if tag == "" {
+		return false
+	}
+	for i := len(t.spans) - 1; i >= 0; i-- {
+		sp := &t.spans[i]
+		if sp.Side != side {
+			continue
+		}
+		if len(sp.RawTags) == 1 && sp.RawTags[0] == tag && now.Sub(sp.EndTime) <= t.bridgeWindow {
+			if now.After(sp.EndTime) {
+				sp.EndTime = now
+				return true
+			}
+			return false
+		}
+		// Only check the most recent span on this side so a player returning after someone else starts a new span.
+		break
+	}
+	t.spans = append(t.spans, cloudstore.DVRAnnotation{
+		StartTime: now,
+		EndTime:   now,
+		Side:      side,
+		RawTags:   []string{tag},
+	})
+	if len(t.spans) > 500 {
+		t.spans = t.spans[len(t.spans)-500:]
+	}
+	return true
 }
 
 func (t *AnnotationTracker) recordTagsLocked(now time.Time, tags []string) bool {
@@ -165,7 +208,7 @@ func (t *AnnotationTracker) recordTagsLocked(now time.Time, tags []string) bool 
 
 	if n := len(t.spans); n > 0 {
 		last := &t.spans[n-1]
-		if slices.Equal(last.RawTags, norm) && now.Sub(last.EndTime) <= t.bridgeWindow {
+		if last.Side == 0 && slices.Equal(last.RawTags, norm) && now.Sub(last.EndTime) <= t.bridgeWindow {
 			if now.After(last.EndTime) {
 				last.EndTime = now
 				return true
@@ -235,6 +278,12 @@ func (t *AnnotationTracker) recordSongLocked(now time.Time, song *DetectedSongRe
 		dur := now.Sub(t.lastPreSongAt)
 		if dur >= 20*time.Second && dur <= t.bridgeWindow {
 			start = t.lastPreSongAt
+		}
+	}
+	if n := len(t.songs); n > 0 && start.Before(t.songs[n-1].EndTime) {
+		start = t.songs[n-1].EndTime
+		if start.After(now) {
+			start = now
 		}
 	}
 	t.songs = append(t.songs, cloudstore.DVRSongAnnotation{
@@ -334,6 +383,7 @@ func (t *AnnotationTracker) Snapshot() []cloudstore.DVRAnnotation {
 		out[i] = cloudstore.DVRAnnotation{
 			StartTime: sp.StartTime,
 			EndTime:   sp.EndTime,
+			Side:      sp.Side,
 			RawTags:   append([]string(nil), sp.RawTags...),
 		}
 	}

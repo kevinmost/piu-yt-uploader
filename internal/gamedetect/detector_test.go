@@ -60,8 +60,8 @@ func TestPIUPhoenix2DetectAndRivalFiltering(t *testing.T) {
 	if !slices.Equal(res.IgnoredRivals, []string{"CHARURUN#2868"}) {
 		t.Fatalf("IgnoredRivals = %v, want [CHARURUN#2868]", res.IgnoredRivals)
 	}
-	if len(res.Regions) != 4 || !strings.HasPrefix(res.Regions[0].ImageDataURL, "data:image/jpeg;base64,") {
-		t.Fatalf("expected 4 debug JPEG regions, got %d", len(res.Regions))
+	if len(res.Regions) != 5 || !strings.HasPrefix(res.Regions[0].ImageDataURL, "data:image/jpeg;base64,") {
+		t.Fatalf("expected 5 debug JPEG regions, got %d", len(res.Regions))
 	}
 
 	// Case 2: 2P active -> both tags returned sorted.
@@ -425,5 +425,81 @@ func TestPIUPhoenix2StageResultAndSongTracking(t *testing.T) {
 	trReload.Prune(t2.Add(time.Minute))
 	if len(trReload.SnapshotSongs()) != 0 {
 		t.Fatalf("expected songs pruned, got %+v", trReload.SnapshotSongs())
+	}
+}
+
+func TestStageResultMarkerWhiteTextAndIndependentSides(t *testing.T) {
+	for _, s := range []string{"MAX COMBO", "C0MBO", "KCAL", "PERFECT", "GREAT"} {
+		if !isStageResultMarker(s) {
+			t.Errorf("isStageResultMarker(%q) = false, want true", s)
+		}
+	}
+	for _, s := range []string{"", "FREE PLAY", "SONG SELECT"} {
+		if isStageResultMarker(s) {
+			t.Errorf("isStageResultMarker(%q) = true, want false", s)
+		}
+	}
+
+	// White text on bright glowing green bar must become dark ink (<40) on bright white (>220).
+	greenBar := image.NewRGBA(image.Rect(0, 0, 40, 20))
+	fillRect(greenBar, 0, 0, 40, 20, color.RGBA{20, 210, 30, 255})
+	fillRect(greenBar, 15, 6, 25, 14, color.RGBA{250, 250, 250, 255})
+	proc := preprocessWhiteTextForOCR(greenBar).(*image.Gray)
+	bg := proc.GrayAt(24+2, 24+2).Y
+	ink := proc.GrayAt(24+20*3, 24+10*3).Y
+	if bg <= 220 || ink >= 40 {
+		t.Fatalf("preprocessWhiteTextForOCR got bg=%d ink=%d, want bg>220 ink<40", bg, ink)
+	}
+
+	// Independent P1/P2 tracking: P2 joining mid-set must NOT split P1's span,
+	// and consecutive songs with skipped Song Select must NOT overlap.
+	tr := NewAnnotationTracker("")
+	t0 := time.Date(2026, 12, 23, 21, 0, 0, 0, time.UTC)
+	tr.RecordFrame(t0, DetectionResult{Tags: []string{"NAXY#7510"}, P1Tag: "NAXY#7510"})
+	t1 := t0.Add(2 * time.Minute)
+	tr.RecordFrame(t1, DetectionResult{
+		Tags:          []string{"NAXY#7510", "SASHA#4880"},
+		P1Tag:         "NAXY#7510",
+		P2Tag:         "SASHA#4880",
+		IsStageResult: true,
+		Song: &DetectedSongResult{
+			Title: "Yeo rae a",
+			Players: []DetectedSongPlayer{
+				{RawTag: "NAXY#7510", Side: 1, Chart: "S13", Score: 910164},
+				{RawTag: "SASHA#4880", Side: 2, Chart: "S13", Score: 989269},
+			},
+		},
+	})
+	t2 := t1.Add(60 * time.Second) // Song Select skipped; next Stage Result arrives 60s later
+	tr.RecordFrame(t2, DetectionResult{
+		Tags:          []string{"NAXY#7510", "SASHA#4880"},
+		P1Tag:         "NAXY#7510",
+		P2Tag:         "SASHA#4880",
+		IsStageResult: true,
+		Song: &DetectedSongResult{
+			Title: "Next Song",
+			Players: []DetectedSongPlayer{
+				{RawTag: "NAXY#7510", Side: 1, Chart: "S15", Score: 880000},
+			},
+		},
+	})
+
+	spans := tr.Snapshot()
+	if len(spans) != 2 {
+		t.Fatalf("expected 2 independent spans (P1, P2), got %+v", spans)
+	}
+	if spans[0].Side != 1 || spans[0].RawTags[0] != "NAXY#7510" || !spans[0].StartTime.Equal(t0) || !spans[0].EndTime.Equal(t2) {
+		t.Fatalf("unexpected P1 span: %+v", spans[0])
+	}
+	if spans[1].Side != 2 || spans[1].RawTags[0] != "SASHA#4880" || !spans[1].StartTime.Equal(t1) || !spans[1].EndTime.Equal(t2) {
+		t.Fatalf("unexpected P2 span: %+v", spans[1])
+	}
+
+	songs := tr.SnapshotSongs()
+	if len(songs) != 2 {
+		t.Fatalf("expected 2 songs, got %+v", songs)
+	}
+	if songs[1].StartTime.Before(songs[0].EndTime) {
+		t.Fatalf("song 2 start (%v) overlapped song 1 end (%v)", songs[1].StartTime, songs[0].EndTime)
 	}
 }

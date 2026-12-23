@@ -372,7 +372,7 @@ func (d *Daemon) captureAndDetect(ctx context.Context, gameType, sourceName stri
 	if err != nil {
 		return gamedetect.DetectionResult{}, fmt.Errorf("decode OBS screenshot: %w", err)
 	}
-	ocrCtx, ocrCancel := context.WithTimeout(ctx, 8*time.Second)
+	ocrCtx, ocrCancel := context.WithTimeout(ctx, 15*time.Second)
 	defer ocrCancel()
 	return det.Detect(ocrCtx, img, d.ocr, includeDebug)
 }

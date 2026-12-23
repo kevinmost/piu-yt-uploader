@@ -63,6 +63,8 @@ type DetectedSongResult struct {
 // DetectionResult contains normalized player tags and optional Stage Result song metadata detected in a single frame.
 type DetectionResult struct {
 	Tags          []string            `json:"tags"`
+	P1Tag         string              `json:"p1_tag,omitempty"`
+	P2Tag         string              `json:"p2_tag,omitempty"`
 	IgnoredRivals []string            `json:"ignored_rivals,omitempty"`
 	IsStageResult bool                `json:"is_stage_result,omitempty"`
 	Song          *DetectedSongResult `json:"song,omitempty"`

@@ -2288,6 +2288,7 @@ func TestGameDetectionAdminAndTimelineAnnotations(t *testing.T) {
 			{
 				"start_time": now.Add(-6 * time.Minute),
 				"end_time":   now,
+				"side":       1,
 				"raw_tags":   []string{"octane #5357"},
 			},
 		},
@@ -2352,6 +2353,7 @@ func TestGameDetectionAdminAndTimelineAnnotations(t *testing.T) {
 	}
 	var getTLOut struct {
 		Annotations []struct {
+			Side    int `json:"side"`
 			Players []struct {
 				Label  string `json:"label"`
 				Mapped bool   `json:"mapped"`
@@ -2373,7 +2375,7 @@ func TestGameDetectionAdminAndTimelineAnnotations(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = getTLResp.Body.Close()
-	if len(getTLOut.Annotations) != 1 || len(getTLOut.Annotations[0].Players) != 1 {
+	if len(getTLOut.Annotations) != 1 || getTLOut.Annotations[0].Side != 1 || len(getTLOut.Annotations[0].Players) != 1 {
 		t.Fatalf("unexpected annotations: %+v", getTLOut.Annotations)
 	}
 	p := getTLOut.Annotations[0].Players[0]

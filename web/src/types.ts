@@ -148,6 +148,7 @@ export interface DVRAnnotationPlayer {
 export interface DVRAnnotationItem {
   start_time: string;
   end_time: string;
+  side?: number;
   players: DVRAnnotationPlayer[];
 }
 
