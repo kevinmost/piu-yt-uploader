@@ -48,7 +48,7 @@ func TestValidateSlug(t *testing.T) {
 func TestIsReservedSlug(t *testing.T) {
 	reserved := []string{
 		"deploy", "api", "auth", "static", "hub-static", "healthz",
-		"privacy", "terms", "admin", "login", "logout",
+		"privacy", "terms", "admin", "super-admin", "login", "logout",
 		"robots.txt", "favicon.ico", "favicon.svg", "a", "manage", "daemon",
 		"ADMIN", "  Deploy  ",
 	}

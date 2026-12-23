@@ -646,19 +646,26 @@ func TestBootstrapAndSuperAdminInvites(t *testing.T) {
 		t.Fatalf("expected needs_bootstrap=true, got %+v", meUnauth)
 	}
 
-	// EnsureBootstrapSuperAdminInvite reuses the existing active code.
+	// EnsureBootstrapSuperAdminInvite reuses the existing active code and emits SA- prefix.
 	code1, _, err := srv.EnsureBootstrapSuperAdminInvite(ctx)
-	if err != nil || code1 == "" {
-		t.Fatalf("EnsureBootstrapSuperAdminInvite #1 = (%q, %v)", code1, err)
+	if err != nil || !superAdminInviteCodeRe.MatchString(code1) {
+		t.Fatalf("EnsureBootstrapSuperAdminInvite #1 = (%q, %v), want SA-XXXX-XXXX", code1, err)
 	}
 	code2, created2, err := srv.EnsureBootstrapSuperAdminInvite(ctx)
 	if err != nil || code2 != code1 || created2 {
 		t.Fatalf("EnsureBootstrapSuperAdminInvite #2 = (%q, %v, %v), want (%q, false, nil)", code2, created2, err, code1)
 	}
 
+	// /super-admin serves HTML and slug "super-admin" is reserved.
+	saPage, err := ts.Client().Get(ts.URL + "/super-admin")
+	if err != nil || saPage.StatusCode != http.StatusOK || !strings.Contains(saPage.Header.Get("Content-Type"), "text/html") {
+		t.Fatalf("GET /super-admin = (%v, %v)", saPage, err)
+	}
+	_ = saPage.Body.Close()
+
 	// Simulate a stray concurrent multi-instance system bootstrap invite.
 	if err := st.CreateInviteCode(ctx, cloudstore.InviteCode{
-		Code:         "SC-STRY-BOOT",
+		Code:         "SA-STRY-BOOT",
 		Kind:         cloudstore.InviteSuperAdmin,
 		Label:        "Stray boot code",
 		CreatedBySub: "system",
@@ -668,12 +675,21 @@ func TestBootstrapAndSuperAdminInvites(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	firstCl, _ := loginClient(t, ts.URL, "first", "return_to=/admin")
-	secondCl, _ := loginClient(t, ts.URL, "second", "return_to=/admin")
+	firstCl, _ := loginClient(t, ts.URL, "first", "return_to=/super-admin")
+	secondCl, _ := loginClient(t, ts.URL, "second", "return_to=/super-admin")
 	thirdCl, _ := loginClient(t, ts.URL, "third", "return_to=/admin")
 
-	// Redeem bootstrap code.
-	redeemResp, _ := firstCl.Post(ts.URL+"/api/platform/redeem-invite", "application/json", bytes.NewBufferString(`{"invite_code":"`+code1+`"}`))
+	// Slug check rejects reserved "super-admin".
+	slugResp, _ := firstCl.Get(ts.URL + "/api/platform/slug-check?slug=super-admin")
+	var slugOut map[string]any
+	_ = json.NewDecoder(slugResp.Body).Decode(&slugOut)
+	_ = slugResp.Body.Close()
+	if slugResp.StatusCode != http.StatusOK || slugOut["available"] != false {
+		t.Fatalf("slug-check super-admin = (%d, %+v), want available=false", slugResp.StatusCode, slugOut)
+	}
+
+	// Redeem bootstrap code with expected_kind=super_admin.
+	redeemResp, _ := firstCl.Post(ts.URL+"/api/platform/redeem-invite", "application/json", bytes.NewBufferString(`{"invite_code":"`+code1+`","expected_kind":"super_admin"}`))
 	var redeemOut map[string]any
 	_ = json.NewDecoder(redeemResp.Body).Decode(&redeemOut)
 	_ = redeemResp.Body.Close()
@@ -682,7 +698,7 @@ func TestBootstrapAndSuperAdminInvites(t *testing.T) {
 	}
 
 	// Stray bootstrap code is rejected (403) once a super-admin exists.
-	strayResp, _ := secondCl.Post(ts.URL+"/api/platform/redeem-invite", "application/json", bytes.NewBufferString(`{"invite_code":"SC-STRY-BOOT"}`))
+	strayResp, _ := secondCl.Post(ts.URL+"/api/platform/redeem-invite", "application/json", bytes.NewBufferString(`{"invite_code":"SA-STRY-BOOT","expected_kind":"super_admin"}`))
 	_ = strayResp.Body.Close()
 	if strayResp.StatusCode != http.StatusForbidden {
 		t.Fatalf("stray bootstrap redeem status = %d, want 403", strayResp.StatusCode)
@@ -697,18 +713,25 @@ func TestBootstrapAndSuperAdminInvites(t *testing.T) {
 		t.Fatalf("first me = %+v", meFirst)
 	}
 
-	// 2. Super-admin mints a super_admin invite and second user redeems it.
+	// 2. Super-admin mints a super_admin invite (SA-XXXX-XXXX) and second user redeems it.
 	mintSuperResp, _ := firstCl.Post(ts.URL+"/api/platform/invites", "application/json", bytes.NewBufferString(`{"kind":"super_admin","label":"Co-owner"}`))
 	var mintSuperOut struct {
 		Invite cloudstore.InviteCode `json:"invite"`
 	}
 	_ = json.NewDecoder(mintSuperResp.Body).Decode(&mintSuperOut)
 	_ = mintSuperResp.Body.Close()
-	if mintSuperResp.StatusCode != http.StatusCreated || mintSuperOut.Invite.Kind != cloudstore.InviteSuperAdmin {
+	if mintSuperResp.StatusCode != http.StatusCreated || mintSuperOut.Invite.Kind != cloudstore.InviteSuperAdmin || !superAdminInviteCodeRe.MatchString(mintSuperOut.Invite.Code) {
 		t.Fatalf("mint super_admin invite = %d %+v", mintSuperResp.StatusCode, mintSuperOut)
 	}
 
-	redeem2Resp, _ := secondCl.Post(ts.URL+"/api/platform/redeem-invite", "application/json", bytes.NewBufferString(`{"invite_code":"`+mintSuperOut.Invite.Code+`"}`))
+	// redeem-coadmin rejects SA- codes with 400.
+	saInCoResp, _ := thirdCl.Post(ts.URL+"/api/platform/redeem-coadmin", "application/json", bytes.NewBufferString(`{"invite_code":"`+mintSuperOut.Invite.Code+`"}`))
+	_ = saInCoResp.Body.Close()
+	if saInCoResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("SA- via redeem-coadmin = %d, want 400", saInCoResp.StatusCode)
+	}
+
+	redeem2Resp, _ := secondCl.Post(ts.URL+"/api/platform/redeem-invite", "application/json", bytes.NewBufferString(`{"invite_code":"`+mintSuperOut.Invite.Code+`","expected_kind":"super_admin"}`))
 	_ = redeem2Resp.Body.Close()
 	if redeem2Resp.StatusCode != http.StatusOK {
 		t.Fatalf("second super_admin redeem = %d, want 200", redeem2Resp.StatusCode)
@@ -728,21 +751,26 @@ func TestBootstrapAndSuperAdminInvites(t *testing.T) {
 		t.Fatalf("remove last super-admin = %d, want 400", delLastResp.StatusCode)
 	}
 
-	// 3. Unified redeem-invite handles arcade_coadmin and rejects arcade_create with 400.
+	// 3. Mint arcade_create (AR-XXXX-XXXX) and verify wrong-endpoint rejections.
 	mintArcadeResp, _ := firstCl.Post(ts.URL+"/api/platform/invites", "application/json", bytes.NewBufferString(`{"kind":"arcade_create","label":"Arc"}`))
 	var mintArcadeOut struct {
 		Invite cloudstore.InviteCode `json:"invite"`
 	}
 	_ = json.NewDecoder(mintArcadeResp.Body).Decode(&mintArcadeOut)
 	_ = mintArcadeResp.Body.Close()
-	if mintArcadeResp.StatusCode != http.StatusCreated || mintArcadeOut.Invite.Kind != cloudstore.InviteArcadeCreate {
+	if mintArcadeResp.StatusCode != http.StatusCreated || mintArcadeOut.Invite.Kind != cloudstore.InviteArcadeCreate || !arcadeInviteCodeRe.MatchString(mintArcadeOut.Invite.Code) {
 		t.Fatalf("mint arcade_create invite = %d %+v", mintArcadeResp.StatusCode, mintArcadeOut)
 	}
 
-	wrongTabResp, _ := thirdCl.Post(ts.URL+"/api/platform/redeem-invite", "application/json", bytes.NewBufferString(`{"invite_code":"`+mintArcadeOut.Invite.Code+`"}`))
+	wrongTabResp, _ := thirdCl.Post(ts.URL+"/api/platform/redeem-invite", "application/json", bytes.NewBufferString(`{"invite_code":"`+mintArcadeOut.Invite.Code+`","expected_kind":"super_admin"}`))
 	_ = wrongTabResp.Body.Close()
 	if wrongTabResp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("arcade_create via redeem-invite = %d, want 400", wrongTabResp.StatusCode)
+		t.Fatalf("AR- via redeem-invite (expected super_admin) = %d, want 400", wrongTabResp.StatusCode)
+	}
+	arInCoResp, _ := thirdCl.Post(ts.URL+"/api/platform/redeem-coadmin", "application/json", bytes.NewBufferString(`{"invite_code":"`+mintArcadeOut.Invite.Code+`"}`))
+	_ = arInCoResp.Body.Close()
+	if arInCoResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("AR- via redeem-coadmin = %d, want 400", arInCoResp.StatusCode)
 	}
 
 	createArcResp, _ := firstCl.Post(ts.URL+"/api/platform/arcades", "application/json", bytes.NewBufferString(`{"name":"Test Arc","slug":"test-arc","timezone":"UTC","title_prefix":"TA"}`))
@@ -756,8 +784,13 @@ func TestBootstrapAndSuperAdminInvites(t *testing.T) {
 	}
 	_ = json.NewDecoder(coInvResp.Body).Decode(&coInvOut)
 	_ = coInvResp.Body.Close()
-	if coInvResp.StatusCode != http.StatusCreated {
-		t.Fatalf("create coadmin invite = %d, want 201", coInvResp.StatusCode)
+	if coInvResp.StatusCode != http.StatusCreated || !coAdminInviteCodeRe.MatchString(coInvOut.Invite.Code) {
+		t.Fatalf("create coadmin invite = %d %+v", coInvResp.StatusCode, coInvOut)
+	}
+	coInSuperResp, _ := thirdCl.Post(ts.URL+"/api/platform/redeem-invite", "application/json", bytes.NewBufferString(`{"invite_code":"`+coInvOut.Invite.Code+`","expected_kind":"super_admin"}`))
+	_ = coInSuperResp.Body.Close()
+	if coInSuperResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("CO- via redeem-invite (expected super_admin) = %d, want 400", coInSuperResp.StatusCode)
 	}
 	redeemCoResp, _ := thirdCl.Post(ts.URL+"/api/platform/redeem-invite", "application/json", bytes.NewBufferString(`{"invite_code":"`+coInvOut.Invite.Code+`"}`))
 	var redeemCoOut map[string]any

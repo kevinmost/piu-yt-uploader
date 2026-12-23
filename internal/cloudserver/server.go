@@ -153,14 +153,28 @@ func New(st cloudstore.Store, blobs cloudstore.BlobStore, g *auth.GoogleClient, 
 	return s
 }
 
-func generateInviteCode() (string, error) {
+func inviteCodePrefix(kind cloudstore.InviteKind) string {
+	switch kind {
+	case cloudstore.InviteSuperAdmin:
+		return "SA-"
+	case cloudstore.InviteArcadeCreate:
+		return "AR-"
+	case cloudstore.InviteArcadeCoAdmin:
+		return "CO-"
+	default:
+		return "SC-"
+	}
+}
+
+func generateInviteCode(kind cloudstore.InviteKind) (string, error) {
 	var buf [8]byte
 	if _, err := rand.Read(buf[:]); err != nil {
 		return "", err
 	}
+	prefix := inviteCodePrefix(kind)
 	var out strings.Builder
-	out.Grow(12)
-	out.WriteString("SC-")
+	out.Grow(len(prefix) + 9)
+	out.WriteString(prefix)
 	for i := range buf {
 		if i == 4 {
 			out.WriteByte('-')
@@ -222,6 +236,12 @@ func (s *Server) registerRoutes() {
 	})
 	s.mux.HandleFunc("GET /admin/{$}", func(w http.ResponseWriter, r *http.Request) {
 		s.serveHTMLWithConfig(w, r, sub, "admin-home.html", s.hubPageConfig(r))
+	})
+	s.mux.HandleFunc("GET /super-admin", func(w http.ResponseWriter, r *http.Request) {
+		s.serveHTMLWithConfig(w, r, sub, "super-admin.html", s.hubPageConfig(r))
+	})
+	s.mux.HandleFunc("GET /super-admin/{$}", func(w http.ResponseWriter, r *http.Request) {
+		s.serveHTMLWithConfig(w, r, sub, "super-admin.html", s.hubPageConfig(r))
 	})
 	s.mux.HandleFunc("GET /admin/{slug}", func(w http.ResponseWriter, r *http.Request) {
 		slug := strings.ToLower(strings.TrimSpace(r.PathValue("slug")))
@@ -519,9 +539,9 @@ func (s *Server) ensureBootstrapSuperAdminInvite(ctx context.Context, logIfExist
 }
 
 func (s *Server) logBootstrapInvite(inv cloudstore.InviteCode) {
-	adminURL := "/admin"
+	adminURL := "/super-admin"
 	if s.cfg.PublicBaseURL != "" {
-		adminURL = s.cfg.PublicBaseURL + "/admin"
+		adminURL = s.cfg.PublicBaseURL + "/super-admin"
 	}
 	args := []any{
 		"bootstrap_invite_code", inv.Code,
@@ -530,7 +550,7 @@ func (s *Server) logBootstrapInvite(inv cloudstore.InviteCode) {
 	if !inv.ExpiresAt.IsZero() {
 		args = append(args, "expires_at", inv.ExpiresAt.UTC().Format(time.RFC3339))
 	}
-	s.cfg.Logger.Warn("NO SUPER-ADMIN CONFIGURED — sign in at /admin and redeem this one-time bootstrap invite code", args...)
+	s.cfg.Logger.Warn("NO SUPER-ADMIN CONFIGURED — sign in at /super-admin and redeem this one-time bootstrap invite code", args...)
 }
 
 func (s *Server) cabAccess(ctx context.Context, arcade cloudstore.Arcade, cab cloudstore.Cab, sub string) (member cloudstore.CabMember, hasMember bool, isApproved bool, isCabAdmin bool) {
@@ -1182,6 +1202,16 @@ func (s *Server) handlePlatformCreateArcade(w http.ResponseWriter, r *http.Reque
 		}
 		if _, err := s.store.RedeemInviteCode(r.Context(), code, u.GoogleSub, cloudstore.InviteArcadeCreate, ""); err != nil {
 			if errors.Is(err, cloudstore.ErrInviteInvalid) {
+				if existing, lookupErr := s.store.GetInviteCode(r.Context(), code); lookupErr == nil {
+					switch existing.Kind {
+					case cloudstore.InviteSuperAdmin:
+						writeJSON(w, http.StatusForbidden, map[string]any{"error": "This is a Super-Admin invite code (SA-) — redeem it at /super-admin."})
+						return
+					case cloudstore.InviteArcadeCoAdmin:
+						writeJSON(w, http.StatusForbidden, map[string]any{"error": "This is an arcade co-admin code (CO-) — redeem it under 'Join as Co-Admin'."})
+						return
+					}
+				}
 				writeJSON(w, http.StatusForbidden, map[string]any{"error": "Invalid, expired, or already-used invite code."})
 				return
 			}
@@ -1225,7 +1255,7 @@ func (s *Server) createUniqueInvite(ctx context.Context, inv cloudstore.InviteCo
 		inv.ExpiresAt = now.Add(inviteTTL)
 	}
 	for attempt := 0; attempt < 5; attempt++ {
-		code, err := generateInviteCode()
+		code, err := generateInviteCode(inv.Kind)
 		if err != nil {
 			return cloudstore.InviteCode{}, err
 		}
@@ -1317,7 +1347,8 @@ func (s *Server) handlePlatformRedeemInvite(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	var req struct {
-		InviteCode string `json:"invite_code"`
+		InviteCode   string `json:"invite_code"`
+		ExpectedKind string `json:"expected_kind"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
@@ -1328,6 +1359,7 @@ func (s *Server) handlePlatformRedeemInvite(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invite code is required."})
 		return
 	}
+	expectedKind := strings.ToLower(strings.TrimSpace(req.ExpectedKind))
 
 	inv, err := s.store.GetInviteCode(r.Context(), code)
 	if errors.Is(err, cloudstore.ErrNotFound) {
@@ -1337,6 +1369,18 @@ func (s *Server) handlePlatformRedeemInvite(w http.ResponseWriter, r *http.Reque
 	if err != nil {
 		s.cfg.Logger.Error("GetInviteCode failed during redeem", "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to look up invite code."})
+		return
+	}
+
+	if expectedKind == string(cloudstore.InviteSuperAdmin) && inv.Kind != cloudstore.InviteSuperAdmin {
+		switch inv.Kind {
+		case cloudstore.InviteArcadeCreate:
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "This is an arcade creation code (AR-) — use it at /admin under 'Create a New Arcade'."})
+		case cloudstore.InviteArcadeCoAdmin:
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "This is an arcade co-admin code (CO-) — use it at /admin under 'Join as Co-Admin'."})
+		default:
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "Invalid, expired, or already-used super-admin invite code."})
+		}
 		return
 	}
 
@@ -1395,7 +1439,7 @@ func (s *Server) handlePlatformRedeemInvite(w http.ResponseWriter, r *http.Reque
 		})
 
 	case cloudstore.InviteArcadeCreate:
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "This is an arcade creation code — enter it in the 'Create a New Arcade' tab."})
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "This is an arcade creation code (AR-) — use it at /admin under 'Create a New Arcade'."})
 
 	default:
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Invalid, expired, or already-used invite code."})
@@ -1442,6 +1486,12 @@ func (s *Server) handlePlatformRedeemCoAdmin(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) redeemCoAdminCode(ctx context.Context, code string, inv cloudstore.InviteCode, userSub string) (cloudstore.Arcade, int, string) {
+	if inv.Kind == cloudstore.InviteSuperAdmin {
+		return cloudstore.Arcade{}, http.StatusBadRequest, "This is a Super-Admin invite code (SA-) — redeem it at /super-admin."
+	}
+	if inv.Kind == cloudstore.InviteArcadeCreate {
+		return cloudstore.Arcade{}, http.StatusBadRequest, "This is an arcade creation code (AR-) — use it under 'Create a New Arcade'."
+	}
 	if inv.Kind != cloudstore.InviteArcadeCoAdmin || strings.TrimSpace(inv.ArcadeSlug) == "" {
 		return cloudstore.Arcade{}, http.StatusForbidden, "This invite code is not a co-admin invite."
 	}

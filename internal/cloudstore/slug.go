@@ -20,6 +20,7 @@ var (
 		"privacy":     {},
 		"terms":       {},
 		"admin":       {},
+		"super-admin": {},
 		"login":       {},
 		"logout":      {},
 		"robots.txt":  {},

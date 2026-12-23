@@ -91,11 +91,18 @@ export const platformAPI = {
     });
   },
 
-  redeemInvite(inviteCode: string): Promise<RedeemInviteResponse> {
+  redeemInvite(
+    inviteCode: string,
+    expectedKind?: "super_admin" | "arcade_coadmin",
+  ): Promise<RedeemInviteResponse> {
     return fetchJSON<RedeemInviteResponse>("/api/platform/redeem-invite", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ invite_code: inviteCode }),
+      body: JSON.stringify(
+        expectedKind
+          ? { invite_code: inviteCode, expected_kind: expectedKind }
+          : { invite_code: inviteCode },
+      ),
     });
   },
 

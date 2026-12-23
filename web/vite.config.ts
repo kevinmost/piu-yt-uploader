@@ -14,6 +14,7 @@ export default defineConfig({
         index: resolve(__dirname, "index.html"),
         users: resolve(__dirname, "users.html"),
         adminHome: resolve(__dirname, "admin-home.html"),
+        superAdmin: resolve(__dirname, "super-admin.html"),
         privacy: resolve(__dirname, "privacy.html"),
         terms: resolve(__dirname, "terms.html"),
       },

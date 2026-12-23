@@ -22,7 +22,11 @@ import (
 	"github.com/kevinmost/stream-cab/internal/crypto"
 )
 
-var inviteCodeFormatRe = regexp.MustCompile(`^SC-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}$`)
+var (
+	superAdminInviteCodeRe = regexp.MustCompile(`^SA-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}$`)
+	arcadeInviteCodeRe     = regexp.MustCompile(`^AR-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}$`)
+	coAdminInviteCodeRe    = regexp.MustCompile(`^CO-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}$`)
+)
 
 func loginClient(t *testing.T, serverURL, code, query string) (*http.Client, *url.URL) {
 	t.Helper()
@@ -183,8 +187,8 @@ func TestZeroPIIAuthInvitesJoinPINAndPrivateClips(t *testing.T) {
 	}
 	_ = json.NewDecoder(invResp.Body).Decode(&invOut)
 	_ = invResp.Body.Close()
-	if !inviteCodeFormatRe.MatchString(invOut.Invite.Code) {
-		t.Fatalf("unexpected invite code format: %q", invOut.Invite.Code)
+	if !arcadeInviteCodeRe.MatchString(invOut.Invite.Code) {
+		t.Fatalf("unexpected arcade invite code format: %q", invOut.Invite.Code)
 	}
 
 	// 2. Non-super cannot create arcade without or with bogus invite; valid invite redeems once.
@@ -193,7 +197,7 @@ func TestZeroPIIAuthInvitesJoinPINAndPrivateClips(t *testing.T) {
 	if noInv.StatusCode != http.StatusForbidden {
 		t.Fatalf("create arcade without invite = %d, want 403", noInv.StatusCode)
 	}
-	badInv, _ := ownerCl.Post(ts.URL+"/api/platform/arcades", "application/json", bytes.NewBufferString(`{"invite_code":"SC-AAAA-BBBB","name":"Club Arcade","slug":"club-arcade"}`))
+	badInv, _ := ownerCl.Post(ts.URL+"/api/platform/arcades", "application/json", bytes.NewBufferString(`{"invite_code":"AR-AAAA-BBBB","name":"Club Arcade","slug":"club-arcade"}`))
 	_ = badInv.Body.Close()
 	if badInv.StatusCode != http.StatusForbidden {
 		t.Fatalf("create arcade with bad invite = %d, want 403", badInv.StatusCode)

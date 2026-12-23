@@ -136,9 +136,11 @@ mise run fnox:store-gcloud-api-credentials # Google OAuth client (openid + youtu
 mise run deploy                           # builds Dockerfile, syncs Secret Manager secrets, deploys Cloud Run
 
 # First-time super-admin bootstrap (zero PII):
-# Run `mise run hub:bootstrap-code` to print the one-time SC-XXXX-XXXX bootstrap invite code,
-# visit <BASE_URL>/admin, sign in with Google, and redeem it under "Redeem Admin Invite".
-# From there you can mint one-time invite codes for additional super-admins or arcade owners.
+# Run `mise run hub:bootstrap-code` to print the one-time SA-XXXX-XXXX bootstrap invite code,
+# visit <BASE_URL>/super-admin, sign in with Google, and claim Super-Admin access.
+# From /super-admin you can create/manage arcades, mint AR-XXXX-XXXX arcade creation codes,
+# and mint SA-XXXX-XXXX super-admin invite codes. Arcade owners mint CO-XXXX-XXXX co-admin codes
+# inside their arcade's Admin Console (redeemed at <BASE_URL>/admin).
 ```
 
 See **[docs/self-hosting.md](docs/self-hosting.md)** for the full walkthrough, custom domain DNS setup, GitHub Actions auto-deploy (`FNOX_AGE_KEY`), Google OAuth verification checklist, and environment variable reference.

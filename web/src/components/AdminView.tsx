@@ -890,8 +890,9 @@ export function AdminView({
             <div>
               <h3 className="text-sm font-semibold text-ink">Arcade Co-Admins</h3>
               <p className="mt-0.5 text-xs text-muted">
-                Generate a one-time invite code so another organizer can join as an arcade Co-Admin
-                from <span className="font-mono text-ink">/admin</span> — no Google emails needed.
+                Generate a one-time <code className="font-mono text-ink">CO-XXXX-XXXX</code> invite
+                code so another organizer can join as an arcade Co-Admin from{" "}
+                <span className="font-mono text-ink">/admin</span> — no Google emails needed.
               </p>
             </div>
             <span className="rounded-full border border-border-strong bg-elevated px-2.5 py-0.5 text-[11px] font-medium text-muted">
