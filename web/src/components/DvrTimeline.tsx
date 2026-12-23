@@ -1221,9 +1221,9 @@ export function DvrTimeline({
                               zoomToSelection(nextStart, nextEnd);
                             }}
                             style={{ left: `${ann.leftPct}%`, width: `${ann.widthPct}%` }}
-                            className={`absolute top-1 bottom-1 flex items-center overflow-hidden rounded-md border px-1.5 text-[10px] font-semibold whitespace-nowrap transition ${cls}`}
+                            className={`absolute top-1 bottom-1 flex items-center overflow-clip rounded-md border px-1.5 text-[10px] font-semibold whitespace-nowrap transition ${cls}`}
                           >
-                            <span className="truncate">{ann.label}</span>
+                            <span className="sticky left-1.5 max-w-full truncate">{ann.label}</span>
                           </button>
                         );
                       })}
