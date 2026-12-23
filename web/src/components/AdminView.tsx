@@ -1033,41 +1033,17 @@ export function AdminView({
       <div className="space-y-4 rounded-2xl border border-border bg-surface p-4 shadow-md shadow-black/20 sm:p-5">
         <div>
           <h3 className="text-sm font-semibold text-ink">
-            OBS MKV DVR &amp; Windows Cab Daemon Setup
+            Windows Cab Daemon &amp; Automatic OBS Setup
           </h3>
           <p className="mt-0.5 text-xs text-muted">
-            Configure OBS continuous MKV recording once per PC, then run the PowerShell installer.
+            Run the PowerShell installer on each cabinet PC. Its setup wizard automatically detects
+            or enables OBS WebSocket and configures your active OBS profile for continuous{" "}
+            <code className="rounded bg-elevated px-1 py-0.5 font-mono text-[11px] text-ink">
+              .mkv
+            </code>{" "}
+            recording with Automatic File Splitting.
           </p>
         </div>
-
-        <ol className="list-decimal space-y-1.5 rounded-xl border border-border bg-bg/60 py-3 pr-4 pl-8 text-xs leading-relaxed text-muted">
-          <li>
-            In OBS: <strong className="font-semibold text-ink">Settings → Output</strong> → Output
-            Mode: <strong className="font-semibold text-ink">Advanced</strong> → Recording tab.
-          </li>
-          <li>
-            Set <strong className="font-semibold text-ink">Recording Format</strong> to{" "}
-            <code className="rounded bg-elevated px-1.5 py-0.5 font-mono text-[11px] text-ink">
-              Matroska Video (.mkv)
-            </code>{" "}
-            <span className="text-subtle">
-              (avoid Hybrid MP4 — OBS has a known time-splitting bug)
-            </span>
-            .
-          </li>
-          <li>
-            If already streaming, choose{" "}
-            <code className="rounded bg-elevated px-1.5 py-0.5 font-mono text-[11px] text-ink">
-              (Use stream encoder)
-            </code>{" "}
-            for zero extra GPU/CPU encoding overhead.
-          </li>
-          <li>
-            Enable <strong className="font-semibold text-ink">Automatic File Splitting</strong>{" "}
-            (e.g. split every 5–10 minutes) and turn on{" "}
-            <strong className="font-semibold text-ink">Tools → WebSocket Server Settings</strong>.
-          </li>
-        </ol>
 
         <div className="space-y-2.5">
           <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border bg-bg px-3 py-2">
@@ -1095,7 +1071,47 @@ export function AdminView({
               {serverURLCopied ? "Copied ✓" : "Copy"}
             </button>
           </div>
+          <p className="text-xs text-muted">
+            Already installed or switched OBS profiles? Re-run anytime:{" "}
+            <code className="rounded bg-bg px-1.5 py-0.5 font-mono text-[11px] text-ink">
+              stream-cab-daemon.exe configure-obs
+            </code>
+          </p>
         </div>
+
+        <details className="rounded-xl border border-border bg-bg/60 px-3.5 py-2.5 text-xs text-muted">
+          <summary className="cursor-pointer font-medium text-ink select-none">
+            Manual OBS settings reference
+          </summary>
+          <ol className="mt-2 list-decimal space-y-1.5 pr-2 pl-5 leading-relaxed">
+            <li>
+              In OBS: <strong className="font-semibold text-ink">Settings → Output</strong> → Output
+              Mode: <strong className="font-semibold text-ink">Advanced</strong> → Recording tab.
+            </li>
+            <li>
+              Set <strong className="font-semibold text-ink">Recording Format</strong> to{" "}
+              <code className="rounded bg-elevated px-1.5 py-0.5 font-mono text-[11px] text-ink">
+                Matroska Video (.mkv)
+              </code>{" "}
+              <span className="text-subtle">
+                (avoid Hybrid MP4 — OBS has a known time-splitting bug)
+              </span>
+              .
+            </li>
+            <li>
+              If already streaming, choose{" "}
+              <code className="rounded bg-elevated px-1.5 py-0.5 font-mono text-[11px] text-ink">
+                (Use stream encoder)
+              </code>{" "}
+              for zero extra GPU/CPU encoding overhead.
+            </li>
+            <li>
+              Enable <strong className="font-semibold text-ink">Automatic File Splitting</strong>{" "}
+              (Split by Time: 5 min) and turn on{" "}
+              <strong className="font-semibold text-ink">Tools → WebSocket Server Settings</strong>.
+            </li>
+          </ol>
+        </details>
       </div>
 
       {/* Create Cab (arcade admin only) */}
@@ -1237,6 +1253,10 @@ export function AdminView({
                   ) : (
                     <HealthBadge kind="warn" label="DVR Recording OFF" />
                   )}
+
+                  {cab.online && cab.obs_connected && cab.recording_error ? (
+                    <HealthBadge kind="warn" label="OBS Config Warning" />
+                  ) : null}
 
                   <HealthBadge kind="info" label={bufferSummary} />
 

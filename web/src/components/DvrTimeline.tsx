@@ -23,6 +23,7 @@ export interface DvrTimelineProps {
   extracting: boolean;
   splitting: boolean;
   splitStatus: SplitBannerStatus | null;
+  liveSyncSeq?: number;
   onFlushLive: () => void;
   onRefresh: () => void;
   onExtract: (payload: { startTime: string; endTime: string; title: string }) => Promise<boolean>;
@@ -148,6 +149,7 @@ export function DvrTimeline({
   extracting,
   splitting,
   splitStatus,
+  liveSyncSeq = 0,
   onFlushLive,
   onRefresh,
   onExtract,
@@ -170,13 +172,18 @@ export function DvrTimeline({
   const [validationError, setValidationError] = useState("");
 
   const initializedCabRef = useRef<string>("");
+  const prevMaxEndMsRef = useRef<number>(0);
+  const lastLiveSyncSeqRef = useRef<number>(liveSyncSeq);
   const trackRef = useRef<HTMLDivElement | null>(null);
 
   // Initialize selection to the last 5 minutes when opening a cab (or when first chunks arrive),
-  // and clamp existing manual selection safely when new timeline refreshes arrive.
+  // snap the end scrubber to the latest captured frame when a live sync completes (or when already
+  // parked at the live edge), and clamp existing manual selection safely on other refreshes.
   useEffect(() => {
     if (parsedChunks.length === 0) {
       initializedCabRef.current = "";
+      prevMaxEndMsRef.current = 0;
+      lastLiveSyncSeqRef.current = liveSyncSeq;
       setStartMs(0);
       setEndMs(0);
       return;
@@ -184,6 +191,8 @@ export function DvrTimeline({
 
     if (initializedCabRef.current !== cab.id) {
       initializedCabRef.current = cab.id;
+      prevMaxEndMsRef.current = maxEndMs;
+      lastLiveSyncSeqRef.current = liveSyncSeq;
       const nextEnd = maxEndMs;
       const nextStart = Math.max(minStartMs, nextEnd - DEFAULT_SELECTION_MS);
       setStartMs(nextStart);
@@ -194,13 +203,29 @@ export function DvrTimeline({
       return;
     }
 
+    const liveSyncTriggered = liveSyncSeq !== lastLiveSyncSeqRef.current;
+    lastLiveSyncSeqRef.current = liveSyncSeq;
+    const prevMaxEnd = prevMaxEndMsRef.current;
+    prevMaxEndMsRef.current = maxEndMs;
+
     const maxValidStart = Math.max(minStartMs, maxEndMs - minSelectionMs);
     const minValidEnd = Math.min(maxEndMs, minStartMs + minSelectionMs);
     setStartMs((prev) =>
       prev === 0 ? Math.max(minStartMs, maxEndMs - DEFAULT_SELECTION_MS) : clamp(prev, minStartMs, maxValidStart),
     );
-    setEndMs((prev) => (prev === 0 ? maxEndMs : clamp(prev, minValidEnd, maxEndMs)));
-  }, [cab.id, maxEndMs, minSelectionMs, minStartMs, parsedChunks.length]);
+    setEndMs((prev) => {
+      if (prev === 0 || liveSyncTriggered) {
+        return maxEndMs;
+      }
+      if (prevMaxEnd > 0 && maxEndMs > prevMaxEnd && prev >= prevMaxEnd - 1000) {
+        return maxEndMs;
+      }
+      return clamp(prev, minValidEnd, maxEndMs);
+    });
+    if (liveSyncTriggered) {
+      setPinnedPreview("end");
+    }
+  }, [cab.id, liveSyncSeq, maxEndMs, minSelectionMs, minStartMs, parsedChunks.length]);
 
   const effectiveStartMs =
     parsedChunks.length > 0 ? clamp(startMs, minStartMs, maxEndMs) : 0;

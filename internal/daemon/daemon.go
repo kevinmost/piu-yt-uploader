@@ -30,7 +30,7 @@ const (
 	spriteFailureCooldown      = 10 * time.Minute
 	progressReportInterval     = 1500 * time.Millisecond
 	multipartPartMaxAttempts   = 3
-	splitUnsupportedErrMsg     = "OBS Automatic File Splitting is not enabled (Settings → Output → Advanced → Recording → MKV + Automatic File Splitting)"
+	splitUnsupportedErrMsg     = "OBS Automatic File Splitting is not enabled (run stream-cab-daemon.exe configure-obs on the cab PC, or enable Advanced → Recording → MKV + Automatic File Splitting in OBS)"
 )
 
 // OBSController abstracts the local OBS WebSocket client for testing.
@@ -666,9 +666,22 @@ func (d *Daemon) PollOnce(ctx context.Context) (time.Duration, error) {
 	}
 
 	d.mu.Lock()
+	if obsSt.Connected && obsSt.ProfileChecked && obsSt.RecordingActive && obsSt.SplitConfigOK && obsSt.ConfigWarning == "" && !d.wasRecording {
+		d.recordingError = ""
+		d.splitSupported = true
+	}
 	splitSupported := d.splitSupported
 	recordingError := d.recordingError
 	d.mu.Unlock()
+
+	if obsSt.Connected && obsSt.ProfileChecked {
+		if !obsSt.SplitConfigOK {
+			splitSupported = false
+		}
+		if obsSt.ConfigWarning != "" {
+			recordingError = obsSt.ConfigWarning
+		}
+	}
 
 	hbPayload := cloudstore.CabHeartbeat{
 		OBSConnected:      obsSt.Connected,

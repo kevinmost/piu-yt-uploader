@@ -70,20 +70,7 @@ A single arcade supports **multiple cabinets**, each with its own display name, 
    - Operators manage cabs, members, and invites at `https://stream.cab/admin`
 3. Optionally generate one-time **Co-Admin invite codes** inside your arcade settings to grant trusted staff admin access without collecting email addresses.
 
-### 2. Configure OBS for Continuous `.mkv` Recording
-
-On each cabinet's Windows OBS PC, configure recording once:
-
-1. Open **Settings → Output**:
-   - **Output Mode:** `Advanced`
-   - Select the **Recording** tab
-   - **Recording Format:** `Matroska Video (.mkv)`
-   - **Video Encoder:** Select `(Use stream encoder)` if the PC is already streaming so recording adds **zero extra encoding overhead**.
-   - **Automatic File Splitting:** Enable splitting by time (e.g., every 5–15 minutes) so chunks close cleanly and index promptly.
-     > **Important:** Do **not** use Hybrid MP4 for automatic splitting—OBS has a known time-split bug with Hybrid MP4. Always use Matroska Video (`.mkv`).
-2. Open **Tools → WebSocket Server Settings** and enable the OBS WebSocket v5 server (default `ws://127.0.0.1:4455`).
-
-### 3. Create a Cabinet & Install the Windows Daemon
+### 2. Create a Cabinet & Install the Windows Daemon (Auto-Configures OBS)
 
 Repeat these steps for each cabinet:
 
@@ -97,8 +84,27 @@ irm https://raw.githubusercontent.com/kevinmost/stream-cab/main/scripts/install-
 
 The installer downloads and SHA-256-verifies `stream-cab-daemon.exe` from GitHub Releases (or pins to `$env:STREAM_CAB_VERSION` if set), installs `ffmpeg` via `winget` if missing, runs the interactive DPAPI setup wizard (sealing `cab_token` and `obs_ws_password`), and registers a silent `conhost.exe --headless` startup Scheduled Task (`StreamCab-Daemon`).
 
+During setup, the daemon automatically:
+- **Detects or enables OBS WebSocket** by reading/updating OBS's `plugin_config/obs-websocket/config.json` (generating and sealing a password if needed — no copy-pasting required).
+- **Inspects and configures your active OBS profile** over WebSocket v5: sets Output Mode to `Advanced`, Recording Format to `Matroska Video (.mkv)` (avoiding Hybrid MP4's time-splitting bug), Recording Type to `Standard`, and enables **Automatic File Splitting** by time (default `5` min). If migrating from Simple mode, it preserves your existing recording folder and selects `(Use stream encoder)` for zero extra encoding overhead.
+
+> **Existing cabs / profile switches:** Run `C:\stream-cab-daemon\stream-cab-daemon.exe configure-obs` anytime to inspect or re-apply recommended OBS DVR settings. The daemon also monitors your active OBS profile for drift and surfaces an amber **OBS Config Warning** on `/admin/<slug>` if settings change.
+
+<details>
+<summary>Manual OBS setup reference</summary>
+
+1. Open **Tools → WebSocket Server Settings** and enable the OBS WebSocket v5 server (default `ws://127.0.0.1:4455`).
+2. Open **Settings → Output**:
+   - **Output Mode:** `Advanced` → **Recording** tab
+   - **Recording Format:** `Matroska Video (.mkv)` (do **not** use Hybrid MP4)
+   - **Video Encoder:** `(Use stream encoder)` if already streaming
+   - **Automatic File Splitting:** Enable splitting by time (e.g., every 5 minutes)
+
+</details>
+
 **Daemon defaults:**
 - **Local SSD retention:** `6` hours (configurable; older chunks are pruned safely)
+- **DVR chunk split interval:** `5` minutes (configurable)
 - **Auto-start recording:** `ON` (starts OBS recording automatically if stopped when OBS connects)
 - **Auto-updates:** Locked to match the Stream Cab server's exact GitHub release tag
 

@@ -202,6 +202,7 @@ export function PlayerView({
   const [extracting, setExtracting] = useState(false);
   const [splitting, setSplitting] = useState(false);
   const [splitStatus, setSplitStatus] = useState<SplitBannerStatus | null>(null);
+  const [liveSyncSeq, setLiveSyncSeq] = useState(0);
 
   // Clip / job action state
   const [uploadingClipIDs, setUploadingClipIDs] = useState<Set<string>>(() => new Set());
@@ -350,6 +351,9 @@ export function PlayerView({
                 isAuto ? 5000 : 8000,
               );
               await loadTimelineRef.current?.(cabID, { silent: isAuto, autoFlush: false });
+              if (isSameCab()) {
+                setLiveSyncSeq((n) => n + 1);
+              }
             }
             break;
           }
@@ -804,6 +808,7 @@ export function PlayerView({
           extracting={extracting}
           splitting={splitting}
           splitStatus={splitStatus}
+          liveSyncSeq={liveSyncSeq}
           onFlushLive={() => void handleFlushLive()}
           onRefresh={() => void loadTimeline(selectedCab.id, { silent: false, autoFlush: false })}
           onExtract={handleExtractClip}

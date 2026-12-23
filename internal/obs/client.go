@@ -26,6 +26,8 @@ const (
 	opRequest         = 6
 	opRequestResponse = 7
 
+	// EventSubscriptionConfig (1 << 1) covers CurrentProfileChanged.
+	eventSubscriptionConfig = 1 << 1
 	// EventSubscriptionOutputs (1 << 6) covers RecordStateChanged and RecordFileChanged.
 	eventSubscriptionOutputs = 1 << 6
 )
@@ -37,13 +39,16 @@ type Status struct {
 	OBSVersion        string `json:"obs_version,omitempty"`
 	RecordDirectory   string `json:"-"`
 	CurrentRecordPath string `json:"-"`
+	ProfileChecked    bool   `json:"-"`
+	SplitConfigOK     bool   `json:"-"`
+	ConfigWarning     string `json:"-"`
 	Error             string `json:"error,omitempty"`
 }
 
 // Client maintains a persistent OBS WebSocket v5 connection.
 // It auto-detects OBS's recording directory, tracks active recording files across
 // SplitRecordFile / RecordFileChanged rollovers, optionally auto-starts recording on connect,
-// and notifies listeners when a recording chunk closes.
+// checks active profile DVR settings for drift, and notifies listeners when a recording chunk closes.
 type Client struct {
 	url      string
 	password string
@@ -56,6 +61,7 @@ type Client struct {
 	writeMu            sync.Mutex
 	status             Status
 	autoStartRecording bool
+	targetChunkMinutes int
 	pendingReqs        map[string]chan requestResponseData
 	splitWaiter        chan string
 	onStatus           func(Status)
@@ -70,10 +76,11 @@ func NewClient(wsURL, password string, logger *slog.Logger) *Client {
 		logger = slog.Default()
 	}
 	return &Client{
-		url:         wsURL,
-		password:    password,
-		logger:      logger,
-		pendingReqs: make(map[string]chan requestResponseData),
+		url:                wsURL,
+		password:           password,
+		logger:             logger,
+		targetChunkMinutes: 5,
+		pendingReqs:        make(map[string]chan requestResponseData),
 	}
 }
 
@@ -81,6 +88,16 @@ func NewClient(wsURL, password string, logger *slog.Logger) *Client {
 func (c *Client) SetAutoStartRecording(enabled bool) {
 	c.mu.Lock()
 	c.autoStartRecording = enabled
+	c.mu.Unlock()
+}
+
+// SetTargetChunkMinutes configures the target recording split interval checked against the OBS profile.
+func (c *Client) SetTargetChunkMinutes(mins int) {
+	if mins <= 0 {
+		mins = 5
+	}
+	c.mu.Lock()
+	c.targetChunkMinutes = mins
 	c.mu.Unlock()
 }
 
@@ -210,89 +227,79 @@ type requestResponseData struct {
 	ResponseData json.RawMessage `json:"responseData"`
 }
 
-func (c *Client) connectAndServe(ctx context.Context) error {
+func (c *Client) dialAndIdentify(ctx context.Context) (*websocket.Conn, helloData, error) {
 	dialer := websocket.Dialer{HandshakeTimeout: 5 * time.Second}
 	conn, _, err := dialer.DialContext(ctx, c.url, nil)
 	if err != nil {
-		return fmt.Errorf("cannot reach OBS at %s: %w", c.url, err)
+		return nil, helloData{}, fmt.Errorf("cannot reach OBS at %s: %w", c.url, err)
 	}
-	defer func() {
-		c.mu.Lock()
-		if c.conn == conn {
-			c.conn = nil
-		}
-		for id, ch := range c.pendingReqs {
-			close(ch)
-			delete(c.pendingReqs, id)
-		}
-		c.mu.Unlock()
-		_ = conn.Close()
-	}()
 
-	// Close websocket when context is canceled.
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = conn.Close()
-		case <-done:
-		}
-	}()
+	cleanup := func() {
+		_ = conn.Close()
+	}
 
 	// Step 1: Read Hello (op 0).
 	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	var env wsEnvelope
 	if err := conn.ReadJSON(&env); err != nil {
-		return fmt.Errorf("read OBS hello: %w", err)
+		cleanup()
+		return nil, helloData{}, fmt.Errorf("read OBS hello: %w", err)
 	}
 	if env.Op != opHello {
-		return fmt.Errorf("expected OBS Hello (op 0), got op %d", env.Op)
+		cleanup()
+		return nil, helloData{}, fmt.Errorf("expected OBS Hello (op 0), got op %d", env.Op)
 	}
 	var hello helloData
 	if err := json.Unmarshal(env.D, &hello); err != nil {
-		return fmt.Errorf("parse OBS hello: %w", err)
+		cleanup()
+		return nil, helloData{}, fmt.Errorf("parse OBS hello: %w", err)
 	}
 
 	// Step 2: Send Identify (op 1).
 	ident := identifyData{
 		RPCVersion:         1,
-		EventSubscriptions: eventSubscriptionOutputs,
+		EventSubscriptions: eventSubscriptionOutputs | eventSubscriptionConfig,
 	}
 	if hello.Authentication != nil {
 		if c.password == "" {
-			return errors.New("OBS WebSocket requires a password (set obs_ws_password / OBS_WS_PASSWORD)")
+			cleanup()
+			return nil, helloData{}, errors.New("OBS WebSocket requires a password (set obs_ws_password / OBS_WS_PASSWORD)")
 		}
 		ident.Authentication = computeOBSAuth(c.password, hello.Authentication.Salt, hello.Authentication.Challenge)
 	}
 	if err := conn.WriteJSON(map[string]any{"op": opIdentify, "d": ident}); err != nil {
-		return fmt.Errorf("send OBS identify: %w", err)
+		cleanup()
+		return nil, helloData{}, fmt.Errorf("send OBS identify: %w", err)
 	}
 
 	// Step 3: Read Identified (op 2).
 	if err := conn.ReadJSON(&env); err != nil {
-		return fmt.Errorf("read OBS identified (check password): %w", err)
+		cleanup()
+		return nil, helloData{}, fmt.Errorf("read OBS identified (check password): %w", err)
 	}
 	if env.Op != opIdentified {
-		return fmt.Errorf("OBS authentication failed (expected op 2, got op %d)", env.Op)
+		cleanup()
+		return nil, helloData{}, fmt.Errorf("OBS authentication failed (expected op 2, got op %d)", env.Op)
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 
+	return conn, hello, nil
+}
+
+func (c *Client) detachConn(conn *websocket.Conn) {
 	c.mu.Lock()
-	c.conn = conn
+	if c.conn == conn {
+		c.conn = nil
+	}
+	for id, ch := range c.pendingReqs {
+		close(ch)
+		delete(c.pendingReqs, id)
+	}
 	c.mu.Unlock()
+	_ = conn.Close()
+}
 
-	c.logger.Info("Connected to OBS WebSocket", "url", c.url, "obs_ws_version", hello.OBSWebSocketVersion)
-	c.updateStatus(func(s *Status) {
-		s.Connected = true
-		s.OBSVersion = hello.OBSWebSocketVersion
-		s.Error = ""
-	})
-
-	// Query initial recording status and recording directory asynchronously.
-	go c.syncInitialState(ctx)
-
-	// Main read loop.
+func (c *Client) readLoop(conn *websocket.Conn) error {
 	for {
 		var msg wsEnvelope
 		if err := conn.ReadJSON(&msg); err != nil {
@@ -321,6 +328,76 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 	}
 }
 
+// ConnectOnce connects and authenticates synchronously to OBS WebSocket v5 for one-shot commands
+// such as setup or configure-obs. Call the returned closeFn when finished.
+func ConnectOnce(ctx context.Context, wsURL, password string, logger *slog.Logger) (*Client, func(), error) {
+	client := NewClient(wsURL, password, logger)
+	conn, hello, err := client.dialAndIdentify(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	client.mu.Lock()
+	client.conn = conn
+	client.status.Connected = true
+	client.status.OBSVersion = hello.OBSWebSocketVersion
+	client.mu.Unlock()
+
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		defer client.detachConn(conn)
+		_ = client.readLoop(conn)
+	}()
+
+	var closeOnce sync.Once
+	closeFn := func() {
+		closeOnce.Do(func() {
+			client.detachConn(conn)
+			<-readerDone
+		})
+	}
+	return client, closeFn, nil
+}
+
+func (c *Client) connectAndServe(ctx context.Context) error {
+	conn, hello, err := c.dialAndIdentify(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.detachConn(conn)
+
+	// Close websocket when context is canceled.
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-done:
+		}
+	}()
+
+	c.mu.Lock()
+	c.conn = conn
+	c.mu.Unlock()
+
+	c.logger.Info("Connected to OBS WebSocket", "url", c.url, "obs_ws_version", hello.OBSWebSocketVersion)
+	c.updateStatus(func(s *Status) {
+		s.Connected = true
+		s.OBSVersion = hello.OBSWebSocketVersion
+		s.ProfileChecked = false
+		s.SplitConfigOK = false
+		s.ConfigWarning = ""
+		s.Error = ""
+	})
+
+	// Query initial recording status, recording directory, auto-start, and profile config asynchronously.
+	go c.syncInitialState(ctx)
+
+	return c.readLoop(conn)
+}
+
 func (c *Client) syncInitialState(ctx context.Context) {
 	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -329,46 +406,31 @@ func (c *Client) syncInitialState(ctx context.Context) {
 	outputActive := false
 
 	// 1. Recording status.
-	if resp, err := c.sendRequest(reqCtx, "GetRecordStatus", nil); err != nil {
+	active, outputPath, err := c.GetRecordStatus(reqCtx)
+	if err != nil {
 		c.logger.Warn("GetRecordStatus failed", "err", err)
-	} else if !resp.RequestStatus.Result {
-		c.updateStatus(func(s *Status) {
-			s.RecordingActive = false
-			s.CurrentRecordPath = ""
-			if resp.RequestStatus.Comment != "" {
-				s.Error = resp.RequestStatus.Comment
-			}
-		})
-	} else {
-		var payload struct {
-			OutputActive bool   `json:"outputActive"`
-			OutputPath   string `json:"outputPath"`
-		}
-		if err := json.Unmarshal(resp.ResponseData, &payload); err == nil {
-			gotStatus = true
-			outputActive = payload.OutputActive
+		if strings.Contains(err.Error(), "OBS GetRecordStatus failed") {
 			c.updateStatus(func(s *Status) {
-				s.RecordingActive = payload.OutputActive
-				s.CurrentRecordPath = payload.OutputPath
-				s.Error = ""
+				s.RecordingActive = false
+				s.CurrentRecordPath = ""
+				s.Error = err.Error()
 			})
-			if payload.OutputPath != "" {
-				c.setRecordDirectory(parentDir(payload.OutputPath))
-			}
+		}
+	} else {
+		gotStatus = true
+		outputActive = active
+		c.updateStatus(func(s *Status) {
+			s.RecordingActive = active
+			s.CurrentRecordPath = outputPath
+			s.Error = ""
+		})
+		if outputPath != "" {
+			c.setRecordDirectory(parentDir(outputPath))
 		}
 	}
 
 	// 2. Recording output directory.
-	if resp, err := c.sendRequest(reqCtx, "GetRecordDirectory", nil); err != nil {
-		c.logger.Warn("GetRecordDirectory failed", "err", err)
-	} else if resp.RequestStatus.Result {
-		var payload struct {
-			RecordDirectory string `json:"recordDirectory"`
-		}
-		if err := json.Unmarshal(resp.ResponseData, &payload); err == nil && payload.RecordDirectory != "" {
-			c.setRecordDirectory(payload.RecordDirectory)
-		}
-	}
+	c.refreshRecordDirectory(reqCtx)
 
 	// 3. Auto-start recording when configured and idle.
 	c.mu.RLock()
@@ -383,6 +445,48 @@ func (c *Client) syncInitialState(ctx context.Context) {
 			})
 		}
 	}
+
+	// 4. Inspect active OBS profile for DVR configuration drift.
+	profCtx, profCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer profCancel()
+	c.refreshProfileConfig(profCtx)
+}
+
+func (c *Client) refreshRecordDirectory(ctx context.Context) {
+	if resp, err := c.sendRequest(ctx, "GetRecordDirectory", nil); err != nil {
+		c.logger.Warn("GetRecordDirectory failed", "err", err)
+	} else if resp.RequestStatus.Result {
+		var payload struct {
+			RecordDirectory string `json:"recordDirectory"`
+		}
+		if err := json.Unmarshal(resp.ResponseData, &payload); err == nil && payload.RecordDirectory != "" {
+			c.setRecordDirectory(payload.RecordDirectory)
+		}
+	}
+}
+
+func (c *Client) refreshProfileConfig(ctx context.Context) {
+	c.mu.RLock()
+	targetMins := c.targetChunkMinutes
+	c.mu.RUnlock()
+
+	report, err := c.InspectDVRProfile(ctx, targetMins, "")
+	if err != nil {
+		c.logger.Debug("OBS profile inspection skipped", "err", err)
+		return
+	}
+	warning := report.WarningSummary()
+	if warning != "" {
+		c.logger.Warn("OBS profile DVR configuration issue detected",
+			"profile", report.ProfileName,
+			"warning", warning,
+		)
+	}
+	c.updateStatus(func(s *Status) {
+		s.ProfileChecked = true
+		s.SplitConfigOK = report.SplitConfigOK
+		s.ConfigWarning = warning
+	})
 }
 
 func (c *Client) setRecordDirectory(dir string) {
@@ -405,6 +509,15 @@ func (c *Client) setRecordDirectory(dir string) {
 
 func (c *Client) handleEvent(ev eventData) {
 	switch ev.EventType {
+	case "CurrentProfileChanged":
+		c.logger.Info("OBS CurrentProfileChanged; re-checking DVR profile settings")
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			c.refreshRecordDirectory(ctx)
+			c.refreshProfileConfig(ctx)
+		}()
+
 	case "RecordStateChanged":
 		var payload struct {
 			OutputActive bool   `json:"outputActive"`
@@ -420,17 +533,19 @@ func (c *Client) handleEvent(ev eventData) {
 		}
 
 		var (
-			closedPath string
-			statusCB   func(Status)
-			closedCB   func(string)
-			prevStatus Status
-			currStatus Status
+			closedPath      string
+			statusCB        func(Status)
+			closedCB        func(string)
+			prevStatus      Status
+			currStatus      Status
+			becameRecording bool
 		)
 		isStopping := payload.OutputState == "OBS_WEBSOCKET_OUTPUT_STOPPING"
 
 		c.mu.Lock()
 		prevStatus = c.status
 		prevPath := c.status.CurrentRecordPath
+		becameRecording = payload.OutputActive && !prevStatus.RecordingActive
 		c.status.RecordingActive = payload.OutputActive
 		if payload.OutputActive {
 			c.status.Error = ""
@@ -454,6 +569,13 @@ func (c *Client) handleEvent(ev eventData) {
 		}
 		if closedPath != "" && closedCB != nil {
 			closedCB(closedPath)
+		}
+		if becameRecording {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				c.refreshProfileConfig(ctx)
+			}()
 		}
 
 	case "RecordFileChanged":
@@ -496,6 +618,25 @@ func (c *Client) handleEvent(ev eventData) {
 	}
 }
 
+// GetRecordStatus queries OBS for whether recording is active and its current output path.
+func (c *Client) GetRecordStatus(ctx context.Context) (bool, string, error) {
+	resp, err := c.sendRequest(ctx, "GetRecordStatus", nil)
+	if err != nil {
+		return false, "", fmt.Errorf("send GetRecordStatus: %w", err)
+	}
+	if !resp.RequestStatus.Result {
+		return false, "", fmt.Errorf("OBS GetRecordStatus failed (code %d): %s", resp.RequestStatus.Code, resp.RequestStatus.Comment)
+	}
+	var payload struct {
+		OutputActive bool   `json:"outputActive"`
+		OutputPath   string `json:"outputPath"`
+	}
+	if err := json.Unmarshal(resp.ResponseData, &payload); err != nil {
+		return false, "", fmt.Errorf("parse GetRecordStatus response: %w", err)
+	}
+	return payload.OutputActive, payload.OutputPath, nil
+}
+
 // StartRecord sends an OBS StartRecord request and verifies the request status.
 func (c *Client) StartRecord(ctx context.Context) error {
 	resp, err := c.sendRequest(ctx, "StartRecord", nil)
@@ -506,6 +647,99 @@ func (c *Client) StartRecord(ctx context.Context) error {
 		return fmt.Errorf("OBS StartRecord failed (code %d): %s", resp.RequestStatus.Code, resp.RequestStatus.Comment)
 	}
 	return nil
+}
+
+// StopRecord sends an OBS StopRecord request and returns the finalized output path if provided.
+func (c *Client) StopRecord(ctx context.Context) (string, error) {
+	resp, err := c.sendRequest(ctx, "StopRecord", nil)
+	if err != nil {
+		return "", fmt.Errorf("send StopRecord: %w", err)
+	}
+	if !resp.RequestStatus.Result {
+		return "", fmt.Errorf("OBS StopRecord failed (code %d): %s", resp.RequestStatus.Code, resp.RequestStatus.Comment)
+	}
+	var payload struct {
+		OutputPath string `json:"outputPath"`
+	}
+	_ = json.Unmarshal(resp.ResponseData, &payload)
+	return payload.OutputPath, nil
+}
+
+// GetProfileList returns the active OBS profile name and the list of available profiles.
+func (c *Client) GetProfileList(ctx context.Context) (string, []string, error) {
+	resp, err := c.sendRequest(ctx, "GetProfileList", nil)
+	if err != nil {
+		return "", nil, fmt.Errorf("send GetProfileList: %w", err)
+	}
+	if !resp.RequestStatus.Result {
+		return "", nil, fmt.Errorf("OBS GetProfileList failed (code %d): %s", resp.RequestStatus.Code, resp.RequestStatus.Comment)
+	}
+	var payload struct {
+		CurrentProfileName string   `json:"currentProfileName"`
+		Profiles           []string `json:"profiles"`
+	}
+	if err := json.Unmarshal(resp.ResponseData, &payload); err != nil {
+		return "", nil, fmt.Errorf("parse GetProfileList response: %w", err)
+	}
+	return payload.CurrentProfileName, payload.Profiles, nil
+}
+
+// GetProfileParameter retrieves a parameter from OBS's active profile.
+// It returns the effective value (parameterValue if non-nil, else defaultParameterValue) and default value.
+func (c *Client) GetProfileParameter(ctx context.Context, category, name string) (string, string, error) {
+	resp, err := c.sendRequest(ctx, "GetProfileParameter", map[string]any{
+		"parameterCategory": category,
+		"parameterName":     name,
+	})
+	if err != nil {
+		return "", "", fmt.Errorf("send GetProfileParameter(%s/%s): %w", category, name, err)
+	}
+	if !resp.RequestStatus.Result {
+		return "", "", fmt.Errorf("OBS GetProfileParameter(%s/%s) failed (code %d): %s", category, name, resp.RequestStatus.Code, resp.RequestStatus.Comment)
+	}
+	var payload struct {
+		ParameterValue        *string `json:"parameterValue"`
+		DefaultParameterValue *string `json:"defaultParameterValue"`
+	}
+	if err := json.Unmarshal(resp.ResponseData, &payload); err != nil {
+		return "", "", fmt.Errorf("parse GetProfileParameter(%s/%s): %w", category, name, err)
+	}
+	var defVal string
+	if payload.DefaultParameterValue != nil {
+		defVal = *payload.DefaultParameterValue
+	}
+	if payload.ParameterValue != nil {
+		return *payload.ParameterValue, defVal, nil
+	}
+	return defVal, defVal, nil
+}
+
+// SetProfileParameter writes a string parameter into OBS's active profile configuration.
+func (c *Client) SetProfileParameter(ctx context.Context, category, name, value string) error {
+	resp, err := c.sendRequest(ctx, "SetProfileParameter", map[string]any{
+		"parameterCategory": category,
+		"parameterName":     name,
+		"parameterValue":    value,
+	})
+	if err != nil {
+		return fmt.Errorf("send SetProfileParameter(%s/%s): %w", category, name, err)
+	}
+	if !resp.RequestStatus.Result {
+		return fmt.Errorf("OBS SetProfileParameter(%s/%s) failed (code %d): %s", category, name, resp.RequestStatus.Code, resp.RequestStatus.Comment)
+	}
+	return nil
+}
+
+// SetRecordDirectory updates OBS's recording directory, falling back to AdvOut/RecFilePath
+// on older OBS WebSocket versions without SetRecordDirectory support.
+func (c *Client) SetRecordDirectory(ctx context.Context, dir string) error {
+	resp, err := c.sendRequest(ctx, "SetRecordDirectory", map[string]any{
+		"recordDirectory": dir,
+	})
+	if err == nil && resp.RequestStatus.Result {
+		return nil
+	}
+	return c.SetProfileParameter(ctx, "AdvOut", "RecFilePath", dir)
 }
 
 // SplitRecordFile requests OBS to finalize the current recording chunk and start a new file.

@@ -358,6 +358,73 @@ func TestPollOnceSendsHeartbeatFields(t *testing.T) {
 	}
 }
 
+func TestPollOncePropagatesOBSConfigDrift(t *testing.T) {
+	var mu sync.Mutex
+	var gotHB cloudstore.CabHeartbeat
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/daemon/v1/heartbeat" {
+			http.NotFound(w, r)
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		var hb cloudstore.CabHeartbeat
+		if err := json.NewDecoder(r.Body).Decode(&hb); err != nil {
+			t.Errorf("decode heartbeat: %v", err)
+		}
+		gotHB = hb
+		_ = json.NewEncoder(w).Encode(map[string]any{"next_poll_sec": 3})
+	}))
+	defer srv.Close()
+
+	const warnMsg = "OBS DVR config issue: Automatic File Splitting is disabled. Run stream-cab-daemon.exe configure-obs on the cab PC."
+	fake := newFakeOBS(obs.Status{
+		Connected:       true,
+		RecordingActive: true,
+		ProfileChecked:  true,
+		SplitConfigOK:   false,
+		ConfigWarning:   warnMsg,
+	})
+	d := New(Config{
+		ServerURL:     srv.URL,
+		CabToken:      "cab-secret",
+		DaemonVersion: "v0.6.3",
+		HTTPClient:    srv.Client(),
+	}, fake, nil, nil)
+
+	if _, err := d.PollOnce(context.Background()); err != nil {
+		t.Fatalf("PollOnce (drift): %v", err)
+	}
+	mu.Lock()
+	if gotHB.SplitSupported || gotHB.RecordingError != warnMsg {
+		t.Fatalf("expected SplitSupported=false and warning %q, got %+v", warnMsg, gotHB)
+	}
+	mu.Unlock()
+
+	// Seed a stale runtime split error and verify clearing when OBS profile becomes valid.
+	d.mu.Lock()
+	d.splitSupported = false
+	d.recordingError = splitUnsupportedErrMsg
+	d.wasRecording = false
+	d.mu.Unlock()
+
+	fake.SetStatus(obs.Status{
+		Connected:       true,
+		RecordingActive: true,
+		ProfileChecked:  true,
+		SplitConfigOK:   true,
+		ConfigWarning:   "",
+	})
+	if _, err := d.PollOnce(context.Background()); err != nil {
+		t.Fatalf("PollOnce (recovered): %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !gotHB.SplitSupported || gotHB.RecordingError != "" {
+		t.Fatalf("expected SplitSupported=true and empty RecordingError after recovery, got %+v", gotHB)
+	}
+}
+
 func TestSyncDVRDirectPresignAndTimelineManifest(t *testing.T) {
 	dvr, dvrDir, _, spritesDir := newTestDVR(t, "")
 	mod := time.Now().Add(-10 * time.Minute).UTC().Truncate(time.Second)

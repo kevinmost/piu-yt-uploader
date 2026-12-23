@@ -169,12 +169,71 @@ func loadDaemonConfig(path string) (daemonConfig, error) {
 	return cfg, nil
 }
 
+func loadOBSConnectionSettings(path string) (daemonConfig, error) {
+	cfg := defaultDaemonConfig()
+	if path == "" {
+		if _, err := os.Stat("daemon.json"); err == nil {
+			path = "daemon.json"
+		}
+	}
+	if path != "" {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return cfg, fmt.Errorf("read %q: %w", path, err)
+		}
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			return cfg, fmt.Errorf("parse %q: %w", path, err)
+		}
+	}
+	if v := envOr("STREAM_CAB_DATA_DIR", "DATA_DIR"); v != "" {
+		cfg.DataDir = v
+	}
+	vault := secrets.DefaultVault(filepath.Join(cfg.DataDir, "daemon-secrets.dpapi"))
+	if bundle, found, err := vault.Load(); err == nil && found {
+		if bundle.OBSWsPassword != "" {
+			cfg.OBSWsPassword = bundle.OBSWsPassword
+		}
+	}
+	if v := envOr("STREAM_CAB_OBS_WS_URL", "OBS_WS_URL"); v != "" {
+		cfg.OBSWsURL = v
+	}
+	if v := envOr("STREAM_CAB_OBS_PASSWORD", "OBS_WS_PASSWORD"); v != "" {
+		cfg.OBSWsPassword = v
+	}
+	if v := envOr("STREAM_CAB_DVR_DIR"); v != "" {
+		cfg.DVRDir = v
+	}
+	if v := envOr("STREAM_CAB_DVR_CHUNK_MINUTES"); v != "" {
+		if mins, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && mins > 0 {
+			cfg.DVRChunkMinutes = mins
+		}
+	}
+	if v := envOr("STREAM_CAB_AUTO_START_RECORDING"); v != "" {
+		if autoStart, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
+			cfg.AutoStartRecording = boolPtr(autoStart)
+		}
+	}
+	if cfg.DVRChunkMinutes <= 0 {
+		cfg.DVRChunkMinutes = 5
+	}
+	if cfg.AutoStartRecording == nil {
+		cfg.AutoStartRecording = boolPtr(true)
+	}
+	return cfg, nil
+}
+
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "setup":
 			if err := runDaemonSetup(os.Args[2:]); err != nil {
 				fmt.Fprintf(os.Stderr, "setup failed: %v\n", err)
+				os.Exit(1)
+			}
+			return
+		case "configure-obs":
+			if err := runConfigureOBS(os.Args[2:]); err != nil {
+				fmt.Fprintf(os.Stderr, "configure-obs failed: %v\n", err)
 				os.Exit(1)
 			}
 			return
@@ -241,6 +300,7 @@ func main() {
 	autoStart := autoStartEnabled(cfg)
 	obsClient := obs.NewClient(cfg.OBSWsURL, cfg.OBSWsPassword, logger)
 	obsClient.SetAutoStartRecording(autoStart)
+	obsClient.SetTargetChunkMinutes(cfg.DVRChunkMinutes)
 
 	dvr := media.NewDVRManager(
 		cfg.DVRDir,
@@ -330,6 +390,136 @@ func main() {
 	dm.Run(ctx)
 }
 
+func printOBSProfileDiff(report obs.DVRProfileReport) {
+	name := report.ProfileName
+	if name == "" {
+		name = "(active)"
+	}
+	fmt.Printf("\nActive OBS profile: %s\n", name)
+	fmt.Println("Recommended Stream Cab DVR settings to update:")
+	for _, ch := range report.Changes {
+		fmt.Printf("  - %-44s %s  ->  %s\n", ch.Label+":", ch.Current, ch.Desired)
+	}
+}
+
+func printOBSConfigureResult(res obs.ConfigureDVRResult) {
+	fmt.Printf("Applied %d OBS profile setting(s)", len(res.Applied))
+	if res.ProfileName != "" {
+		fmt.Printf(" to profile %q", res.ProfileName)
+	}
+	fmt.Println(".")
+	if res.RequiresOBSRestart {
+		fmt.Println("\nIMPORTANT: Output Mode was switched from Simple to Advanced.")
+		fmt.Println("Please restart OBS Studio once so the new MKV + Automatic File Splitting settings take effect.")
+	} else if res.RestartedRecording {
+		fmt.Println("OBS recording was restarted so the new settings are active immediately.")
+	}
+}
+
+func runConfigureOBS(args []string) error {
+	fs := flag.NewFlagSet("configure-obs", flag.ContinueOnError)
+	configPath := fs.String("config", "", "Path to daemon.json (defaults to ./daemon.json if present)")
+	wsURLFlag := fs.String("obs-ws-url", "", "OBS WebSocket URL override")
+	wsPasswordFlag := fs.String("obs-ws-password", "", "OBS WebSocket password override")
+	chunkMinutesFlag := fs.Int("chunk-minutes", 0, "DVR chunk split interval in minutes (defaults to daemon.json or 5)")
+	recordDirFlag := fs.String("record-dir", "", "Optional recording output directory override")
+	yesFlag := fs.Bool("yes", false, "Apply changes without prompting")
+	yFlag := fs.Bool("y", false, "Shorthand for -yes")
+	checkOnly := fs.Bool("check", false, "Inspect OBS settings only; exit non-zero if changes are needed")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg, err := loadOBSConnectionSettings(*configPath)
+	if err != nil {
+		return err
+	}
+	wsURL := strings.TrimSpace(*wsURLFlag)
+	if wsURL == "" {
+		wsURL = strings.TrimSpace(cfg.OBSWsURL)
+	}
+	wsPassword := *wsPasswordFlag
+	if wsPassword == "" {
+		wsPassword = cfg.OBSWsPassword
+	}
+	chunkMins := *chunkMinutesFlag
+	if chunkMins <= 0 {
+		chunkMins = cfg.DVRChunkMinutes
+	}
+	if chunkMins <= 0 {
+		chunkMins = 5
+	}
+	recordDir := strings.TrimSpace(*recordDirFlag)
+	if recordDir == "" {
+		recordDir = strings.TrimSpace(cfg.DVRDir)
+	}
+
+	// If password is still empty or URL is unset, try auto-detecting from obs-websocket config.json.
+	if wsURL == "" || wsPassword == "" {
+		if obsPath := obs.DefaultWebSocketConfigPath(); obsPath != "" {
+			if wsCfg, readErr := obs.ReadWebSocketConfig(obsPath); readErr == nil && wsCfg.Exists && wsCfg.ServerEnabled {
+				if wsURL == "" || wsURL == "ws://127.0.0.1:4455" {
+					wsURL = fmt.Sprintf("ws://127.0.0.1:%d", wsCfg.ServerPort)
+				}
+				if wsPassword == "" && wsCfg.AuthRequired {
+					wsPassword = wsCfg.ServerPassword
+				}
+			}
+		}
+	}
+	if wsURL == "" {
+		wsURL = fmt.Sprintf("ws://127.0.0.1:%d", obs.DefaultWebSocketPort)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	client, closeFn, err := obs.ConnectOnce(ctx, wsURL, wsPassword, nil)
+	if err != nil {
+		return fmt.Errorf("connect to OBS at %s: %w", wsURL, err)
+	}
+	defer closeFn()
+
+	report, err := client.InspectDVRProfile(ctx, chunkMins, recordDir)
+	if err != nil {
+		return fmt.Errorf("inspect OBS profile: %w", err)
+	}
+	if len(report.Changes) == 0 {
+		name := report.ProfileName
+		if name == "" {
+			name = "(active)"
+		}
+		fmt.Printf("✓ OBS profile %q is already configured for Stream Cab MKV DVR.\n", name)
+		return nil
+	}
+
+	printOBSProfileDiff(report)
+	if *checkOnly {
+		return errors.New("OBS profile needs configuration")
+	}
+
+	apply := *yesFlag || *yFlag
+	if !apply {
+		r := bufio.NewReader(os.Stdin)
+		apply = promptYesNo(r, "Apply these OBS settings now?", true)
+	}
+	if !apply {
+		fmt.Println("No changes applied.")
+		return nil
+	}
+
+	res, err := client.ConfigureDVRProfile(ctx, obs.ConfigureDVROptions{
+		ChunkMinutes:     chunkMins,
+		RecordDir:        recordDir,
+		RestartRecording: autoStartEnabled(cfg),
+	})
+	if err != nil {
+		return err
+	}
+	printOBSConfigureResult(res)
+	return nil
+}
+
 func runDaemonSetup(args []string) error {
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
 	configPath := fs.String("config", "daemon.json", "Path to non-secret daemon.json")
@@ -371,14 +561,83 @@ func runDaemonSetup(args []string) error {
 	}
 	fmt.Println()
 
-	cfg.ServerURL = promptText(r, "Stream Cab Server URL", cfg.ServerURL)
-	cfg.OBSWsURL = promptText(r, "OBS WebSocket URL", cfg.OBSWsURL)
-
+	// Step A: Auto-detect or bootstrap OBS WebSocket settings from config.json.
 	bundle := existing
+	obsWSConfigured := false
+	obsWroteConfigFile := false
+	obsWSPath := obs.DefaultWebSocketConfigPath()
+	if obsWSPath != "" {
+		wsCfg, readErr := obs.ReadWebSocketConfig(obsWSPath)
+		if readErr == nil && wsCfg.Exists && wsCfg.ServerEnabled {
+			authLabel := "disabled"
+			if wsCfg.AuthRequired {
+				authLabel = "enabled (password loaded)"
+			}
+			fmt.Printf("Detected OBS WebSocket settings in %s\n", wsCfg.Path)
+			fmt.Printf("  Port: %d · Auth: %s\n", wsCfg.ServerPort, authLabel)
+			if promptYesNo(r, "Use auto-detected OBS WebSocket settings?", true) {
+				cfg.OBSWsURL = fmt.Sprintf("ws://127.0.0.1:%d", wsCfg.ServerPort)
+				if wsCfg.AuthRequired {
+					bundle.OBSWsPassword = wsCfg.ServerPassword
+				} else {
+					bundle.OBSWsPassword = ""
+				}
+				obsWSConfigured = true
+				fmt.Println()
+			}
+		} else if readErr == nil {
+			obsStudioDir := filepath.Dir(filepath.Dir(filepath.Dir(obsWSPath)))
+			if _, statErr := os.Stat(obsStudioDir); statErr == nil {
+				fmt.Printf("OBS WebSocket is not enabled yet (%s).\n", obsWSPath)
+				if promptYesNo(r, "Enable OBS WebSocket automatically in OBS config.json?", true) {
+					skip := false
+					if obs.IsOBSRunning() {
+						fmt.Println("OBS Studio is currently running (it overwrites config.json when it closes).")
+						fmt.Print("Please close OBS Studio, then press Enter (or type 'skip' to configure manually): ")
+						line, _ := r.ReadString('\n')
+						if strings.EqualFold(strings.TrimSpace(line), "skip") {
+							skip = true
+						}
+					}
+					if !skip {
+						pw := existing.OBSWsPassword
+						if pw == "" {
+							gen, genErr := obs.GenerateWebSocketPassword()
+							if genErr != nil {
+								return genErr
+							}
+							pw = gen
+						}
+						if err := obs.WriteWebSocketConfig(obsWSPath, obs.DefaultWebSocketPort, pw); err != nil {
+							fmt.Printf("  Warning: could not update %s (%v); falling back to manual entry.\n\n", obsWSPath, err)
+						} else {
+							cfg.OBSWsURL = fmt.Sprintf("ws://127.0.0.1:%d", obs.DefaultWebSocketPort)
+							bundle.OBSWsPassword = pw
+							obsWSConfigured = true
+							obsWroteConfigFile = true
+							fmt.Printf("Enabled OBS WebSocket on ws://127.0.0.1:%d with a generated password saved to your daemon vault.\n", obs.DefaultWebSocketPort)
+							fmt.Println("Start (or restart) OBS Studio for the WebSocket server to activate.")
+							fmt.Println()
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Step B: Prompt core settings.
+	cfg.ServerURL = promptText(r, "Stream Cab Server URL", cfg.ServerURL)
+	if !obsWSConfigured {
+		cfg.OBSWsURL = promptText(r, "OBS WebSocket URL", cfg.OBSWsURL)
+	}
+
 	bundle.CabToken = promptSecret(r, "Cab Daemon Token (from Admin UI)", existing.CabToken, true)
-	bundle.OBSWsPassword = promptSecret(r, "OBS WebSocket Password (blank if disabled)", existing.OBSWsPassword, false)
+	if !obsWSConfigured {
+		bundle.OBSWsPassword = promptSecret(r, "OBS WebSocket Password (blank if disabled)", existing.OBSWsPassword, false)
+	}
 
 	cfg.DVRRetentionHours = promptInt(r, "DVR local retention in hours", cfg.DVRRetentionHours, 1)
+	cfg.DVRChunkMinutes = promptInt(r, "DVR chunk split interval in minutes", cfg.DVRChunkMinutes, 1)
 	cfg.AutoStartRecording = boolPtr(promptYesNo(r, "Auto-start OBS Recording when connected?", autoStartEnabled(cfg)))
 
 	if secrets.NativeSupported() {
@@ -403,14 +662,59 @@ func runDaemonSetup(args []string) error {
 		}
 		fmt.Printf("\nSaved daemon config to %s (mode 0600).\n", *configPath)
 	}
+
+	// Step C: Live OBS DVR profile inspection & configuration.
+	obsConfiguredLive := false
+	if !obsWroteConfigFile {
+		connCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		client, closeFn, connErr := obs.ConnectOnce(connCtx, cfg.OBSWsURL, bundle.OBSWsPassword, nil)
+		cancel()
+		if connErr == nil {
+			func() {
+				defer closeFn()
+				opCtx, opCancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer opCancel()
+				report, inspErr := client.InspectDVRProfile(opCtx, cfg.DVRChunkMinutes, cfg.DVRDir)
+				if inspErr != nil {
+					fmt.Printf("\nCould not inspect OBS profile (%v).\n", inspErr)
+					return
+				}
+				obsConfiguredLive = true
+				if len(report.Changes) == 0 {
+					name := report.ProfileName
+					if name == "" {
+						name = "(active)"
+					}
+					fmt.Printf("\n✓ OBS profile %q is already configured for Stream Cab MKV DVR!\n", name)
+					return
+				}
+				printOBSProfileDiff(report)
+				if promptYesNo(r, "Apply these OBS DVR settings automatically now?", true) {
+					res, cfgErr := client.ConfigureDVRProfile(opCtx, obs.ConfigureDVROptions{
+						ChunkMinutes:     cfg.DVRChunkMinutes,
+						RecordDir:        cfg.DVRDir,
+						RestartRecording: autoStartEnabled(cfg),
+					})
+					if cfgErr != nil {
+						fmt.Printf("  Warning: failed to apply OBS settings: %v\n", cfgErr)
+						return
+					}
+					printOBSConfigureResult(res)
+				}
+			}()
+		}
+	}
+
+	// Step D: Restart Windows Scheduled Task if enabled.
 	if !*noRestart && restartTaskIfExists(*taskName) {
 		fmt.Printf("Restarted Windows Scheduled Task %q with updated settings.\n", *taskName)
 	}
-	fmt.Println("\nOBS Studio setup checklist:")
-	fmt.Println("  1. Tools → WebSocket Server Settings → Enable WebSocket server")
-	fmt.Println("  2. Settings → Output → Output Mode: Advanced → Recording Format: Matroska Video (.mkv)")
-	fmt.Println("     (set Recording Encoder to (Use stream encoder) if already streaming!)")
-	fmt.Println("  3. Check Automatic File Splitting (Split by Time: 5 min — or let the daemon split automatically)")
+
+	if !obsConfiguredLive {
+		fmt.Println("\nOBS Studio is not reachable right now. Once OBS is open, run:")
+		fmt.Println("  stream-cab-daemon.exe configure-obs")
+		fmt.Println("\n(Or configure manually: Settings → Output → Advanced → Recording Format: .mkv + Automatic File Splitting by Time)")
+	}
 	fmt.Println("\nDaemon setup complete!")
 	return nil
 }
