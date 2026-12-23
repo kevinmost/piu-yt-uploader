@@ -46,7 +46,7 @@ const MIN_CLIP_MS = 5_000;
 const NUDGE_MS = 5_000;
 const DEFAULT_SELECTION_MS = 5 * 60_000;
 const YOUTUBE_UNVERIFIED_LIMIT_SEC = 895; // 14:55
-const MAX_CANVAS_CSS_WIDTH = 8192;
+const FILMSTRIP_TILE_W = 78;
 const WAVEFORM_HEIGHT_PX = 48;
 const TICK_INTERVALS_MS = [
   30_000,
@@ -142,12 +142,7 @@ function findChunkMatch(
   };
 }
 
-/**
- * Returns crisp CSS background-slicing styles for a 16:9 viewport displaying
- * the 5-second sprite tile matching wall-clock timestamp `tsMs`.
- */
-export function spriteStyle(tsMs: number, chunks: DVRChunkItem[]): CSSProperties | null {
-  const parsed = parseChunks(chunks);
+function spriteStyleFromParsed(tsMs: number, parsed: ParsedChunk[]): CSSProperties | null {
   const match = findChunkMatch(tsMs, parsed);
   if (!match) return null;
 
@@ -174,6 +169,14 @@ export function spriteStyle(tsMs: number, chunks: DVRChunkItem[]): CSSProperties
     backgroundPosition: `${posX}% ${posY}%`,
     backgroundRepeat: "no-repeat",
   };
+}
+
+/**
+ * Returns crisp CSS background-slicing styles for a 16:9 viewport displaying
+ * the 5-second sprite tile matching wall-clock timestamp `tsMs`.
+ */
+export function spriteStyle(tsMs: number, chunks: DVRChunkItem[]): CSSProperties | null {
+  return spriteStyleFromParsed(tsMs, parseChunks(chunks));
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -217,6 +220,7 @@ export function DvrTimeline({
   const [validationError, setValidationError] = useState("");
   const [zoom, setZoom] = useState(1);
   const [viewportWidth, setViewportWidth] = useState(720);
+  const [scrollLeft, setScrollLeft] = useState(0);
 
   const maxZoom = useMemo(
     () => (spanMs > 0 ? clamp(Math.ceil(spanMs / (5 * 60_000)), 1, 48) : 1),
@@ -224,6 +228,8 @@ export function DvrTimeline({
   );
   const clampedZoom = clamp(zoom, 1, maxZoom);
   const innerTrackWidthPx = Math.max(viewportWidth, Math.round(viewportWidth * clampedZoom));
+  const maxScrollLeft = Math.max(0, innerTrackWidthPx - viewportWidth);
+  const effectiveScrollLeft = clamp(scrollLeft, 0, maxScrollLeft);
 
   const initializedCabRef = useRef<string>("");
   const prevMaxEndMsRef = useRef<number>(0);
@@ -255,8 +261,9 @@ export function DvrTimeline({
     if (totalW <= viewW) return;
     const ratio = clamp((targetMs - minStartMs) / spanMs, 0, 1);
     const targetX = ratio * totalW;
-    const nextLeft = align === "end" ? targetX - viewW + 24 : targetX - viewW / 2;
-    el.scrollTo({ left: clamp(nextLeft, 0, totalW - viewW), behavior: "smooth" });
+    const nextLeft = clamp(align === "end" ? targetX - viewW + 24 : targetX - viewW / 2, 0, totalW - viewW);
+    el.scrollTo({ left: nextLeft, behavior: "smooth" });
+    setScrollLeft(Math.round(nextLeft));
   };
 
   // Initialize selection to the last 5 minutes when opening a cab (or when first chunks arrive),
@@ -270,6 +277,7 @@ export function DvrTimeline({
       setStartMs(0);
       setEndMs(0);
       setZoom(1);
+      setScrollLeft(0);
       return;
     }
 
@@ -282,6 +290,7 @@ export function DvrTimeline({
       setStartMs(nextStart);
       setEndMs(nextEnd);
       setZoom(1);
+      setScrollLeft(0);
       setPinnedPreview("end");
       setCustomTitle("");
       setValidationError("");
@@ -348,12 +357,12 @@ export function DvrTimeline({
     };
   }, [parsedChunks]);
 
-  // Draw mirrored YouTube-style audio waveform onto the canvas spanning the zoomed track.
+  // Draw mirrored YouTube-style audio waveform onto a viewport-sized canvas (zero stretching at any zoom).
   useEffect(() => {
     const canvas = waveformCanvasRef.current;
     if (!canvas || parsedChunks.length === 0 || spanMs <= 0) return;
 
-    const cssWidth = Math.max(1, Math.min(innerTrackWidthPx, MAX_CANVAS_CSS_WIDTH));
+    const cssWidth = Math.max(1, viewportWidth);
     const cssHeight = WAVEFORM_HEIGHT_PX;
     const dpr = Math.min(typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1, 2);
 
@@ -370,26 +379,31 @@ export function DvrTimeline({
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, cssWidth, cssHeight);
 
+    const visStartMs = minStartMs + (effectiveScrollLeft / innerTrackWidthPx) * spanMs;
+    const visEndMs = minStartMs + ((effectiveScrollLeft + cssWidth) / innerTrackWidthPx) * spanMs;
+    const visSpanMs = Math.max(1, visEndMs - visStartMs);
+
     const midY = cssHeight / 2;
     const maxAmp = midY - 3;
 
-    // Subtle baseline across covered chunk segments (gaps remain dark/transparent).
+    // Subtle baseline across covered chunk segments intersecting the visible window.
     ctx.fillStyle = "rgba(148, 163, 184, 0.22)";
     for (const item of parsedChunks) {
-      const x0 = ((item.startMs - minStartMs) / spanMs) * cssWidth;
-      const x1 = ((item.endMs - minStartMs) / spanMs) * cssWidth;
+      if (item.endMs < visStartMs || item.startMs > visEndMs) continue;
+      const x0 = ((item.startMs - visStartMs) / visSpanMs) * cssWidth;
+      const x1 = ((item.endMs - visStartMs) / visSpanMs) * cssWidth;
       ctx.fillRect(x0, midY - 0.5, Math.max(1, x1 - x0), 1);
     }
 
     if (!waveformData.hasAny) return;
 
-    const stride = cssWidth > 3200 ? 3 : 2;
-    const barW = stride === 3 ? 2 : 1;
+    const stride = 2;
+    const barW = 1;
     let chunkCursor = 0;
 
     for (let x = 0; x < cssWidth; x += stride) {
-      const t0 = minStartMs + (x / cssWidth) * spanMs;
-      const t1 = minStartMs + ((x + stride) / cssWidth) * spanMs;
+      const t0 = visStartMs + (x / cssWidth) * visSpanMs;
+      const t1 = visStartMs + ((x + stride) / cssWidth) * visSpanMs;
 
       while (chunkCursor < waveformData.chunks.length && waveformData.chunks[chunkCursor].endMs < t0) {
         chunkCursor += 1;
@@ -415,34 +429,59 @@ export function DvrTimeline({
       const amp = Math.max(1, (peak / waveformData.normCeiling) * maxAmp);
       ctx.fillRect(x, midY - amp, barW, amp * 2);
     }
-  }, [effectiveEndMs, effectiveStartMs, innerTrackWidthPx, minStartMs, parsedChunks, spanMs, waveformData]);
+  }, [
+    effectiveEndMs,
+    effectiveScrollLeft,
+    effectiveStartMs,
+    innerTrackWidthPx,
+    minStartMs,
+    parsedChunks,
+    spanMs,
+    viewportWidth,
+    waveformData,
+  ]);
 
-  // Pre-slice inline thumbnail filmstrip tiles using existing 5s R2 sprite sheets.
+  // Virtualize fixed ~78px 16:9 filmstrip tiles across the visible viewport so zooming reveals
+  // more distinct 5-second frames instead of stretching existing tiles.
   const filmstripTiles = useMemo(() => {
     if (parsedChunks.length === 0 || spanMs <= 0) return [];
-    const tileCount = clamp(Math.ceil(innerTrackWidthPx / 78), 6, 160);
-    const tiles: { key: number; style: CSSProperties | undefined }[] = [];
-    for (let i = 0; i < tileCount; i += 1) {
-      const ts = minStartMs + ((i + 0.5) / tileCount) * spanMs;
-      tiles.push({ key: i, style: spriteStyle(ts, chunks) || undefined });
+    const totalTiles = Math.max(1, Math.ceil(innerTrackWidthPx / FILMSTRIP_TILE_W));
+    const tileW = innerTrackWidthPx / totalTiles;
+    const firstIdx = Math.max(0, Math.floor(effectiveScrollLeft / tileW) - 2);
+    const lastIdx = Math.min(
+      totalTiles - 1,
+      Math.ceil((effectiveScrollLeft + viewportWidth) / tileW) + 2,
+    );
+    const tiles: { idx: number; leftPx: number; widthPx: number; style: CSSProperties | undefined }[] = [];
+    for (let i = firstIdx; i <= lastIdx; i += 1) {
+      const ts = minStartMs + ((i + 0.5) / totalTiles) * spanMs;
+      tiles.push({
+        idx: i,
+        leftPx: i * tileW,
+        widthPx: tileW,
+        style: spriteStyleFromParsed(ts, parsedChunks) || undefined,
+      });
     }
     return tiles;
-  }, [chunks, innerTrackWidthPx, minStartMs, parsedChunks.length, spanMs]);
+  }, [effectiveScrollLeft, innerTrackWidthPx, minStartMs, parsedChunks, spanMs, viewportWidth]);
 
-  // Adaptive ruler ticks along the top edge of the inner zoomed track.
+  // Adaptive ruler ticks along the top edge of the inner zoomed track, virtualized to the viewport.
   const rulerTicks = useMemo(() => {
     if (parsedChunks.length === 0 || spanMs <= 0) return [];
     const interval = pickTickIntervalMs(spanMs, innerTrackWidthPx);
     const first = Math.ceil(minStartMs / interval) * interval;
+    const minPx = effectiveScrollLeft - 120;
+    const maxPx = effectiveScrollLeft + viewportWidth + 120;
     const ticks: { ts: number; pct: number }[] = [];
     for (let ts = first; ts <= maxEndMs; ts += interval) {
       const pct = ((ts - minStartMs) / spanMs) * 100;
-      if (pct >= 0 && pct <= 100) {
+      const px = (pct / 100) * innerTrackWidthPx;
+      if (px >= minPx && px <= maxPx && pct >= 0 && pct <= 100) {
         ticks.push({ ts, pct });
       }
     }
     return ticks;
-  }, [innerTrackWidthPx, maxEndMs, minStartMs, parsedChunks.length, spanMs]);
+  }, [effectiveScrollLeft, innerTrackWidthPx, maxEndMs, minStartMs, parsedChunks.length, spanMs, viewportWidth]);
 
   const setZoomAnchored = (nextZoomRaw: number, anchorTsOverride?: number) => {
     const nextZoom = clamp(Math.round(nextZoomRaw * 4) / 4, 1, maxZoom);
@@ -464,11 +503,13 @@ export function DvrTimeline({
       if (!node) return;
       if (nextZoom <= 1) {
         node.scrollLeft = 0;
+        setScrollLeft(0);
         return;
       }
       const nextScrollW = node.scrollWidth;
-      const nextLeft = prevRatio * nextScrollW - prevViewportOffset;
-      node.scrollLeft = clamp(nextLeft, 0, Math.max(0, nextScrollW - node.clientWidth));
+      const nextLeft = clamp(prevRatio * nextScrollW - prevViewportOffset, 0, Math.max(0, nextScrollW - node.clientWidth));
+      node.scrollLeft = nextLeft;
+      setScrollLeft(Math.round(nextLeft));
     });
   };
 
@@ -934,6 +975,7 @@ export function DvrTimeline({
               {/* Scrollable timeline viewport */}
               <div
                 ref={scrollRef}
+                onScroll={(e) => setScrollLeft(Math.round(e.currentTarget.scrollLeft))}
                 onWheel={handleViewportWheel}
                 className={`min-w-0 flex-1 overflow-x-auto overflow-y-hidden ${clampedZoom > 1 ? "touch-pan-x" : ""}`}
               >
@@ -971,23 +1013,30 @@ export function DvrTimeline({
                     }}
                     className={`relative cursor-crosshair select-none ${clampedZoom > 1 ? "touch-pan-x" : "touch-none"}`}
                   >
-                    {/* Lane 1: Audio waveform */}
+                    {/* Lane 1: Audio waveform (viewport-virtualized canvas) */}
                     <div className="relative h-12 w-full overflow-hidden border-b border-border/60 bg-bg">
                       <canvas
                         ref={waveformCanvasRef}
                         aria-hidden="true"
-                        className="pointer-events-none block h-full w-full"
+                        className="pointer-events-none absolute top-0 block"
+                        style={{
+                          left: `${effectiveScrollLeft}px`,
+                          width: `${viewportWidth}px`,
+                          height: `${WAVEFORM_HEIGHT_PX}px`,
+                        }}
                       />
                     </div>
 
-                    {/* Lane 2: Inline thumbnail filmstrip */}
-                    <div className="pointer-events-none relative flex h-11 w-full overflow-hidden bg-black">
+                    {/* Lane 2: Inline thumbnail filmstrip (viewport-virtualized 16:9 tiles) */}
+                    <div className="pointer-events-none relative h-11 w-full overflow-hidden bg-black">
                       {filmstripTiles.map((tile) => (
                         <div
-                          key={tile.key}
-                          className="h-full min-w-0 flex-1 overflow-hidden border-r border-black/40 bg-black last:border-r-0"
-                          style={tile.style}
-                        />
+                          key={tile.idx}
+                          className="absolute inset-y-0 overflow-hidden border-r border-black/40 bg-black"
+                          style={{ left: `${tile.leftPx}px`, width: `${tile.widthPx}px` }}
+                        >
+                          <div className="h-full w-full" style={tile.style} />
+                        </div>
                       ))}
                     </div>
 
