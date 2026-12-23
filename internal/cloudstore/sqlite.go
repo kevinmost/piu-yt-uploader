@@ -163,6 +163,7 @@ CREATE TABLE IF NOT EXISTS commands (
 	type TEXT NOT NULL,
 	requested_by TEXT NOT NULL DEFAULT '',
 	status TEXT NOT NULL,
+	status_detail TEXT NOT NULL DEFAULT '',
 	result_replay_id TEXT NOT NULL DEFAULT '',
 	error_message TEXT NOT NULL DEFAULT '',
 	created_at INTEGER NOT NULL,
@@ -174,12 +175,13 @@ CREATE INDEX IF NOT EXISTS idx_commands_cab_status ON commands(cab_id, status, c
 	if _, err := s.db.Exec(schema); err != nil {
 		return err
 	}
-	// Backfill arcade_slug on pre-existing local SQLite databases.
+	// Backfill columns on pre-existing local SQLite databases.
 	for _, stmt := range []string{
 		`ALTER TABLE cabs ADD COLUMN arcade_slug TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE replays ADD COLUMN arcade_slug TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE jobs ADD COLUMN arcade_slug TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE commands ADD COLUMN arcade_slug TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE commands ADD COLUMN status_detail TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
 			return err
@@ -887,29 +889,29 @@ FROM jobs WHERE cab_id = ? AND status = ? ORDER BY created_at ASC LIMIT ?`, cabI
 func (s *SQLiteStore) CreateCommand(ctx context.Context, cmd Command) error {
 	now := time.Now().UTC().Unix()
 	_, err := s.db.ExecContext(ctx, `
-INSERT INTO commands (id, arcade_slug, cab_id, type, requested_by, status, result_replay_id, error_message, created_at, updated_at, expires_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		cmd.ID, cmd.ArcadeSlug, cmd.CabID, cmd.Type, cmd.RequestedBy, string(cmd.Status), cmd.ResultReplayID, cmd.ErrorMessage,
+INSERT INTO commands (id, arcade_slug, cab_id, type, requested_by, status, status_detail, result_replay_id, error_message, created_at, updated_at, expires_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		cmd.ID, cmd.ArcadeSlug, cmd.CabID, cmd.Type, cmd.RequestedBy, string(cmd.Status), cmd.StatusDetail, cmd.ResultReplayID, cmd.ErrorMessage,
 		now, now, cmd.ExpiresAt.UTC().Unix())
 	return err
 }
 
 func (s *SQLiteStore) GetCommand(ctx context.Context, cmdID string) (Command, error) {
 	return scanSQLiteCommand(s.db.QueryRowContext(ctx, `
-SELECT id, arcade_slug, cab_id, type, requested_by, status, result_replay_id, error_message, created_at, updated_at, expires_at
+SELECT id, arcade_slug, cab_id, type, requested_by, status, status_detail, result_replay_id, error_message, created_at, updated_at, expires_at
 FROM commands WHERE id = ?`, cmdID))
 }
 
 func (s *SQLiteStore) UpdateCommand(ctx context.Context, cmd Command) error {
 	_, err := s.db.ExecContext(ctx, `
-UPDATE commands SET arcade_slug=?, status=?, result_replay_id=?, error_message=?, updated_at=? WHERE id=?`,
-		cmd.ArcadeSlug, string(cmd.Status), cmd.ResultReplayID, cmd.ErrorMessage, time.Now().UTC().Unix(), cmd.ID)
+UPDATE commands SET arcade_slug=?, status=?, status_detail=?, result_replay_id=?, error_message=?, updated_at=? WHERE id=?`,
+		cmd.ArcadeSlug, string(cmd.Status), cmd.StatusDetail, cmd.ResultReplayID, cmd.ErrorMessage, time.Now().UTC().Unix(), cmd.ID)
 	return err
 }
 
 func (s *SQLiteStore) ListPendingCommandsByCab(ctx context.Context, cabID string, now time.Time) ([]Command, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, arcade_slug, cab_id, type, requested_by, status, result_replay_id, error_message, created_at, updated_at, expires_at
+SELECT id, arcade_slug, cab_id, type, requested_by, status, status_detail, result_replay_id, error_message, created_at, updated_at, expires_at
 FROM commands WHERE cab_id = ? AND status = ? ORDER BY created_at ASC LIMIT 10`, cabID, string(CommandPending))
 	if err != nil {
 		return nil, err
@@ -924,6 +926,7 @@ FROM commands WHERE cab_id = ? AND status = ? ORDER BY created_at ASC LIMIT 10`,
 		if !cmd.ExpiresAt.IsZero() && now.After(cmd.ExpiresAt) {
 			cmd.Status = CommandFailed
 			cmd.ErrorMessage = "Timed out waiting for cab daemon"
+			cmd.StatusDetail = cmd.ErrorMessage
 			_ = s.UpdateCommand(ctx, cmd)
 			continue
 		}
@@ -1010,7 +1013,7 @@ func scanSQLiteCommand(sc rowScanner) (Command, error) {
 	var c Command
 	var status string
 	var created, updated, expires int64
-	err := sc.Scan(&c.ID, &c.ArcadeSlug, &c.CabID, &c.Type, &c.RequestedBy, &status, &c.ResultReplayID, &c.ErrorMessage,
+	err := sc.Scan(&c.ID, &c.ArcadeSlug, &c.CabID, &c.Type, &c.RequestedBy, &status, &c.StatusDetail, &c.ResultReplayID, &c.ErrorMessage,
 		&created, &updated, &expires)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Command{}, ErrNotFound

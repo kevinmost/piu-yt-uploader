@@ -251,12 +251,24 @@ type completeReplayRequest struct {
 }
 
 func (d *Daemon) syncSingleReplay(ctx context.Context, r media.Replay) error {
+	return d.syncSingleReplayWithProgress(ctx, r, nil)
+}
+
+func (d *Daemon) syncSingleReplayWithProgress(ctx context.Context, r media.Replay, onProgress func(string)) error {
+	emit := func(msg string) {
+		if onProgress != nil {
+			onProgress(msg)
+		}
+	}
+
 	var thumbPath, timelapsePath string
+	emit("Generating thumbnail…")
 	if p, err := d.library.EnsureThumbnail(ctx, r); err == nil {
 		thumbPath = p
 	} else {
 		d.logger.Warn("Thumbnail generation failed; syncing replay without thumbnail", "replay_id", r.ID, "file", r.Filename, "err", err)
 	}
+	emit("Generating 5-min time-lapse preview…")
 	if p, err := d.library.EnsureTimelapse(ctx, r); err == nil {
 		timelapsePath = p
 	} else {
@@ -271,6 +283,7 @@ func (d *Daemon) syncSingleReplay(ctx context.Context, r media.Replay) error {
 		RecordedAt:  r.RecordedAt,
 	}
 
+	emit("Uploading preview to cloud…")
 	presign, fallback, err := d.requestReplayPresign(ctx, r.ID, thumbPath != "", timelapsePath != "")
 	if err != nil {
 		return err
@@ -596,10 +609,11 @@ func (d *Daemon) dispatchCommand(ctx context.Context, cmd cloudstore.Command) {
 }
 
 func (d *Daemon) executeCommand(ctx context.Context, cmd cloudstore.Command) {
-	_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandRunning, "", "")
+	_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandRunning, "Triggering OBS SaveReplayBuffer…", "", "")
 	if cmd.Type != "save_replay" {
 		d.logger.Warn("Unsupported command type received", "cmd_id", cmd.ID, "type", cmd.Type, "requested_by", cmd.RequestedBy)
-		_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandFailed, "", "Unsupported command type: "+cmd.Type)
+		errMsg := "Unsupported command type: " + cmd.Type
+		_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandFailed, errMsg, "", errMsg)
 		return
 	}
 
@@ -607,9 +621,12 @@ func (d *Daemon) executeCommand(ctx context.Context, cmd cloudstore.Command) {
 	savedPath, err := d.obs.SaveReplayBuffer(ctx)
 	if err != nil {
 		d.logger.Warn("save_replay command failed", "cmd_id", cmd.ID, "err", err)
-		_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandFailed, "", err.Error())
+		_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandFailed, err.Error(), "", err.Error())
 		return
 	}
+
+	savedBase := filepath.Base(savedPath)
+	_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandRunning, fmt.Sprintf("OBS saved %s — scanning replay folder…", savedBase), "", "")
 
 	// Ensure directory is known, settle file flush, and sync the newly saved replay immediately.
 	if dir := filepath.Dir(savedPath); dir != "" && dir != "." {
@@ -617,7 +634,10 @@ func (d *Daemon) executeCommand(ctx context.Context, cmd cloudstore.Command) {
 	}
 	time.Sleep(400 * time.Millisecond)
 
-	var matchedID string
+	var (
+		matchedID string
+		syncErr   error
+	)
 	replays, listErr := d.library.List(ctx)
 	if listErr != nil {
 		d.logger.Warn("Failed to scan replay directory after save_replay", "cmd_id", cmd.ID, "saved_path", savedPath, "err", listErr)
@@ -625,7 +645,10 @@ func (d *Daemon) executeCommand(ctx context.Context, cmd cloudstore.Command) {
 		for _, r := range replays {
 			if strings.EqualFold(filepath.Clean(r.Path), filepath.Clean(savedPath)) {
 				matchedID = r.ID
-				if syncErr := d.syncSingleReplay(ctx, r); syncErr != nil {
+				syncErr = d.syncSingleReplayWithProgress(ctx, r, func(detail string) {
+					_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandRunning, detail, "", "")
+				})
+				if syncErr != nil {
 					d.logger.Warn("Failed to sync newly saved replay immediately", "cmd_id", cmd.ID, "replay_id", r.ID, "file", r.Filename, "err", syncErr)
 				} else {
 					d.mu.Lock()
@@ -640,13 +663,23 @@ func (d *Daemon) executeCommand(ctx context.Context, cmd cloudstore.Command) {
 		}
 	}
 
+	var doneDetail string
+	switch {
+	case matchedID != "" && syncErr == nil:
+		doneDetail = fmt.Sprintf("Replay saved & synced (%s).", savedBase)
+	case matchedID != "" && syncErr != nil:
+		doneDetail = fmt.Sprintf("OBS saved %s, but preview upload failed (will retry): %v", savedBase, syncErr)
+	default:
+		doneDetail = fmt.Sprintf("OBS saved %s — waiting for background scan.", savedBase)
+	}
 	d.logger.Info("save_replay command completed", "cmd_id", cmd.ID, "replay_id", matchedID, "saved_path", savedPath)
-	_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandDone, matchedID, "")
+	_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandDone, doneDetail, matchedID, "")
 }
 
-func (d *Daemon) reportCommand(ctx context.Context, cmdID string, status cloudstore.CommandStatus, replayID, errMsg string) error {
+func (d *Daemon) reportCommand(ctx context.Context, cmdID string, status cloudstore.CommandStatus, statusDetail, replayID, errMsg string) error {
 	payload, err := json.Marshal(map[string]any{
 		"status":           status,
+		"status_detail":    statusDetail,
 		"result_replay_id": replayID,
 		"error_message":    errMsg,
 	})

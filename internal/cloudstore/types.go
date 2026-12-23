@@ -220,6 +220,7 @@ type Command struct {
 	Type           string        `json:"type" firestore:"type"` // "save_replay"
 	RequestedBy    string        `json:"requested_by" firestore:"requested_by"`
 	Status         CommandStatus `json:"status" firestore:"status"`
+	StatusDetail   string        `json:"status_detail,omitempty" firestore:"status_detail"`
 	ResultReplayID string        `json:"result_replay_id,omitempty" firestore:"result_replay_id"`
 	ErrorMessage   string        `json:"error_message,omitempty" firestore:"error_message"`
 	CreatedAt      time.Time     `json:"created_at" firestore:"created_at"`

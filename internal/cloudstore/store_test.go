@@ -279,12 +279,21 @@ func TestSQLiteCabsAndJobsByArcade(t *testing.T) {
 	}
 
 	if err := st.CreateCommand(ctx, Command{
-		ID: "cmd-1", ArcadeSlug: "arcade-a", CabID: "cab-1", Type: "save_replay", Status: CommandPending, ExpiresAt: time.Now().UTC().Add(time.Minute),
+		ID: "cmd-1", ArcadeSlug: "arcade-a", CabID: "cab-1", Type: "save_replay", Status: CommandPending, StatusDetail: "Queued — waiting for cab daemon…", ExpiresAt: time.Now().UTC().Add(time.Minute),
 	}); err != nil {
 		t.Fatalf("CreateCommand: %v", err)
 	}
 	cmd, err := st.GetCommand(ctx, "cmd-1")
-	if err != nil || cmd.ArcadeSlug != "arcade-a" {
-		t.Fatalf("GetCommand = (%+v, %v), want arcade_slug=arcade-a", cmd, err)
+	if err != nil || cmd.ArcadeSlug != "arcade-a" || cmd.StatusDetail != "Queued — waiting for cab daemon…" {
+		t.Fatalf("GetCommand = (%+v, %v), want arcade_slug=arcade-a and status_detail", cmd, err)
+	}
+	cmd.Status = CommandRunning
+	cmd.StatusDetail = "Generating 5-min time-lapse preview…"
+	if err := st.UpdateCommand(ctx, cmd); err != nil {
+		t.Fatalf("UpdateCommand: %v", err)
+	}
+	cmd, err = st.GetCommand(ctx, "cmd-1")
+	if err != nil || cmd.Status != CommandRunning || cmd.StatusDetail != "Generating 5-min time-lapse preview…" {
+		t.Fatalf("GetCommand after update = (%+v, %v), want running with updated status_detail", cmd, err)
 	}
 }

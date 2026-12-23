@@ -121,6 +121,7 @@ type fsCommandDoc struct {
 	Type           string    `firestore:"type"`
 	RequestedBy    string    `firestore:"requested_by"`
 	Status         string    `firestore:"status"`
+	StatusDetail   string    `firestore:"status_detail"`
 	ResultReplayID string    `firestore:"result_replay_id"`
 	ErrorMessage   string    `firestore:"error_message"`
 	CreatedAt      time.Time `firestore:"created_at"`
@@ -1004,6 +1005,7 @@ func (s *FirestoreStore) ListPendingCommandsByCab(ctx context.Context, cabID str
 		if !cmd.ExpiresAt.IsZero() && now.After(cmd.ExpiresAt) {
 			cmd.Status = CommandFailed
 			cmd.ErrorMessage = "Timed out waiting for cab daemon"
+			cmd.StatusDetail = cmd.ErrorMessage
 			_ = s.UpdateCommand(ctx, cmd)
 			continue
 		}
@@ -1073,6 +1075,7 @@ func toFSCommand(c Command) fsCommandDoc {
 		Type:           c.Type,
 		RequestedBy:    c.RequestedBy,
 		Status:         string(c.Status),
+		StatusDetail:   c.StatusDetail,
 		ResultReplayID: c.ResultReplayID,
 		ErrorMessage:   c.ErrorMessage,
 		CreatedAt:      c.CreatedAt.UTC(),
@@ -1089,6 +1092,7 @@ func fromFSCommand(d fsCommandDoc) Command {
 		Type:           d.Type,
 		RequestedBy:    d.RequestedBy,
 		Status:         CommandStatus(d.Status),
+		StatusDetail:   d.StatusDetail,
 		ResultReplayID: d.ResultReplayID,
 		ErrorMessage:   d.ErrorMessage,
 		CreatedAt:      d.CreatedAt.UTC(),

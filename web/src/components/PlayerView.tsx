@@ -22,8 +22,8 @@ export interface PlayerViewProps {
   onAlert: (msg: string) => void;
 }
 
-const TRIGGER_POLL_INTERVAL_MS = 1200;
-const TRIGGER_TIMEOUT_MS = 45_000;
+const TRIGGER_POLL_INTERVAL_MS = 750;
+const TRIGGER_TIMEOUT_MS = 90_000;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
@@ -275,17 +275,25 @@ export function PlayerView({
   const [replays, setReplays] = useState<ReplayItem[]>([]);
   const [loadingReplays, setLoadingReplays] = useState(false);
   const [triggerBusy, setTriggerBusy] = useState(false);
+  const [triggerStatus, setTriggerStatus] = useState<{
+    kind: "pending" | "ok";
+    message: string;
+  } | null>(null);
   const [uploadingIDs, setUploadingIDs] = useState<Set<string>>(() => new Set());
   const [retryingIDs, setRetryingIDs] = useState<Set<string>>(() => new Set());
 
   const mountedRef = useRef(true);
   const replayReqSeqRef = useRef(0);
   const uploadsSectionRef = useRef<HTMLElement | null>(null);
+  const triggerResetTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (triggerResetTimerRef.current !== null) {
+        window.clearTimeout(triggerResetTimerRef.current);
+      }
     };
   }, []);
 
@@ -347,40 +355,95 @@ export function PlayerView({
   }, [selectedCab?.id, loadReplays]);
 
   const handleCabChange = (cabID: string) => {
+    if (triggerResetTimerRef.current !== null) {
+      window.clearTimeout(triggerResetTimerRef.current);
+      triggerResetTimerRef.current = null;
+    }
+    setTriggerStatus(null);
     setSelectedCabID(cabID);
     writeStoredCabID(slug, cabID);
   };
 
   const handleTriggerSave = async () => {
     if (!selectedCab || triggerBusy) return;
+    if (triggerResetTimerRef.current !== null) {
+      window.clearTimeout(triggerResetTimerRef.current);
+      triggerResetTimerRef.current = null;
+    }
     onAlert("");
     setTriggerBusy(true);
+    setTriggerStatus({ kind: "pending", message: "Sending save command…" });
     try {
       const { command } = await api.triggerSave(selectedCab.id);
-      if (!command?.id) return;
+      if (!command?.id) {
+        setTriggerStatus(null);
+        return;
+      }
+
+      if (mountedRef.current) {
+        setTriggerStatus({
+          kind: "pending",
+          message: command.status_detail || "Queued — waiting for cab daemon…",
+        });
+      }
 
       const deadline = Date.now() + TRIGGER_TIMEOUT_MS;
       let finished = false;
+      let transientErrors = 0;
       while (mountedRef.current && Date.now() < deadline) {
         await sleep(TRIGGER_POLL_INTERVAL_MS);
         if (!mountedRef.current) return;
-        const { command: updated } = await api.getCommand(command.id);
+        let updated;
+        try {
+          const res = await api.getCommand(command.id);
+          updated = res.command;
+          transientErrors = 0;
+        } catch (pollErr) {
+          const isClientError =
+            pollErr instanceof APIError && pollErr.status >= 400 && pollErr.status < 500;
+          if (!isClientError && transientErrors < 2) {
+            transientErrors += 1;
+            continue;
+          }
+          throw pollErr;
+        }
+        if (updated.status === "pending" || updated.status === "running") {
+          setTriggerStatus({
+            kind: "pending",
+            message:
+              updated.status_detail ||
+              (updated.status === "running"
+                ? "Cab daemon is saving replay…"
+                : "Queued — waiting for cab daemon…"),
+          });
+          continue;
+        }
         if (updated.status === "done") {
           finished = true;
+          setTriggerStatus({
+            kind: "ok",
+            message: updated.status_detail || "Replay saved & synced!",
+          });
+          triggerResetTimerRef.current = window.setTimeout(() => {
+            if (mountedRef.current) setTriggerStatus(null);
+          }, 8000);
           await loadReplays(selectedCab.id);
           break;
         }
         if (updated.status === "failed") {
           finished = true;
+          setTriggerStatus(null);
           onAlert(updated.error_message || "Cab failed to save replay.");
           break;
         }
       }
       if (!finished && mountedRef.current) {
+        setTriggerStatus(null);
         onAlert("Timed out waiting for cab to save the replay.");
       }
     } catch (err) {
       if (mountedRef.current) {
+        setTriggerStatus(null);
         onAlert(err instanceof Error ? err.message : "Could not trigger replay save.");
       }
     } finally {
@@ -507,7 +570,7 @@ export function PlayerView({
 
       {/* Gated remote trigger */}
       {selectedCab.can_trigger ? (
-        <div>
+        <div className="space-y-2.5">
           <button
             type="button"
             disabled={!canTriggerNow}
@@ -523,12 +586,27 @@ export function PlayerView({
               }`}
             >
               {triggerBusy
-                ? "Waiting for OBS + 5-min time-lapse generation"
+                ? triggerStatus?.message || "Waiting for OBS + 5-min time-lapse generation"
                 : canTriggerNow
                   ? `Triggers OBS Replay Buffer on ${selectedCab.name}`
                   : "Waiting for cab daemon & OBS Replay Buffer"}
             </span>
           </button>
+          {triggerStatus ? (
+            <div
+              role="status"
+              className={`flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs ${
+                triggerStatus.kind === "ok"
+                  ? "border-ok/35 bg-ok/10 text-emerald-200"
+                  : "border-accent/35 bg-accent/10 text-indigo-200"
+              }`}
+            >
+              {triggerStatus.kind === "pending" ? (
+                <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-indigo-400" aria-hidden="true" />
+              ) : null}
+              <span>{triggerStatus.kind === "ok" ? `✓ ${triggerStatus.message}` : triggerStatus.message}</span>
+            </div>
+          ) : null}
         </div>
       ) : null}
 

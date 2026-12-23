@@ -598,3 +598,67 @@ func TestSyncSingleReplayPresignAuthOrServerError(t *testing.T) {
 		})
 	}
 }
+
+func TestSyncSingleReplayWithProgressAndReportCommand(t *testing.T) {
+	replay, lib, _, _ := newTestReplayAndLib(t, true, true)
+
+	var (
+		mu      sync.Mutex
+		details []string
+		cmdBody map[string]any
+	)
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/daemon/v1/replays/" + replay.ID + "/presign":
+			_ = json.NewEncoder(w).Encode(map[string]any{"direct_upload": false})
+		case "/daemon/v1/replays/" + replay.ID:
+			w.WriteHeader(http.StatusOK)
+		case "/daemon/v1/commands/cmd-1/result":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			cmdBody = body
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer apiSrv.Close()
+
+	d := New(Config{
+		ServerURL:  apiSrv.URL,
+		CabToken:   "cab-secret",
+		HTTPClient: apiSrv.Client(),
+	}, fakeOBS{}, lib, nil, nil)
+
+	if err := d.syncSingleReplayWithProgress(context.Background(), replay, func(msg string) {
+		mu.Lock()
+		details = append(details, msg)
+		mu.Unlock()
+	}); err != nil {
+		t.Fatalf("syncSingleReplayWithProgress: %v", err)
+	}
+	wantStages := []string{
+		"Generating thumbnail…",
+		"Generating 5-min time-lapse preview…",
+		"Uploading preview to cloud…",
+	}
+	if len(details) != len(wantStages) {
+		t.Fatalf("progress stages = %v, want %v", details, wantStages)
+	}
+	for i, want := range wantStages {
+		if details[i] != want {
+			t.Fatalf("stage %d = %q, want %q", i, details[i], want)
+		}
+	}
+
+	if err := d.reportCommand(context.Background(), "cmd-1", cloudstore.CommandRunning, "Triggering OBS SaveReplayBuffer…", "", ""); err != nil {
+		t.Fatalf("reportCommand: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if cmdBody["status"] != "running" || cmdBody["status_detail"] != "Triggering OBS SaveReplayBuffer…" {
+		t.Fatalf("reportCommand payload = %+v, want status=running and status_detail", cmdBody)
+	}
+}

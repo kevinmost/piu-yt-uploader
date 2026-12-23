@@ -1,5 +1,5 @@
 import { type ChangeEvent, type DragEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ArcadeAPI } from "../lib/api";
+import { APIError, type ArcadeAPI } from "../lib/api";
 import { copyToClipboard, formatSeenAgo, trimTrailingSlash } from "../lib/hub";
 import { ensureTimezoneOption, getSortedTimezones } from "../lib/timezones";
 import type { AdminArcadeSettings, AdminCabSummary, AdminUserSummary } from "../types";
@@ -15,11 +15,17 @@ export interface AdminViewProps {
   onCabsChanged?: () => void;
 }
 
+type CabUserRole = "admin" | "triggerer" | "uploader";
+
+interface CabUserRow {
+  id: string;
+  email: string;
+  role: CabUserRole;
+}
+
 interface CabDraft {
   name: string;
-  allowedText: string;
-  triggerText: string;
-  adminText: string;
+  users: CabUserRow[];
   dirty: boolean;
 }
 
@@ -43,8 +49,19 @@ interface StatusMessage {
 }
 
 const ADMIN_POLL_INTERVAL_MS = 5000;
-const TEST_POLL_INTERVAL_MS = 1500;
-const TEST_TIMEOUT_MS = 65_000;
+const TEST_POLL_INTERVAL_MS = 750;
+const TEST_TIMEOUT_MS = 90_000;
+
+const ROLE_RANK: Record<CabUserRole, number> = {
+  admin: 0,
+  triggerer: 1,
+  uploader: 2,
+};
+
+let nextCabUserRowSeq = 1;
+function makeCabUserRow(email = "", role: CabUserRole = "uploader"): CabUserRow {
+  return { id: `row-${nextCabUserRowSeq++}`, email, role };
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
@@ -64,12 +81,60 @@ function parseEmailLines(raw: string): string[] {
   return out;
 }
 
+function allowlistsToRows(cab: {
+  allowed_emails?: string[];
+  trigger_emails?: string[];
+  admin_emails?: string[];
+}): CabUserRow[] {
+  const byEmail = new Map<string, CabUserRow>();
+  const add = (list: string[] | undefined, role: CabUserRole) => {
+    for (const raw of list || []) {
+      const email = raw.trim().toLowerCase();
+      if (!email) continue;
+      const existing = byEmail.get(email);
+      if (!existing || ROLE_RANK[role] < ROLE_RANK[existing.role]) {
+        byEmail.set(email, makeCabUserRow(email, role));
+      }
+    }
+  };
+  add(cab.admin_emails, "admin");
+  add(cab.trigger_emails, "triggerer");
+  add(cab.allowed_emails, "uploader");
+  return Array.from(byEmail.values()).sort((a, b) => {
+    const rankDiff = ROLE_RANK[a.role] - ROLE_RANK[b.role];
+    return rankDiff !== 0 ? rankDiff : a.email.localeCompare(b.email);
+  });
+}
+
+function rowsToAllowlists(rows: CabUserRow[]): {
+  admin_emails: string[];
+  trigger_emails: string[];
+  allowed_emails: string[];
+} {
+  const byEmail = new Map<string, CabUserRole>();
+  for (const row of rows) {
+    const email = row.email.trim().toLowerCase();
+    if (!email) continue;
+    const existing = byEmail.get(email);
+    if (!existing || ROLE_RANK[row.role] < ROLE_RANK[existing]) {
+      byEmail.set(email, row.role);
+    }
+  }
+  const admin_emails: string[] = [];
+  const trigger_emails: string[] = [];
+  const allowed_emails: string[] = [];
+  for (const [email, role] of byEmail.entries()) {
+    if (role === "admin") admin_emails.push(email);
+    else if (role === "triggerer") trigger_emails.push(email);
+    else allowed_emails.push(email);
+  }
+  return { admin_emails, trigger_emails, allowed_emails };
+}
+
 function draftFromCab(cab: AdminCabSummary): CabDraft {
   return {
     name: cab.name || "",
-    allowedText: (cab.allowed_emails || []).join("\n"),
-    triggerText: (cab.trigger_emails || []).join("\n"),
-    adminText: (cab.admin_emails || []).join("\n"),
+    users: allowlistsToRows(cab),
     dirty: false,
   };
 }
@@ -202,6 +267,8 @@ export function AdminView({
   const mountedRef = useRef(true);
   const tokenCardRef = useRef<HTMLDivElement | null>(null);
   const oauthFileInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingFocusRowIDRef = useRef<string | null>(null);
+  const rowInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
   const timezoneOptions = useMemo(
     () => ensureTimezoneOption(getSortedTimezones(), settingsDraft?.timezone || arcade?.timezone || "UTC"),
@@ -214,6 +281,16 @@ export function AdminView({
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    const targetID = pendingFocusRowIDRef.current;
+    if (!targetID) return;
+    const el = rowInputRefs.current[targetID];
+    if (el) {
+      el.focus();
+      pendingFocusRowIDRef.current = null;
+    }
+  }, [drafts]);
 
   useEffect(() => {
     setArcadeAdmin((prev) => prev || initialIsArcadeAdmin);
@@ -528,11 +605,41 @@ export function AdminView({
     }
   };
 
-  const updateDraftField = (
+  const updateDraftName = (cabID: string, cab: AdminCabSummary, value: string) => {
+    setDrafts((prev) => {
+      const base = prev[cabID] || draftFromCab(cab);
+      return {
+        ...prev,
+        [cabID]: {
+          ...base,
+          name: value,
+          dirty: true,
+        },
+      };
+    });
+  };
+
+  const addDraftUser = (cabID: string, cab: AdminCabSummary) => {
+    const row = makeCabUserRow("", "uploader");
+    pendingFocusRowIDRef.current = row.id;
+    setDrafts((prev) => {
+      const base = prev[cabID] || draftFromCab(cab);
+      return {
+        ...prev,
+        [cabID]: {
+          ...base,
+          users: [...base.users, row],
+          dirty: true,
+        },
+      };
+    });
+  };
+
+  const updateDraftUser = (
     cabID: string,
     cab: AdminCabSummary,
-    field: keyof Omit<CabDraft, "dirty">,
-    value: string,
+    rowID: string,
+    patch: Partial<Pick<CabUserRow, "email" | "role">>,
   ) => {
     setDrafts((prev) => {
       const base = prev[cabID] || draftFromCab(cab);
@@ -540,7 +647,22 @@ export function AdminView({
         ...prev,
         [cabID]: {
           ...base,
-          [field]: value,
+          users: base.users.map((r) => (r.id === rowID ? { ...r, ...patch } : r)),
+          dirty: true,
+        },
+      };
+    });
+  };
+
+  const removeDraftUser = (cabID: string, cab: AdminCabSummary, rowID: string) => {
+    delete rowInputRefs.current[rowID];
+    setDrafts((prev) => {
+      const base = prev[cabID] || draftFromCab(cab);
+      return {
+        ...prev,
+        [cabID]: {
+          ...base,
+          users: base.users.filter((r) => r.id !== rowID),
           dirty: true,
         },
       };
@@ -549,11 +671,10 @@ export function AdminView({
 
   const handleSaveCab = async (cab: AdminCabSummary) => {
     const draft = drafts[cab.id] || draftFromCab(cab);
+    const lists = rowsToAllowlists(draft.users);
     const payload = {
       name: draft.name,
-      allowed_emails: parseEmailLines(draft.allowedText),
-      trigger_emails: parseEmailLines(draft.triggerText),
-      admin_emails: parseEmailLines(draft.adminText),
+      ...lists,
     };
     onAlert("");
     setSavingCabs((prev) => ({ ...prev, [cab.id]: "saving" }));
@@ -564,9 +685,7 @@ export function AdminView({
         ...prev,
         [cab.id]: {
           name: payload.name,
-          allowedText: payload.allowed_emails.join("\n"),
-          triggerText: payload.trigger_emails.join("\n"),
-          adminText: payload.admin_emails.join("\n"),
+          users: allowlistsToRows(payload),
           dirty: false,
         },
       }));
@@ -675,12 +794,52 @@ export function AdminView({
         return;
       }
 
+      if (mountedRef.current) {
+        setTestStates((prev) => ({
+          ...prev,
+          [cab.id]: {
+            testing: true,
+            kind: "pending",
+            message: command.status_detail || "Queued — waiting for cab daemon…",
+          },
+        }));
+      }
+
       const deadline = Date.now() + TEST_TIMEOUT_MS;
       let finished = false;
+      let transientErrors = 0;
       while (mountedRef.current && Date.now() < deadline) {
         await sleep(TEST_POLL_INTERVAL_MS);
         if (!mountedRef.current) return;
-        const { command: cmd } = await api.getCommand(command.id);
+        let cmd;
+        try {
+          const res = await api.getCommand(command.id);
+          cmd = res.command;
+          transientErrors = 0;
+        } catch (pollErr) {
+          const isClientError =
+            pollErr instanceof APIError && pollErr.status >= 400 && pollErr.status < 500;
+          if (!isClientError && transientErrors < 2) {
+            transientErrors += 1;
+            continue;
+          }
+          throw pollErr;
+        }
+        if (cmd.status === "pending" || cmd.status === "running") {
+          setTestStates((prev) => ({
+            ...prev,
+            [cab.id]: {
+              testing: true,
+              kind: "pending",
+              message:
+                cmd.status_detail ||
+                (cmd.status === "running"
+                  ? "Cab daemon is saving replay…"
+                  : "Queued — waiting for cab daemon…"),
+            },
+          }));
+          continue;
+        }
         if (cmd.status === "done") {
           const rid = cmd.result_replay_id ? ` ${cmd.result_replay_id}` : "";
           setTestStates((prev) => ({
@@ -688,7 +847,7 @@ export function AdminView({
             [cab.id]: {
               testing: false,
               kind: "ok",
-              message: `✓ Daemon triggered OBS & synced replay${rid}`,
+              message: `✓ ${cmd.status_detail || `Daemon triggered OBS & synced replay${rid}`}`,
             },
           }));
           finished = true;
@@ -1294,14 +1453,20 @@ export function AdminView({
                 {testState?.kind && testState.message ? (
                   <div
                     role="status"
-                    className={`mt-2.5 rounded-xl border px-3 py-2 text-xs ${resultBannerClass(testState.kind)}`}
+                    className={`mt-2.5 flex items-center gap-2 rounded-xl border px-3 py-2 text-xs ${resultBannerClass(testState.kind)}`}
                   >
-                    {testState.message}
+                    {testState.kind === "pending" ? (
+                      <span
+                        className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-indigo-400"
+                        aria-hidden="true"
+                      />
+                    ) : null}
+                    <span>{testState.message}</span>
                   </div>
                 ) : null}
 
                 {/* Editable form fields */}
-                <div className="mt-4 space-y-3">
+                <div className="mt-4 space-y-4">
                   <div>
                     <label
                       htmlFor={`cab-name-${cab.id}`}
@@ -1313,57 +1478,96 @@ export function AdminView({
                       id={`cab-name-${cab.id}`}
                       type="text"
                       value={draft.name}
-                      onChange={(e) => updateDraftField(cab.id, cab, "name", e.target.value)}
+                      onChange={(e) => updateDraftName(cab.id, cab, e.target.value)}
                       className="w-full rounded-xl border border-border bg-bg px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
                     />
                   </div>
 
                   <div>
-                    <label
-                      htmlFor={`cab-allow-${cab.id}`}
-                      className="mb-1 block text-xs font-medium text-muted"
-                    >
-                      View &amp; Upload Allowlist (one Google email per line)
-                    </label>
-                    <textarea
-                      id={`cab-allow-${cab.id}`}
-                      rows={3}
-                      value={draft.allowedText}
-                      onChange={(e) => updateDraftField(cab.id, cab, "allowedText", e.target.value)}
-                      className="w-full rounded-xl border border-border bg-bg px-3 py-2 font-mono text-xs text-ink focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
-                    />
-                  </div>
+                    <div className="mb-1.5 text-xs font-medium text-muted">Users &amp; Roles</div>
+                    <p className="mb-2.5 text-xs leading-relaxed text-subtle">
+                      <span className="font-semibold text-muted">Admin</span> — Edit cab users,
+                      settings, and daemon token (includes Triggerer &amp; Uploader).{" "}
+                      <span className="font-semibold text-muted">Triggerer</span> — Remotely
+                      trigger OBS Save Replay Buffer (includes Uploader).{" "}
+                      <span className="font-semibold text-muted">Uploader</span> — View saved
+                      replays and upload clips to YouTube.
+                    </p>
 
-                  <div>
-                    <label
-                      htmlFor={`cab-trigger-${cab.id}`}
-                      className="mb-1 block text-xs font-medium text-muted"
-                    >
-                      Remote Trigger Save Allowlist (can trigger OBS SaveReplayBuffer)
-                    </label>
-                    <textarea
-                      id={`cab-trigger-${cab.id}`}
-                      rows={2}
-                      value={draft.triggerText}
-                      onChange={(e) => updateDraftField(cab.id, cab, "triggerText", e.target.value)}
-                      className="w-full rounded-xl border border-border bg-bg px-3 py-2 font-mono text-xs text-ink focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
-                    />
-                  </div>
+                    <div className="rounded-xl border border-border bg-bg/60">
+                      {draft.users.length > 0 ? (
+                        <>
+                          <div className="flex items-center gap-2 border-b border-border px-3 py-1.5 text-[11px] font-medium uppercase tracking-wide text-subtle">
+                            <span className="min-w-0 flex-1">Email</span>
+                            <span className="w-32 shrink-0">Role</span>
+                            <span className="w-7 shrink-0" aria-hidden="true" />
+                          </div>
+                          <div className="divide-y divide-border/70">
+                            {draft.users.map((row) => (
+                              <div key={row.id} className="flex items-center gap-2 px-3 py-2">
+                                <input
+                                  ref={(el) => {
+                                    if (el) {
+                                      rowInputRefs.current[row.id] = el;
+                                    } else {
+                                      delete rowInputRefs.current[row.id];
+                                    }
+                                  }}
+                                  type="email"
+                                  list="arcade-recent-users"
+                                  aria-label="User email"
+                                  placeholder="player@example.com"
+                                  value={row.email}
+                                  onChange={(e) =>
+                                    updateDraftUser(cab.id, cab, row.id, { email: e.target.value })
+                                  }
+                                  className="min-w-0 flex-1 rounded-lg border border-border bg-bg px-2.5 py-1.5 font-mono text-xs text-ink placeholder:text-subtle/70 focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
+                                />
+                                <div className="flex shrink-0 items-center gap-2">
+                                  <select
+                                    aria-label="Role"
+                                    value={row.role}
+                                    onChange={(e) =>
+                                      updateDraftUser(cab.id, cab, row.id, {
+                                        role: e.target.value as CabUserRole,
+                                      })
+                                    }
+                                    className="w-32 rounded-lg border border-border bg-bg px-2.5 py-1.5 text-xs font-medium text-ink focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
+                                  >
+                                    <option value="admin">Admin</option>
+                                    <option value="triggerer">Triggerer</option>
+                                    <option value="uploader">Uploader</option>
+                                  </select>
+                                  <button
+                                    type="button"
+                                    aria-label="Remove user"
+                                    title="Remove user"
+                                    onClick={() => removeDraftUser(cab.id, cab, row.id)}
+                                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-transparent text-sm leading-none text-subtle transition hover:border-danger/35 hover:bg-danger/15 hover:text-red-200"
+                                  >
+                                    ×
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </>
+                      ) : (
+                        <div className="px-3 py-3 text-xs text-subtle">
+                          No cab-specific users yet. Arcade admins always have full access.
+                        </div>
+                      )}
 
-                  <div>
-                    <label
-                      htmlFor={`cab-admins-${cab.id}`}
-                      className="mb-1 block text-xs font-medium text-muted"
-                    >
-                      Cab Admins (can edit allowlists &amp; rotate token)
-                    </label>
-                    <textarea
-                      id={`cab-admins-${cab.id}`}
-                      rows={2}
-                      value={draft.adminText}
-                      onChange={(e) => updateDraftField(cab.id, cab, "adminText", e.target.value)}
-                      className="w-full rounded-xl border border-border bg-bg px-3 py-2 font-mono text-xs text-ink focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
-                    />
+                      <div className="border-t border-border/80 px-3 py-2">
+                        <button
+                          type="button"
+                          onClick={() => addDraftUser(cab.id, cab)}
+                          className="rounded-lg border border-border-strong bg-elevated px-3 py-1 text-xs font-medium text-ink transition hover:bg-border"
+                        >
+                          + Add User
+                        </button>
+                      </div>
+                    </div>
                   </div>
                 </div>
 
@@ -1381,7 +1585,7 @@ export function AdminView({
                         ? "Saved ✓"
                         : saveState === "failed"
                           ? "Save Failed"
-                          : "Save Allowlists"}
+                          : "Save Changes"}
                   </button>
                   <button
                     type="button"
@@ -1406,6 +1610,12 @@ export function AdminView({
           })}
         </div>
       )}
+
+      <datalist id="arcade-recent-users">
+        {users.map((u) => (
+          <option key={u.google_sub || u.email} value={u.email} />
+        ))}
+      </datalist>
 
       {/* Recently Signed-In Users */}
       <div className="rounded-2xl border border-border bg-surface p-4 shadow-md shadow-black/20">

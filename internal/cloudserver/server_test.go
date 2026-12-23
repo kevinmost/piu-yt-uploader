@@ -264,6 +264,25 @@ func TestMultiCabAllowlistsTriggerAndDirectDaemonUpload(t *testing.T) {
 	}
 	_ = json.NewDecoder(oTrig.Body).Decode(&trigRes)
 	_ = oTrig.Body.Close()
+	if trigRes.Command.StatusDetail == "" {
+		t.Fatal("expected initial status_detail on trigger-save command")
+	}
+
+	// Stranger receives a descriptive 403 containing their email when polling command status.
+	forbidResp, err := strangerClient.Get(httpSrv.URL + "/api/arcades/club-arcade/commands/" + trigRes.Command.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var forbidBody map[string]any
+	_ = json.NewDecoder(forbidResp.Body).Decode(&forbidBody)
+	_ = forbidResp.Body.Close()
+	if forbidResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("stranger get command = %d, want 403", forbidResp.StatusCode)
+	}
+	errStr, _ := forbidBody["error"].(string)
+	if !strings.Contains(errStr, "stranger@example.com") {
+		t.Fatalf("stranger get command error = %q, want email included", errStr)
+	}
 
 	// Daemon polls, receives save_replay command, triggers OBS, and syncs replay metadata.
 	if _, err := cabDaemon.PollOnce(context.Background()); err != nil {
@@ -271,7 +290,10 @@ func TestMultiCabAllowlistsTriggerAndDirectDaemonUpload(t *testing.T) {
 	}
 
 	deadline := time.Now().Add(3 * time.Second)
-	var replayID string
+	var (
+		replayID   string
+		doneDetail string
+	)
 	for time.Now().Before(deadline) {
 		cr, _ := officerClient.Get(httpSrv.URL + "/api/arcades/club-arcade/commands/" + trigRes.Command.ID)
 		var cp struct {
@@ -281,12 +303,52 @@ func TestMultiCabAllowlistsTriggerAndDirectDaemonUpload(t *testing.T) {
 		_ = cr.Body.Close()
 		if cp.Command.Status == cloudstore.CommandDone {
 			replayID = cp.Command.ResultReplayID
+			doneDetail = cp.Command.StatusDetail
 			break
 		}
 		time.Sleep(40 * time.Millisecond)
 	}
 	if replayID == "" {
 		t.Fatal("timed out waiting for save_replay command to complete")
+	}
+	if !strings.Contains(doneDetail, "Replay saved & synced") {
+		t.Fatalf("done status_detail = %q, want 'Replay saved & synced'", doneDetail)
+	}
+
+	// Even if a requester is later removed from trigger_emails, they can still poll their own command.
+	if err := st.CreateCommand(context.Background(), cloudstore.Command{
+		ID:           "cmd-requested-by-alice",
+		ArcadeSlug:   "club-arcade",
+		CabID:        "club-cab-1",
+		Type:         "save_replay",
+		RequestedBy:  "alice@example.com",
+		Status:       cloudstore.CommandRunning,
+		StatusDetail: "Triggering OBS SaveReplayBuffer…",
+		ExpiresAt:    time.Now().UTC().Add(time.Minute),
+	}); err != nil {
+		t.Fatalf("CreateCommand for alice: %v", err)
+	}
+	aliceCmdResp, err := aliceClient.Get(httpSrv.URL + "/api/arcades/club-arcade/commands/cmd-requested-by-alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = aliceCmdResp.Body.Close()
+	if aliceCmdResp.StatusCode != http.StatusOK {
+		t.Fatalf("alice get own command = %d, want 200", aliceCmdResp.StatusCode)
+	}
+
+	// Older daemons omitting status_detail still get sensible server defaults.
+	reqDef, _ := http.NewRequest(http.MethodPost, httpSrv.URL+"/daemon/v1/commands/cmd-requested-by-alice/result", bytes.NewBufferString(`{"status":"running"}`))
+	reqDef.Header.Set("Authorization", "Bearer "+created.CabToken)
+	reqDef.Header.Set("Content-Type", "application/json")
+	defResp, err := httpSrv.Client().Do(reqDef)
+	if err != nil || defResp.StatusCode != http.StatusOK {
+		t.Fatalf("daemon default status update = %v (err=%v), want 200", defResp, err)
+	}
+	_ = defResp.Body.Close()
+	aliceCmd, err := st.GetCommand(context.Background(), "cmd-requested-by-alice")
+	if err != nil || aliceCmd.StatusDetail != "Cab daemon is saving replay…" {
+		t.Fatalf("default running status_detail = %q (err=%v), want default", aliceCmd.StatusDetail, err)
 	}
 
 	// 7. Alice cannot upload before connecting YouTube scope.

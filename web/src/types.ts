@@ -157,6 +157,7 @@ export interface CommandStatus {
   type: string;
   requested_by: string;
   status: CommandStatusValue;
+  status_detail?: string;
   result_replay_id?: string;
   error_message?: string;
   created_at: string;

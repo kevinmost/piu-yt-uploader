@@ -1300,10 +1300,12 @@ func (s *Server) authorizeArcadeCab(r *http.Request, requireTrigger bool) (cloud
 	priv := s.arcadePrivilegedEmails(arcade)
 	if requireTrigger {
 		if !cab.CanTrigger(u.Email, priv) {
-			return arcade, u, cab, http.StatusForbidden, "Your account is not on this cab's trigger allowlist."
+			s.cfg.Logger.Warn("Cab trigger access denied", "arcade", arcade.Slug, "cab_id", cab.ID, "user", u.Email, "require_trigger", true)
+			return arcade, u, cab, http.StatusForbidden, fmt.Sprintf("Your signed-in account (%s) is not on this cab's trigger allowlist.", u.Email)
 		}
 	} else if !cab.CanAccess(u.Email, priv) {
-		return arcade, u, cab, http.StatusForbidden, "Your account is not on this cab's allowlist."
+		s.cfg.Logger.Warn("Cab access denied", "arcade", arcade.Slug, "cab_id", cab.ID, "user", u.Email, "require_trigger", false)
+		return arcade, u, cab, http.StatusForbidden, fmt.Sprintf("Your signed-in account (%s) is not on this cab's allowlist.", u.Email)
 	}
 	return arcade, u, cab, http.StatusOK, ""
 }
@@ -1537,15 +1539,16 @@ func (s *Server) handleTriggerSave(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cmd := cloudstore.Command{
-		ID:          uuid.NewString(),
-		ArcadeSlug:  arcade.Slug,
-		CabID:       cab.ID,
-		Type:        "save_replay",
-		RequestedBy: u.Email,
-		Status:      cloudstore.CommandPending,
-		CreatedAt:   now,
-		UpdatedAt:   now,
-		ExpiresAt:   now.Add(60 * time.Second),
+		ID:           uuid.NewString(),
+		ArcadeSlug:   arcade.Slug,
+		CabID:        cab.ID,
+		Type:         "save_replay",
+		RequestedBy:  u.Email,
+		Status:       cloudstore.CommandPending,
+		StatusDetail: "Queued — waiting for cab daemon…",
+		CreatedAt:    now,
+		UpdatedAt:    now,
+		ExpiresAt:    now.Add(60 * time.Second),
 	}
 	if err := s.store.CreateCommand(r.Context(), cmd); err != nil {
 		s.cfg.Logger.Error("CreateCommand failed", "arcade", arcade.Slug, "cab_id", cab.ID, "cmd_id", cmd.ID, "user", u.Email, "err", err)
@@ -1568,14 +1571,30 @@ func (s *Server) handleGetCommand(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
 		return
 	}
-	cmd, err := s.store.GetCommand(r.Context(), r.PathValue("cmdId"))
-	if err != nil || cmd.ArcadeSlug != arcade.Slug {
+	cmdID := r.PathValue("cmdId")
+	cmd, err := s.store.GetCommand(r.Context(), cmdID)
+	if errors.Is(err, cloudstore.ErrNotFound) || (err == nil && cmd.ArcadeSlug != arcade.Slug) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Command not found."})
 		return
 	}
+	if err != nil {
+		s.cfg.Logger.Error("GetCommand failed", "arcade", arcade.Slug, "cmd_id", cmdID, "user", u.Email, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load command."})
+		return
+	}
 	cab, err := s.store.GetCab(r.Context(), cmd.CabID)
-	if err != nil || cab.ArcadeSlug != arcade.Slug || !cab.CanTrigger(u.Email, s.arcadePrivilegedEmails(arcade)) {
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Forbidden"})
+	if errors.Is(err, cloudstore.ErrNotFound) || (err == nil && cab.ArcadeSlug != arcade.Slug) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Cab not found."})
+		return
+	}
+	if err != nil {
+		s.cfg.Logger.Error("GetCab failed in handleGetCommand", "arcade", arcade.Slug, "cab_id", cmd.CabID, "cmd_id", cmd.ID, "user", u.Email, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load cab."})
+		return
+	}
+	if !cab.CanTrigger(u.Email, s.arcadePrivilegedEmails(arcade)) && !strings.EqualFold(cmd.RequestedBy, u.Email) {
+		s.cfg.Logger.Warn("Command status access denied", "arcade", arcade.Slug, "cab_id", cab.ID, "cmd_id", cmd.ID, "user", u.Email, "requested_by", cmd.RequestedBy)
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": fmt.Sprintf("Your signed-in account (%s) does not have trigger access on this cab.", u.Email)})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"command": cmd})
@@ -2530,6 +2549,7 @@ func (s *Server) handleDaemonCommandResult(w http.ResponseWriter, r *http.Reques
 	}
 	var req struct {
 		Status         cloudstore.CommandStatus `json:"status"`
+		StatusDetail   string                   `json:"status_detail"`
 		ResultReplayID string                   `json:"result_replay_id"`
 		ErrorMessage   string                   `json:"error_message"`
 	}
@@ -2539,6 +2559,18 @@ func (s *Server) handleDaemonCommandResult(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	cmd.Status = req.Status
+	detail := strings.TrimSpace(req.StatusDetail)
+	if detail == "" {
+		switch req.Status {
+		case cloudstore.CommandRunning:
+			detail = "Cab daemon is saving replay…"
+		case cloudstore.CommandDone:
+			detail = "Replay saved & synced."
+		case cloudstore.CommandFailed:
+			detail = req.ErrorMessage
+		}
+	}
+	cmd.StatusDetail = detail
 	cmd.ResultReplayID = req.ResultReplayID
 	cmd.ErrorMessage = req.ErrorMessage
 	if cmd.Status == cloudstore.CommandFailed {
