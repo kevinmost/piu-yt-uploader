@@ -551,6 +551,12 @@ function ArcadeApp() {
         <a href="/terms" className="transition hover:text-muted hover:underline">
           Terms of Service
         </a>
+        {cfg.version ? (
+          <>
+            <span aria-hidden="true">·</span>
+            <span className="font-mono text-[11px]">{cfg.version}</span>
+          </>
+        ) : null}
       </footer>
     </main>
   );

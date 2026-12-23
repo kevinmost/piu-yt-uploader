@@ -89,7 +89,7 @@ else
     --project="${PROJECT_ID}"
 fi
 
-VERSION="$(git rev-parse --short HEAD 2>/dev/null || echo dev)"
+VERSION="$(git describe --tags --always --match 'v*' 2>/dev/null || git rev-parse --short HEAD 2>/dev/null || echo dev)"
 BUILD_CFG="$(mktemp)"
 cleanup() {
   rm -f "${BUILD_CFG}"
