@@ -154,6 +154,72 @@ func TestSQLiteInviteCodes(t *testing.T) {
 	}
 }
 
+func TestSQLiteSuperAdmins(t *testing.T) {
+	ctx := context.Background()
+	st := openTestSQLite(t)
+
+	subs, err := st.ListSuperAdminSubs(ctx)
+	if err != nil || subs == nil || len(subs) != 0 {
+		t.Fatalf("initial ListSuperAdminSubs = (%#v, %v), want empty non-nil slice", subs, err)
+	}
+
+	if err := st.RemoveSuperAdmin(ctx, "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("RemoveSuperAdmin missing = %v, want ErrNotFound", err)
+	}
+	if err := st.AddSuperAdmin(ctx, "  "); err == nil {
+		t.Fatal("AddSuperAdmin empty succeeded, want error")
+	}
+	if err := st.AddSuperAdmin(ctx, " sub-a "); err != nil {
+		t.Fatalf("AddSuperAdmin sub-a: %v", err)
+	}
+	if err := st.AddSuperAdmin(ctx, "sub-a"); err != nil {
+		t.Fatalf("AddSuperAdmin sub-a duplicate: %v", err)
+	}
+	subs, err = st.ListSuperAdminSubs(ctx)
+	if err != nil || len(subs) != 1 || subs[0] != "sub-a" {
+		t.Fatalf("ListSuperAdminSubs after dedup = (%v, %v), want [sub-a]", subs, err)
+	}
+
+	if err := st.RemoveSuperAdmin(ctx, "sub-a"); !errors.Is(err, ErrLastSuperAdmin) {
+		t.Fatalf("RemoveSuperAdmin last = %v, want ErrLastSuperAdmin", err)
+	}
+	if err := st.RemoveSuperAdmin(ctx, "sub-other"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("RemoveSuperAdmin unknown = %v, want ErrNotFound", err)
+	}
+
+	if err := st.AddSuperAdmin(ctx, "sub-b"); err != nil {
+		t.Fatalf("AddSuperAdmin sub-b: %v", err)
+	}
+	if err := st.RemoveSuperAdmin(ctx, "sub-a"); err != nil {
+		t.Fatalf("RemoveSuperAdmin sub-a with 2 admins: %v", err)
+	}
+	subs, err = st.ListSuperAdminSubs(ctx)
+	if err != nil || len(subs) != 1 || subs[0] != "sub-b" {
+		t.Fatalf("ListSuperAdminSubs after remove = (%v, %v), want [sub-b]", subs, err)
+	}
+
+	// InviteSuperAdmin create/list/redeem.
+	now := time.Now().UTC()
+	if err := st.CreateInviteCode(ctx, InviteCode{
+		Code:         "SUPR-1234",
+		Kind:         InviteSuperAdmin,
+		Label:        "Co-owner",
+		CreatedBySub: "sub-b",
+		CreatedAt:    now,
+		ExpiresAt:    now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("CreateInviteCode super_admin: %v", err)
+	}
+	list, err := st.ListInviteCodes(ctx, InviteSuperAdmin, "")
+	if err != nil || len(list) != 1 || list[0].Code != "SUPR-1234" {
+		t.Fatalf("ListInviteCodes(super_admin) = (%+v, %v)", list, err)
+	}
+	redeemed, err := st.RedeemInviteCode(ctx, "supr-1234", "sub-c", InviteSuperAdmin, "")
+	if err != nil || redeemed.RedeemedBySub != "sub-c" {
+		t.Fatalf("RedeemInviteCode(super_admin) = (%+v, %v)", redeemed, err)
+	}
+}
+
 func TestSQLiteArcadesUsersAndSessions(t *testing.T) {
 	ctx := context.Background()
 	st := openTestSQLite(t)

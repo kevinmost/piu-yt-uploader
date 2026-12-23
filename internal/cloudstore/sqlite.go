@@ -48,6 +48,11 @@ func (s *SQLiteStore) Close() error { return s.db.Close() }
 
 func (s *SQLiteStore) migrate() error {
 	const schema = `
+CREATE TABLE IF NOT EXISTS super_admins (
+	user_sub TEXT PRIMARY KEY,
+	created_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS invite_codes (
 	code TEXT PRIMARY KEY,
 	kind TEXT NOT NULL,
@@ -216,6 +221,75 @@ func fromUnixNano(ns int64) time.Time {
 		return time.Time{}
 	}
 	return time.Unix(0, ns).UTC()
+}
+
+// --- Platform super-admins ---
+
+func (s *SQLiteStore) ListSuperAdminSubs(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT user_sub FROM super_admins ORDER BY created_at ASC, user_sub ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []string{}
+	for rows.Next() {
+		var sub string
+		if err := rows.Scan(&sub); err != nil {
+			return nil, err
+		}
+		if trimmed := strings.TrimSpace(sub); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return NormalizeIDs(out), nil
+}
+
+func (s *SQLiteStore) AddSuperAdmin(ctx context.Context, userSub string) error {
+	sub := strings.TrimSpace(userSub)
+	if sub == "" {
+		return errors.New("super-admin sub is required")
+	}
+	_, err := s.db.ExecContext(ctx, `
+INSERT OR IGNORE INTO super_admins (user_sub, created_at) VALUES (?, ?)`,
+		sub, unixNanoOrZero(time.Now().UTC()),
+	)
+	return err
+}
+
+func (s *SQLiteStore) RemoveSuperAdmin(ctx context.Context, userSub string) error {
+	sub := strings.TrimSpace(userSub)
+	if sub == "" {
+		return ErrNotFound
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var exists int
+	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM super_admins WHERE user_sub = ?`, sub).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return err
+	}
+
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM super_admins`).Scan(&count); err != nil {
+		return err
+	}
+	if count <= 1 {
+		return ErrLastSuperAdmin
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM super_admins WHERE user_sub = ?`, sub); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // --- Invite codes ---

@@ -146,13 +146,15 @@ func TestZeroPIIAuthInvitesJoinPINAndPrivateClips(t *testing.T) {
 		UserInfoURL:  mockGoogle.URL + "/userinfo",
 	}
 
+	if err := st.AddSuperAdmin(context.Background(), "sub-super"); err != nil {
+		t.Fatalf("AddSuperAdmin: %v", err)
+	}
 	cloudSrv := New(st, blobs, googleClient, Config{
-		SuperAdminSubs: []string{"sub-super"},
-		PublicBaseURL:  "http://cloud.local",
-		SessionTTL:     24 * time.Hour,
-		IdlePollSec:    15,
-		ActivePollSec:  2,
-		Logger:         logger,
+		PublicBaseURL: "http://cloud.local",
+		SessionTTL:    24 * time.Hour,
+		IdlePollSec:   15,
+		ActivePollSec: 2,
+		Logger:        logger,
 	})
 	ts := httptest.NewServer(cloudSrv)
 	defer ts.Close()
@@ -768,9 +770,11 @@ func TestPresignedR2SpriteClipSingleMultipartAndDisposition(t *testing.T) {
 		UserInfoURL:  mockGoogle.URL + "/userinfo",
 	}
 
+	if err := st.AddSuperAdmin(context.Background(), "sub-super"); err != nil {
+		t.Fatalf("AddSuperAdmin: %v", err)
+	}
 	srv := New(st, r2, googleClient, Config{
-		SuperAdminSubs: []string{"sub-super"},
-		PublicBaseURL:  "http://cloud.local",
+		PublicBaseURL: "http://cloud.local",
 	})
 	ts := httptest.NewServer(srv)
 	defer ts.Close()

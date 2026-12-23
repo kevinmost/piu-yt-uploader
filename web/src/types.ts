@@ -21,7 +21,7 @@ export interface DirectoryEntry {
   name: string;
 }
 
-export type InviteKind = "arcade_create" | "arcade_coadmin";
+export type InviteKind = "super_admin" | "arcade_create" | "arcade_coadmin";
 
 export interface InviteCodeItem {
   code: string;
@@ -51,8 +51,10 @@ export interface PlatformArcadeSummary {
 export interface PlatformMeResponse {
   authenticated: boolean;
   oauth_configured: boolean;
+  needs_bootstrap?: boolean;
   user?: PlatformUser;
   is_super_admin: boolean;
+  super_admin_subs?: string[];
   my_arcades: PlatformArcadeSummary[];
   all_arcades?: PlatformArcadeSummary[];
   invite_codes?: InviteCodeItem[];
@@ -77,6 +79,12 @@ export interface CreateArcadeResponse {
 
 export interface CreateInviteResponse {
   invite: InviteCodeItem;
+}
+
+export interface RedeemInviteResponse {
+  kind: "super_admin" | "arcade_coadmin";
+  is_super_admin?: boolean;
+  arcade?: PlatformArcadeSummary;
 }
 
 export interface RedeemCoAdminResponse {

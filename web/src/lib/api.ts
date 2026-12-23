@@ -16,6 +16,7 @@ import type {
   MeResponse,
   PlatformMeResponse,
   RedeemCoAdminResponse,
+  RedeemInviteResponse,
   RotateTokenResponse,
   SlugCheckResponse,
   UpdateArcadeSettingsRequest,
@@ -73,11 +74,14 @@ export const platformAPI = {
     });
   },
 
-  createInvite(label: string): Promise<CreateInviteResponse> {
+  createInvite(
+    label: string,
+    kind: "arcade_create" | "super_admin" = "arcade_create",
+  ): Promise<CreateInviteResponse> {
     return fetchJSON<CreateInviteResponse>("/api/platform/invites", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ label }),
+      body: JSON.stringify({ kind, label }),
     });
   },
 
@@ -87,11 +91,25 @@ export const platformAPI = {
     });
   },
 
+  redeemInvite(inviteCode: string): Promise<RedeemInviteResponse> {
+    return fetchJSON<RedeemInviteResponse>("/api/platform/redeem-invite", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ invite_code: inviteCode }),
+    });
+  },
+
   redeemCoAdmin(inviteCode: string): Promise<RedeemCoAdminResponse> {
     return fetchJSON<RedeemCoAdminResponse>("/api/platform/redeem-coadmin", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ invite_code: inviteCode }),
+    });
+  },
+
+  removeSuperAdmin(sub: string): Promise<{ ok: boolean }> {
+    return fetchJSON<{ ok: boolean }>(`/api/platform/super-admins/${encodeURIComponent(sub)}`, {
+      method: "DELETE",
     });
   },
 

@@ -51,7 +51,7 @@ type SlugStatus =
   | { state: "available"; slug: string }
   | { state: "unavailable"; slug: string; message: string };
 
-type RedeemTab = "create" | "coadmin";
+type RedeemTab = "create" | "redeem";
 
 function inviteStatus(inv: InviteCodeItem): { label: string; className: string; active: boolean } {
   if (inv.redeemed_at && !inv.redeemed_at.startsWith("0001-")) {
@@ -156,23 +156,32 @@ function AdminHomeApp() {
   const [titlePrefix, setTitlePrefix] = useState("Cab Replay");
   const [creating, setCreating] = useState(false);
 
-  // Co-Admin redeem state
-  const [coAdminCode, setCoAdminCode] = useState("");
-  const [redeemingCoAdmin, setRedeemingCoAdmin] = useState(false);
+  // Redeem Admin Invite state (accepts super_admin or arcade_coadmin codes)
+  const [adminInviteCode, setAdminInviteCode] = useState("");
+  const [redeemingAdminInvite, setRedeemingAdminInvite] = useState(false);
 
-  // Super-Admin invite codes state
+  // Super-Admin invite codes & roster state
+  const [newInviteKind, setNewInviteKind] = useState<"arcade_create" | "super_admin">(
+    "arcade_create",
+  );
   const [newInviteLabel, setNewInviteLabel] = useState("");
   const [generatingInvite, setGeneratingInvite] = useState(false);
   const [freshInviteCode, setFreshInviteCode] = useState("");
   const [copiedCode, setCopiedCode] = useState("");
   const [revokingCodes, setRevokingCodes] = useState<Record<string, boolean>>({});
+  const [removingSubs, setRemovingSubs] = useState<Record<string, boolean>>({});
   const [deletingSlugs, setDeletingSlugs] = useState<Record<string, boolean>>({});
 
   const slugCheckSeqRef = useRef(0);
+  const bootstrapAutoSelectedRef = useRef(false);
 
   const loadMe = useCallback(async () => {
     const data = await platformAPI.getMe();
     setMe(data);
+    if (data.needs_bootstrap && !bootstrapAutoSelectedRef.current) {
+      bootstrapAutoSelectedRef.current = true;
+      setRedeemTab("redeem");
+    }
   }, []);
 
   useEffect(() => {
@@ -325,22 +334,30 @@ function AdminHomeApp() {
     }
   }
 
-  async function handleRedeemCoAdmin(e: FormEvent<HTMLFormElement>) {
+  async function handleRedeemInvite(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     setError("");
     setStatus("");
-    const cleanCode = coAdminCode.trim().toUpperCase();
+    const cleanCode = adminInviteCode.trim().toUpperCase();
     if (!cleanCode) {
-      setError("Enter an arcade Co-Admin invite code.");
+      setError("Enter a one-time Super-Admin or Co-Admin invite code.");
       return;
     }
-    setRedeemingCoAdmin(true);
+    setRedeemingAdminInvite(true);
     try {
-      const res = await platformAPI.redeemCoAdmin(cleanCode);
-      window.location.href = `/admin/${encodeURIComponent(res.arcade.slug)}`;
+      const res = await platformAPI.redeemInvite(cleanCode);
+      if (res.kind === "super_admin") {
+        setAdminInviteCode("");
+        await loadMe();
+        setStatus("You are now a Hub Super-Admin.");
+      } else if (res.kind === "arcade_coadmin" && res.arcade) {
+        window.location.href = `/admin/${encodeURIComponent(res.arcade.slug)}`;
+        return;
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not redeem Co-Admin invite code.");
-      setRedeemingCoAdmin(false);
+      setError(err instanceof Error ? err.message : "Could not redeem invite code.");
+    } finally {
+      setRedeemingAdminInvite(false);
     }
   }
 
@@ -350,7 +367,7 @@ function AdminHomeApp() {
     setStatus("");
     setGeneratingInvite(true);
     try {
-      const { invite } = await platformAPI.createInvite(newInviteLabel.trim());
+      const { invite } = await platformAPI.createInvite(newInviteLabel.trim(), newInviteKind);
       setNewInviteLabel("");
       setFreshInviteCode(invite.code);
       setMe((prev) =>
@@ -389,6 +406,29 @@ function AdminHomeApp() {
     }
   }
 
+  async function handleRemoveSuperAdmin(targetSub: string) {
+    const label = targetSub === me?.user?.sub ? "yourself" : targetSub;
+    if (!window.confirm(`Remove Hub Super-Admin access from ${label}?`)) {
+      return;
+    }
+    setError("");
+    setStatus("");
+    setRemovingSubs((prev) => ({ ...prev, [targetSub]: true }));
+    try {
+      await platformAPI.removeSuperAdmin(targetSub);
+      await loadMe();
+      setStatus(`Removed super-admin access from ${label}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to remove super-admin.");
+    } finally {
+      setRemovingSubs((prev) => {
+        const next = { ...prev };
+        delete next[targetSub];
+        return next;
+      });
+    }
+  }
+
   async function handleDeleteArcade(arcade: PlatformArcadeSummary) {
     if (
       !window.confirm(
@@ -419,6 +459,7 @@ function AdminHomeApp() {
   const myArcades = me?.my_arcades || [];
   const allArcades = me?.all_arcades || [];
   const inviteCodes = me?.invite_codes || [];
+  const superAdminSubs = me?.super_admin_subs || [];
   const signInHref = "/auth/google/login?return_to=/admin&scope=signin";
 
   return (
@@ -473,6 +514,21 @@ function AdminHomeApp() {
             <code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">openid</code> is
             requested — Stream Cab never asks for your email, name, or profile photo.
           </p>
+
+          {me?.needs_bootstrap ? (
+            <div
+              role="status"
+              className="mt-4 rounded-xl border border-indigo-400/40 bg-indigo-500/10 px-4 py-3 text-xs leading-relaxed text-indigo-100"
+            >
+              <strong className="font-semibold text-white">First-time setup:</strong> No Hub
+              Super-Admin is configured yet. Sign in with Google, grab the one-time{" "}
+              <code className="rounded bg-black/30 px-1 py-0.5 font-mono">SC-XXXX-XXXX</code>{" "}
+              bootstrap invite code from server startup logs (run{" "}
+              <code className="rounded bg-black/30 px-1 py-0.5 font-mono">mise run hub:logs</code>{" "}
+              on Cloud Run or check stdout locally), and redeem it under{" "}
+              <strong>Redeem Admin Invite</strong>.
+            </div>
+          ) : null}
 
           {me && !me.oauth_configured ? (
             <div
@@ -575,13 +631,29 @@ function AdminHomeApp() {
             )}
           </section>
 
+          {me.needs_bootstrap ? (
+            <div
+              role="status"
+              className="rounded-2xl border border-indigo-400/45 bg-indigo-500/12 px-5 py-4 text-xs leading-relaxed text-indigo-100 shadow-md shadow-black/20"
+            >
+              <strong className="font-semibold text-white">First-time setup:</strong> No Hub
+              Super-Admin is configured yet. Find the one-time{" "}
+              <code className="rounded bg-black/30 px-1 py-0.5 font-mono">SC-XXXX-XXXX</code>{" "}
+              bootstrap invite code in your server startup logs (run{" "}
+              <code className="rounded bg-black/30 px-1 py-0.5 font-mono">mise run hub:logs</code>{" "}
+              on Cloud Run or check stdout locally) and redeem it in{" "}
+              <strong>Redeem Admin Invite</strong> below.
+            </div>
+          ) : null}
+
           {/* Redeem Invite Code panel */}
           <section className="rounded-2xl border border-indigo-400/30 bg-gradient-to-br from-indigo-500/10 via-surface to-surface p-5 shadow-lg shadow-black/20 sm:p-6">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className="text-base font-semibold text-ink">Redeem Invite Code</h2>
                 <p className="mt-0.5 text-xs text-muted">
-                  Use a one-time code to launch a new arcade or join an existing one as Co-Admin.
+                  Use a one-time code to launch a new arcade, claim Hub Super-Admin access, or join
+                  an arcade as Co-Admin.
                 </p>
               </div>
             </div>
@@ -605,16 +677,16 @@ function AdminHomeApp() {
               <button
                 type="button"
                 onClick={() => {
-                  setRedeemTab("coadmin");
+                  setRedeemTab("redeem");
                   setError("");
                 }}
                 className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
-                  redeemTab === "coadmin"
+                  redeemTab === "redeem"
                     ? "bg-accent text-white shadow-sm"
                     : "text-muted hover:text-ink"
                 }`}
               >
-                Join as Arcade Co-Admin
+                Redeem Admin Invite
               </button>
             </div>
 
@@ -727,14 +799,14 @@ function AdminHomeApp() {
                 </button>
               </form>
             ) : (
-              <form onSubmit={(e) => void handleRedeemCoAdmin(e)} className="mt-5 space-y-4">
+              <form onSubmit={(e) => void handleRedeemInvite(e)} className="mt-5 space-y-4">
                 <label className="block max-w-md space-y-1.5">
-                  <span className="text-xs font-medium text-muted">Co-Admin Invite Code</span>
+                  <span className="text-xs font-medium text-muted">Admin Invite Code</span>
                   <input
                     type="text"
                     required
-                    value={coAdminCode}
-                    onChange={(e) => setCoAdminCode(e.target.value.toUpperCase())}
+                    value={adminInviteCode}
+                    onChange={(e) => setAdminInviteCode(e.target.value.toUpperCase())}
                     placeholder="SC-XXXX-XXXX"
                     autoComplete="off"
                     autoCapitalize="characters"
@@ -742,17 +814,17 @@ function AdminHomeApp() {
                     className="w-full rounded-xl border border-border-strong bg-elevated px-3.5 py-2.5 font-mono text-sm tracking-wider text-ink placeholder:tracking-normal placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
                   />
                   <span className="block text-[11px] text-subtle">
-                    Ask the arcade owner to generate a one-time Co-Admin invite code from their
-                    arcade admin page.
+                    Accepts either a one-time <strong>Super-Admin</strong> invite / bootstrap code
+                    or an <strong>Arcade Co-Admin</strong> invite code.
                   </span>
                 </label>
 
                 <button
                   type="submit"
-                  disabled={redeemingCoAdmin}
+                  disabled={redeemingAdminInvite}
                   className="inline-flex items-center justify-center rounded-xl bg-accent px-5 py-2.5 text-sm font-semibold text-white shadow-sm shadow-accent/25 transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-55"
                 >
-                  {redeemingCoAdmin ? "Joining Arcade…" : "Join as Co-Admin"}
+                  {redeemingAdminInvite ? "Redeeming…" : "Redeem Invite"}
                 </button>
               </form>
             )}
@@ -764,24 +836,39 @@ function AdminHomeApp() {
               <div>
                 <h2 className="text-base font-semibold text-ink">Super-Admin</h2>
                 <p className="mt-0.5 text-xs text-muted">
-                  Issue one-time arcade creation invite codes and oversee every arcade on this
-                  instance.
+                  Issue one-time arcade creation or super-admin invite codes, manage Hub
+                  Super-Admins, and oversee every arcade on this instance.
                 </p>
               </div>
 
-              {/* Generate arcade_create invites */}
+              {/* Generate arcade_create / super_admin invites */}
               <div className="space-y-3">
-                <h3 className="text-sm font-semibold text-ink">Arcade Creation Invite Codes</h3>
+                <h3 className="text-sm font-semibold text-ink">Invite Codes</h3>
                 <form
                   onSubmit={(e) => void handleGenerateInvite(e)}
                   className="flex flex-col gap-2 sm:flex-row"
                 >
+                  <select
+                    aria-label="Invite kind"
+                    value={newInviteKind}
+                    onChange={(e) =>
+                      setNewInviteKind(e.target.value as "arcade_create" | "super_admin")
+                    }
+                    className="shrink-0 rounded-xl border border-border-strong bg-bg px-3 py-2 text-xs font-semibold text-ink focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
+                  >
+                    <option value="arcade_create">Arcade Creation</option>
+                    <option value="super_admin">Hub Super-Admin</option>
+                  </select>
                   <input
                     type="text"
                     maxLength={60}
                     value={newInviteLabel}
                     onChange={(e) => setNewInviteLabel(e.target.value)}
-                    placeholder="Optional label (e.g. Round1 Downtown)"
+                    placeholder={
+                      newInviteKind === "super_admin"
+                        ? "Optional label (e.g. Co-owner)"
+                        : "Optional label (e.g. Round1 Downtown)"
+                    }
                     className="min-w-0 flex-1 rounded-xl border border-border-strong bg-bg px-3.5 py-2 text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
                   />
                   <button
@@ -816,6 +903,7 @@ function AdminHomeApp() {
                     {inviteCodes.map((inv) => {
                       const st = inviteStatus(inv);
                       const revoking = Boolean(revokingCodes[inv.code]);
+                      const isSuperInvite = inv.kind === "super_admin";
                       return (
                         <li
                           key={inv.code}
@@ -826,6 +914,15 @@ function AdminHomeApp() {
                               <code className="font-mono text-xs font-semibold text-ink">
                                 {inv.code}
                               </code>
+                              <span
+                                className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                                  isSuperInvite
+                                    ? "border-indigo-400/40 bg-indigo-500/15 text-indigo-200"
+                                    : "border-border-strong bg-elevated text-muted"
+                                }`}
+                              >
+                                {isSuperInvite ? "Super-Admin" : "Arcade"}
+                              </span>
                               <span
                                 className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${st.className}`}
                               >
@@ -855,6 +952,57 @@ function AdminHomeApp() {
                               </button>
                             </div>
                           ) : null}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </div>
+
+              {/* Hub Super-Admins */}
+              <div className="border-t border-border pt-5">
+                <div className="flex items-baseline justify-between gap-2">
+                  <h3 className="text-sm font-semibold text-ink">Hub Super-Admins</h3>
+                  <span className="text-xs text-subtle">{superAdminSubs.length} total</span>
+                </div>
+                <p className="mt-0.5 text-xs text-subtle">
+                  Identified strictly by opaque Google <code className="font-mono">sub</code> IDs.
+                  At least one super-admin must remain.
+                </p>
+                {superAdminSubs.length === 0 ? (
+                  <p className="mt-3 text-xs text-subtle">No super-admins configured.</p>
+                ) : (
+                  <ul className="mt-3 divide-y divide-border rounded-xl border border-border bg-bg/50">
+                    {superAdminSubs.map((sub) => {
+                      const isSelf = sub === user.sub;
+                      const removing = Boolean(removingSubs[sub]);
+                      const canRemove = superAdminSubs.length > 1;
+                      return (
+                        <li
+                          key={sub}
+                          className="flex flex-wrap items-center justify-between gap-2.5 px-3 py-2.5"
+                        >
+                          <div className="flex min-w-0 items-center gap-2">
+                            <code className="break-all font-mono text-xs text-ink">{sub}</code>
+                            {isSelf ? (
+                              <span className="shrink-0 rounded-full border border-indigo-400/40 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-semibold text-indigo-200">
+                                You
+                              </span>
+                            ) : null}
+                          </div>
+                          <button
+                            type="button"
+                            disabled={!canRemove || removing}
+                            title={
+                              canRemove
+                                ? "Remove super-admin access"
+                                : "Cannot remove the last super-admin"
+                            }
+                            onClick={() => void handleRemoveSuperAdmin(sub)}
+                            className="shrink-0 rounded-lg border border-danger/40 bg-danger/15 px-2.5 py-1 text-[11px] font-semibold text-red-200 transition hover:bg-danger/25 disabled:cursor-not-allowed disabled:opacity-45"
+                          >
+                            {removing ? "Removing…" : "Remove"}
+                          </button>
                         </li>
                       );
                     })}

@@ -10,9 +10,10 @@ import (
 )
 
 var (
-	ErrNotFound      = errors.New("not found")
-	ErrAlreadyExists = errors.New("already exists")
-	ErrInviteInvalid = errors.New("invite code invalid")
+	ErrNotFound       = errors.New("not found")
+	ErrAlreadyExists  = errors.New("already exists")
+	ErrInviteInvalid  = errors.New("invite code invalid")
+	ErrLastSuperAdmin = errors.New("cannot remove the last super-admin")
 )
 
 // NormalizeIDs trims, skips empties, and deduplicates opaque IDs while preserving order and case.
@@ -51,6 +52,7 @@ func normalizeInviteCode(code string) string {
 type InviteKind string
 
 const (
+	InviteSuperAdmin    InviteKind = "super_admin"
 	InviteArcadeCreate  InviteKind = "arcade_create"
 	InviteArcadeCoAdmin InviteKind = "arcade_coadmin"
 )
@@ -302,6 +304,11 @@ type Command struct {
 // Store abstracts persistence across Firestore (production) and SQLite (local dev/tests).
 type Store interface {
 	Close() error
+
+	// Platform super-admins
+	ListSuperAdminSubs(ctx context.Context) ([]string, error)
+	AddSuperAdmin(ctx context.Context, userSub string) error
+	RemoveSuperAdmin(ctx context.Context, userSub string) error
 
 	// Invite codes
 	CreateInviteCode(ctx context.Context, inv InviteCode) error

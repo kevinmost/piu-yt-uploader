@@ -126,6 +126,92 @@ func isAlreadyExistsErr(err error) bool {
 	return status.Code(err) == codes.AlreadyExists
 }
 
+type fsPlatformConfigDoc struct {
+	SuperAdminSubs []string  `firestore:"super_admin_subs"`
+	UpdatedAt      time.Time `firestore:"updated_at"`
+}
+
+func (s *FirestoreStore) platformConfigRef() *firestore.DocumentRef {
+	return s.client.Collection("platform_config").Doc("singleton")
+}
+
+// --- Platform super-admins ---
+
+func (s *FirestoreStore) ListSuperAdminSubs(ctx context.Context) ([]string, error) {
+	snap, err := s.platformConfigRef().Get(ctx)
+	if isNotFoundErr(err) {
+		return []string{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var doc fsPlatformConfigDoc
+	if err := snap.DataTo(&doc); err != nil {
+		return nil, err
+	}
+	return NormalizeIDs(doc.SuperAdminSubs), nil
+}
+
+func (s *FirestoreStore) AddSuperAdmin(ctx context.Context, userSub string) error {
+	sub := strings.TrimSpace(userSub)
+	if sub == "" {
+		return errors.New("super-admin sub is required")
+	}
+	ref := s.platformConfigRef()
+	return s.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		var doc fsPlatformConfigDoc
+		snap, err := tx.Get(ref)
+		if err != nil && !isNotFoundErr(err) {
+			return err
+		}
+		if err == nil {
+			if err := snap.DataTo(&doc); err != nil {
+				return err
+			}
+		}
+		doc.SuperAdminSubs = NormalizeIDs(append(doc.SuperAdminSubs, sub))
+		doc.UpdatedAt = time.Now().UTC()
+		return tx.Set(ref, doc)
+	})
+}
+
+func (s *FirestoreStore) RemoveSuperAdmin(ctx context.Context, userSub string) error {
+	sub := strings.TrimSpace(userSub)
+	if sub == "" {
+		return ErrNotFound
+	}
+	ref := s.platformConfigRef()
+	return s.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		snap, err := tx.Get(ref)
+		if isNotFoundErr(err) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		var doc fsPlatformConfigDoc
+		if err := snap.DataTo(&doc); err != nil {
+			return err
+		}
+		subs := NormalizeIDs(doc.SuperAdminSubs)
+		if !containsID(subs, sub) {
+			return ErrNotFound
+		}
+		if len(subs) <= 1 {
+			return ErrLastSuperAdmin
+		}
+		next := make([]string, 0, len(subs)-1)
+		for _, id := range subs {
+			if id != sub {
+				next = append(next, id)
+			}
+		}
+		doc.SuperAdminSubs = next
+		doc.UpdatedAt = time.Now().UTC()
+		return tx.Set(ref, doc)
+	})
+}
+
 // --- Invite codes ---
 
 func (s *FirestoreStore) CreateInviteCode(ctx context.Context, inv InviteCode) error {

@@ -135,10 +135,10 @@ mise run fnox:store-r2-credentials        # Cloudflare R2 bucket + 1-day (24h) l
 mise run fnox:store-gcloud-api-credentials # Google OAuth client (openid + youtube.upload ONLY)
 mise run deploy                           # builds Dockerfile, syncs Secret Manager secrets, deploys Cloud Run
 
-# Bootstrap your first super-admin (zero PII):
-# Visit <BASE_URL>/admin, sign in, copy your opaque Account ID (sub), then:
-fnox set HUB_SUPER_ADMIN_SUBS
-mise run deploy
+# First-time super-admin bootstrap (zero PII):
+# Run `mise run hub:logs` to copy the one-time SC-XXXX-XXXX bootstrap invite code,
+# visit <BASE_URL>/admin, sign in with Google, and redeem it under "Redeem Admin Invite".
+# From there you can mint one-time invite codes for additional super-admins or arcade owners.
 ```
 
 See **[docs/self-hosting.md](docs/self-hosting.md)** for the full walkthrough, custom domain DNS setup, GitHub Actions auto-deploy (`FNOX_AGE_KEY`), Google OAuth verification checklist, and environment variable reference.
@@ -156,7 +156,7 @@ mise install
 mise run web:install
 ```
 
-Run the server locally (SQLite + local disk blobs, reading optional OAuth, super-admin, and R2 settings from `fnox`):
+Run the server locally (SQLite + local disk blobs, reading optional OAuth and R2 settings from `fnox`):
 
 ```bash
 mise run dev
@@ -167,7 +167,6 @@ Or run the bare server without `fnox`:
 ```bash
 export GOOGLE_CLIENT_ID="..."
 export GOOGLE_CLIENT_SECRET="..."
-export SUPER_ADMIN_SUBS="..."   # copy your opaque Account ID (sub) from /admin after first sign-in
 mise run server:dev
 ```
 

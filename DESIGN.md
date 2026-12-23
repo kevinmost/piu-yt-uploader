@@ -49,13 +49,13 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
 
 2. **Zero Google PII (`openid` Only):**
    - Sign-in requests only `openid`, keying accounts by Google's opaque `sub` identifier. `email` and `profile` are never requested or stored.
-   - Super-admins are configured via `SUPER_ADMIN_SUBS` (comma-separated opaque `sub` IDs).
+   - Super-admins are stored in the database (`platform_config/singleton` in Firestore, `super_admins` table in SQLite). On startup with zero super-admins, the server logs a one-time `super_admin` bootstrap invite code (`SC-XXXX-XXXX`) redeemed via the same `/admin` invite flow used for inviting additional super-admins.
    - Players choose a per-cab `display_name` when requesting access; cab admins approve/block/promote members by display name without seeing any Google account data.
    - `https://www.googleapis.com/auth/youtube.upload` is requested incrementally only when a user opts to send a clip directly to YouTube.
 
 3. **Invite Codes & Optional Cab Join PINs:**
-   - One-time `invite_codes` support `arcade_create` (minted by super-admins) and `arcade_coadmin` (minted by arcade owners/admins).
-   - Redemption runs inside a transaction (`RunTransaction` in Firestore, SQL transaction in SQLite) to prevent double-redemption races.
+   - One-time `invite_codes` support `super_admin` (bootstrap or minted by existing super-admins), `arcade_create` (minted by super-admins), and `arcade_coadmin` (minted by arcade owners/admins).
+   - Redemption runs inside a transaction (`RunTransaction` in Firestore, SQL transaction in SQLite) to prevent double-redemption races; removing the last remaining super-admin is rejected.
    - Cabinets support an optional Join PIN (hashed at rest) to gate join requests to players physically at the machine.
 
 4. **Continuous OBS `.mkv` DVR & Safe Pruning:**

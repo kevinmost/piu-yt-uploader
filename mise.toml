@@ -140,7 +140,7 @@ description = "Create a deployer service account, ensure Firestore, and configur
 run = "fnox exec -- bash deploy/bootstrap-hub-sa.sh"
 
 [tasks.dev]
-description = "Run Stream Cab locally (SQLite + disk blobs) reading optional OAuth, admin, and R2 config from fnox"
+description = "Run Stream Cab locally (SQLite + disk blobs) reading optional OAuth and R2 config from fnox"
 depends = ["web:build"]
 run = """
 fnox exec -- sh -c '
@@ -150,7 +150,6 @@ fnox exec -- sh -c '
   export PUBLIC_BASE_URL="${LOCAL_URL}"
   export GOOGLE_CLIENT_ID="${HUB_GOOGLE_CLIENT_ID:-${GOOGLE_CLIENT_ID:-}}"
   export GOOGLE_CLIENT_SECRET="${HUB_GOOGLE_CLIENT_SECRET:-${GOOGLE_CLIENT_SECRET:-}}"
-  export SUPER_ADMIN_SUBS="${SUPER_ADMIN_SUBS:-${HUB_SUPER_ADMIN_SUBS:-}}"
   exec go run ./cmd/server
 '
 """
@@ -166,7 +165,6 @@ fnox exec -- sh -c '
   export PUBLIC_BASE_URL="${LOCAL_URL}"
   export GOOGLE_CLIENT_ID="${HUB_GOOGLE_CLIENT_ID:-${GOOGLE_CLIENT_ID:-}}"
   export GOOGLE_CLIENT_SECRET="${HUB_GOOGLE_CLIENT_SECRET:-${GOOGLE_CLIENT_SECRET:-}}"
-  export SUPER_ADMIN_SUBS="${SUPER_ADMIN_SUBS:-${HUB_SUPER_ADMIN_SUBS:-}}"
   exec go run ./cmd/server
 '
 """

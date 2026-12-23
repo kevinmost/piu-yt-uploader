@@ -70,7 +70,6 @@ var (
 
 // Config holds runtime configuration for the multi-tenant Stream Cab server.
 type Config struct {
-	SuperAdminSubs  []string
 	PublicBaseURL   string
 	SigningSecret   []byte
 	SessionTTL      time.Duration
@@ -135,7 +134,6 @@ func New(st cloudstore.Store, blobs cloudstore.BlobStore, g *auth.GoogleClient, 
 		copy(cp, cfg.SigningSecret)
 		cfg.SigningSecret = cp
 	}
-	cfg.SuperAdminSubs = cloudstore.NormalizeIDs(cfg.SuperAdminSubs)
 
 	mac := hmac.New(sha256.New, cfg.SigningSecret)
 	_, _ = mac.Write([]byte("oauth-state-cookie-v1"))
@@ -293,7 +291,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/platform/arcades", s.handlePlatformCreateArcade)
 	s.mux.HandleFunc("POST /api/platform/invites", s.handlePlatformCreateInvite)
 	s.mux.HandleFunc("DELETE /api/platform/invites/{code}", s.handlePlatformDeleteInvite)
+	s.mux.HandleFunc("POST /api/platform/redeem-invite", s.handlePlatformRedeemInvite)
 	s.mux.HandleFunc("POST /api/platform/redeem-coadmin", s.handlePlatformRedeemCoAdmin)
+	s.mux.HandleFunc("DELETE /api/platform/super-admins/{sub}", s.handlePlatformRemoveSuperAdmin)
 	s.mux.HandleFunc("DELETE /api/platform/arcades/{slug}", s.handlePlatformDeleteArcade)
 
 	// Arcade Player APIs (multi-tenant, strictly scoped by slug).
@@ -446,22 +446,87 @@ func (s *Server) serveNotFound(w http.ResponseWriter, slug string) {
 
 // --- Auth & membership helpers ---
 
-func (s *Server) isSuperAdmin(sub string) bool {
+func (s *Server) superAdminSubs(ctx context.Context) []string {
+	subs, err := s.store.ListSuperAdminSubs(ctx)
+	if err != nil {
+		s.cfg.Logger.Warn("ListSuperAdminSubs failed", "err", err)
+		return nil
+	}
+	return subs
+}
+
+func (s *Server) isSuperAdmin(ctx context.Context, sub string) bool {
 	target := strings.TrimSpace(sub)
 	if target == "" {
 		return false
 	}
-	return slices.ContainsFunc(s.cfg.SuperAdminSubs, func(id string) bool {
+	return slices.ContainsFunc(s.superAdminSubs(ctx), func(id string) bool {
 		return strings.TrimSpace(id) == target
 	})
 }
 
-func (s *Server) isArcadeOwner(a cloudstore.Arcade, sub string) bool {
-	return a.IsOwner(sub, s.cfg.SuperAdminSubs)
+func (s *Server) isArcadeOwner(ctx context.Context, a cloudstore.Arcade, sub string) bool {
+	return a.IsOwner(sub, s.superAdminSubs(ctx))
 }
 
-func (s *Server) isArcadeAdmin(a cloudstore.Arcade, sub string) bool {
-	return a.CanAdmin(sub, s.cfg.SuperAdminSubs)
+func (s *Server) isArcadeAdmin(ctx context.Context, a cloudstore.Arcade, sub string) bool {
+	return a.CanAdmin(sub, s.superAdminSubs(ctx))
+}
+
+// EnsureBootstrapSuperAdminInvite ensures an active one-time super_admin bootstrap invite code exists
+// and logs it whenever no super-admin is configured in the store.
+func (s *Server) EnsureBootstrapSuperAdminInvite(ctx context.Context) (string, bool, error) {
+	return s.ensureBootstrapSuperAdminInvite(ctx, true)
+}
+
+func (s *Server) ensureBootstrapSuperAdminInvite(ctx context.Context, logIfExisting bool) (string, bool, error) {
+	subs, err := s.store.ListSuperAdminSubs(ctx)
+	if err != nil {
+		return "", false, fmt.Errorf("list super-admins: %w", err)
+	}
+	if len(subs) > 0 {
+		return "", false, nil
+	}
+
+	now := time.Now().UTC()
+	existing, err := s.store.ListInviteCodes(ctx, cloudstore.InviteSuperAdmin, "")
+	if err != nil {
+		return "", false, fmt.Errorf("list super-admin invites: %w", err)
+	}
+	for _, inv := range existing {
+		if strings.TrimSpace(inv.RedeemedBySub) == "" && (inv.ExpiresAt.IsZero() || inv.ExpiresAt.After(now)) {
+			if logIfExisting {
+				s.logBootstrapInvite(inv)
+			}
+			return inv.Code, false, nil
+		}
+	}
+
+	inv, err := s.createUniqueInvite(ctx, cloudstore.InviteCode{
+		Kind:         cloudstore.InviteSuperAdmin,
+		Label:        "Initial bootstrap super-admin",
+		CreatedBySub: "system",
+	})
+	if err != nil {
+		return "", false, fmt.Errorf("create bootstrap super-admin invite: %w", err)
+	}
+	s.logBootstrapInvite(inv)
+	return inv.Code, true, nil
+}
+
+func (s *Server) logBootstrapInvite(inv cloudstore.InviteCode) {
+	adminURL := "/admin"
+	if s.cfg.PublicBaseURL != "" {
+		adminURL = s.cfg.PublicBaseURL + "/admin"
+	}
+	args := []any{
+		"bootstrap_invite_code", inv.Code,
+		"admin_url", adminURL,
+	}
+	if !inv.ExpiresAt.IsZero() {
+		args = append(args, "expires_at", inv.ExpiresAt.UTC().Format(time.RFC3339))
+	}
+	s.cfg.Logger.Warn("NO SUPER-ADMIN CONFIGURED — sign in at /admin and redeem this one-time bootstrap invite code", args...)
 }
 
 func (s *Server) cabAccess(ctx context.Context, arcade cloudstore.Arcade, cab cloudstore.Cab, sub string) (member cloudstore.CabMember, hasMember bool, isApproved bool, isCabAdmin bool) {
@@ -472,7 +537,7 @@ func (s *Server) cabAccess(ctx context.Context, arcade cloudstore.Arcade, cab cl
 	} else if !errors.Is(err, cloudstore.ErrNotFound) {
 		s.cfg.Logger.Warn("GetCabMember failed during access check", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
 	}
-	if s.isArcadeAdmin(arcade, sub) {
+	if s.isArcadeAdmin(ctx, arcade, sub) {
 		return member, hasMember, true, true
 	}
 	if hasMember && member.Status == cloudstore.MemberApproved {
@@ -880,16 +945,32 @@ func (s *Server) handleDirectoryLookup(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePlatformMe(w http.ResponseWriter, r *http.Request) {
+	superSubs, err := s.store.ListSuperAdminSubs(r.Context())
+	if err != nil {
+		s.cfg.Logger.Error("ListSuperAdminSubs failed in platform/me", "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load platform configuration."})
+		return
+	}
+	needsBootstrap := len(superSubs) == 0
+	if needsBootstrap {
+		if _, _, bootErr := s.ensureBootstrapSuperAdminInvite(r.Context(), false); bootErr != nil {
+			s.cfg.Logger.Warn("ensureBootstrapSuperAdminInvite failed in platform/me", "err", bootErr)
+		}
+	}
+
 	u, ok := s.currentUser(r)
 	if !ok {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"authenticated":    false,
 			"oauth_configured": s.oauthConfigured(),
+			"needs_bootstrap":  needsBootstrap,
 		})
 		return
 	}
 
-	isSuper := s.isSuperAdmin(u.GoogleSub)
+	isSuper := slices.ContainsFunc(superSubs, func(id string) bool {
+		return strings.TrimSpace(id) == strings.TrimSpace(u.GoogleSub)
+	})
 	myArcadesRaw, err := s.store.ListArcadesByAdminSub(r.Context(), u.GoogleSub)
 	if err != nil {
 		s.cfg.Logger.Error("ListArcadesByAdminSub failed in platform/me", "err", err)
@@ -904,6 +985,7 @@ func (s *Server) handlePlatformMe(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]any{
 		"authenticated":    true,
 		"oauth_configured": s.oauthConfigured(),
+		"needs_bootstrap":  needsBootstrap,
 		"user": map[string]any{
 			"sub": u.GoogleSub,
 		},
@@ -922,16 +1004,32 @@ func (s *Server) handlePlatformMe(w http.ResponseWriter, r *http.Request) {
 			allArcades = append(allArcades, s.toArcadeSummary(a))
 		}
 		resp["all_arcades"] = allArcades
+		resp["super_admin_subs"] = superSubs
 
-		invites, err := s.store.ListInviteCodes(r.Context(), cloudstore.InviteArcadeCreate, "")
+		createInvites, err := s.store.ListInviteCodes(r.Context(), cloudstore.InviteArcadeCreate, "")
 		if err != nil {
-			s.cfg.Logger.Error("ListInviteCodes failed in platform/me", "err", err)
+			s.cfg.Logger.Error("ListInviteCodes(arcade_create) failed in platform/me", "err", err)
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load invite codes."})
 			return
 		}
-		if invites == nil {
-			invites = []cloudstore.InviteCode{}
+		superInvites, err := s.store.ListInviteCodes(r.Context(), cloudstore.InviteSuperAdmin, "")
+		if err != nil {
+			s.cfg.Logger.Error("ListInviteCodes(super_admin) failed in platform/me", "err", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load invite codes."})
+			return
 		}
+		invites := make([]cloudstore.InviteCode, 0, len(createInvites)+len(superInvites))
+		invites = append(invites, createInvites...)
+		invites = append(invites, superInvites...)
+		slices.SortFunc(invites, func(a, b cloudstore.InviteCode) int {
+			if !a.CreatedAt.Equal(b.CreatedAt) {
+				if a.CreatedAt.After(b.CreatedAt) {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.Code, b.Code)
+		})
 		resp["invite_codes"] = invites
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -1022,7 +1120,7 @@ func (s *Server) handlePlatformCreateArcade(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	isSuper := s.isSuperAdmin(u.GoogleSub)
+	isSuper := s.isSuperAdmin(r.Context(), u.GoogleSub)
 	if !isSuper {
 		code := strings.ToUpper(strings.TrimSpace(req.InviteCode))
 		if code == "" {
@@ -1095,15 +1193,26 @@ func (s *Server) handlePlatformCreateInvite(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
 		return
 	}
-	if !s.isSuperAdmin(u.GoogleSub) {
+	if !s.isSuperAdmin(r.Context(), u.GoogleSub) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Super-admin access required."})
 		return
 	}
 	var req struct {
+		Kind  string `json:"kind"`
 		Label string `json:"label"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
+		return
+	}
+	var kind cloudstore.InviteKind
+	switch strings.ToLower(strings.TrimSpace(req.Kind)) {
+	case "", string(cloudstore.InviteArcadeCreate):
+		kind = cloudstore.InviteArcadeCreate
+	case string(cloudstore.InviteSuperAdmin):
+		kind = cloudstore.InviteSuperAdmin
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid invite kind. Expected arcade_create or super_admin."})
 		return
 	}
 	label := strings.TrimSpace(req.Label)
@@ -1112,12 +1221,12 @@ func (s *Server) handlePlatformCreateInvite(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	inv, err := s.createUniqueInvite(r.Context(), cloudstore.InviteCode{
-		Kind:         cloudstore.InviteArcadeCreate,
+		Kind:         kind,
 		Label:        label,
 		CreatedBySub: u.GoogleSub,
 	})
 	if err != nil {
-		s.cfg.Logger.Error("CreateInviteCode failed", "kind", cloudstore.InviteArcadeCreate, "err", err)
+		s.cfg.Logger.Error("CreateInviteCode failed", "kind", kind, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to create invite code."})
 		return
 	}
@@ -1130,7 +1239,7 @@ func (s *Server) handlePlatformDeleteInvite(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
 		return
 	}
-	if !s.isSuperAdmin(u.GoogleSub) {
+	if !s.isSuperAdmin(r.Context(), u.GoogleSub) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Super-admin access required."})
 		return
 	}
@@ -1145,6 +1254,98 @@ func (s *Server) handlePlatformDeleteInvite(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handlePlatformRedeemInvite(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.currentUser(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Please sign in with Google first."})
+		return
+	}
+	var req struct {
+		InviteCode string `json:"invite_code"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
+		return
+	}
+	code := strings.ToUpper(strings.TrimSpace(req.InviteCode))
+	if code == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invite code is required."})
+		return
+	}
+
+	inv, err := s.store.GetInviteCode(r.Context(), code)
+	if errors.Is(err, cloudstore.ErrNotFound) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Invalid, expired, or already-used invite code."})
+		return
+	}
+	if err != nil {
+		s.cfg.Logger.Error("GetInviteCode failed during redeem", "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to look up invite code."})
+		return
+	}
+
+	switch inv.Kind {
+	case cloudstore.InviteSuperAdmin:
+		if inv.CreatedBySub == "system" {
+			subs, err := s.store.ListSuperAdminSubs(r.Context())
+			if err != nil {
+				s.cfg.Logger.Error("ListSuperAdminSubs failed during bootstrap redeem", "err", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to verify platform state."})
+				return
+			}
+			if len(subs) > 0 {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "This bootstrap code is no longer valid because a super-admin is already configured."})
+				return
+			}
+		}
+		if _, err := s.store.RedeemInviteCode(r.Context(), code, u.GoogleSub, cloudstore.InviteSuperAdmin, ""); err != nil {
+			if errors.Is(err, cloudstore.ErrInviteInvalid) {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "Invalid, expired, or already-used invite code."})
+				return
+			}
+			s.cfg.Logger.Error("RedeemInviteCode failed during super-admin redeem", "err", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to redeem invite code."})
+			return
+		}
+		if err := s.store.AddSuperAdmin(r.Context(), u.GoogleSub); err != nil {
+			s.cfg.Logger.Error("AddSuperAdmin failed during redeem", "err", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to grant super-admin access."})
+			return
+		}
+		if inv.CreatedBySub == "system" {
+			if others, err := s.store.ListInviteCodes(r.Context(), cloudstore.InviteSuperAdmin, ""); err == nil {
+				for _, other := range others {
+					if other.Code != inv.Code && other.CreatedBySub == "system" && strings.TrimSpace(other.RedeemedBySub) == "" {
+						_ = s.store.DeleteInviteCode(r.Context(), other.Code)
+					}
+				}
+			}
+		}
+		s.cfg.Logger.Info("Redeemed super-admin invite", "bootstrap", inv.CreatedBySub == "system")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"kind":           cloudstore.InviteSuperAdmin,
+			"is_super_admin": true,
+		})
+
+	case cloudstore.InviteArcadeCoAdmin:
+		arcade, statusCode, errMsg := s.redeemCoAdminCode(r.Context(), code, inv, u.GoogleSub)
+		if statusCode != 0 {
+			writeJSON(w, statusCode, map[string]any{"error": errMsg})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"kind":   cloudstore.InviteArcadeCoAdmin,
+			"arcade": s.toArcadeSummary(arcade),
+		})
+
+	case cloudstore.InviteArcadeCreate:
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "This is an arcade creation code — enter it in the 'Create a New Arcade' tab."})
+
+	default:
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Invalid, expired, or already-used invite code."})
+	}
 }
 
 func (s *Server) handlePlatformRedeemCoAdmin(w http.ResponseWriter, r *http.Request) {
@@ -1176,46 +1377,76 @@ func (s *Server) handlePlatformRedeemCoAdmin(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to look up invite code."})
 		return
 	}
-	if inv.Kind != cloudstore.InviteArcadeCoAdmin || strings.TrimSpace(inv.ArcadeSlug) == "" {
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": "This invite code is not a co-admin invite."})
+	arcade, statusCode, errMsg := s.redeemCoAdminCode(r.Context(), code, inv, u.GoogleSub)
+	if statusCode != 0 {
+		writeJSON(w, statusCode, map[string]any{"error": errMsg})
 		return
 	}
-
-	arcade, err := s.store.GetArcade(r.Context(), inv.ArcadeSlug)
-	if errors.Is(err, cloudstore.ErrNotFound) {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Target arcade no longer exists."})
-		return
-	}
-	if err != nil {
-		s.cfg.Logger.Error("GetArcade failed during co-admin redeem", "arcade", inv.ArcadeSlug, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load arcade."})
-		return
-	}
-
-	if _, err := s.store.RedeemInviteCode(r.Context(), code, u.GoogleSub, cloudstore.InviteArcadeCoAdmin, arcade.Slug); err != nil {
-		if errors.Is(err, cloudstore.ErrInviteInvalid) {
-			writeJSON(w, http.StatusForbidden, map[string]any{"error": "Invalid, expired, or already-used invite code."})
-			return
-		}
-		s.cfg.Logger.Error("RedeemInviteCode failed during co-admin redeem", "arcade", arcade.Slug, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to redeem invite code."})
-		return
-	}
-
-	if fresh, err := s.store.GetArcade(r.Context(), arcade.Slug); err == nil {
-		arcade = fresh
-	}
-	arcade.AdminSubs = cloudstore.NormalizeIDs(append(arcade.AdminSubs, u.GoogleSub))
-	arcade.UpdatedAt = time.Now().UTC()
-	if err := s.store.UpsertArcade(r.Context(), arcade); err != nil {
-		s.cfg.Logger.Error("UpsertArcade failed during co-admin redeem", "arcade", arcade.Slug, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to add co-admin to arcade."})
-		return
-	}
-	s.cfg.Logger.Info("Redeemed co-admin invite", "arcade", arcade.Slug)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"arcade": s.toArcadeSummary(arcade),
 	})
+}
+
+func (s *Server) redeemCoAdminCode(ctx context.Context, code string, inv cloudstore.InviteCode, userSub string) (cloudstore.Arcade, int, string) {
+	if inv.Kind != cloudstore.InviteArcadeCoAdmin || strings.TrimSpace(inv.ArcadeSlug) == "" {
+		return cloudstore.Arcade{}, http.StatusForbidden, "This invite code is not a co-admin invite."
+	}
+
+	arcade, err := s.store.GetArcade(ctx, inv.ArcadeSlug)
+	if errors.Is(err, cloudstore.ErrNotFound) {
+		return cloudstore.Arcade{}, http.StatusNotFound, "Target arcade no longer exists."
+	}
+	if err != nil {
+		s.cfg.Logger.Error("GetArcade failed during co-admin redeem", "arcade", inv.ArcadeSlug, "err", err)
+		return cloudstore.Arcade{}, http.StatusInternalServerError, "Failed to load arcade."
+	}
+
+	if _, err := s.store.RedeemInviteCode(ctx, code, userSub, cloudstore.InviteArcadeCoAdmin, arcade.Slug); err != nil {
+		if errors.Is(err, cloudstore.ErrInviteInvalid) {
+			return cloudstore.Arcade{}, http.StatusForbidden, "Invalid, expired, or already-used invite code."
+		}
+		s.cfg.Logger.Error("RedeemInviteCode failed during co-admin redeem", "arcade", arcade.Slug, "err", err)
+		return cloudstore.Arcade{}, http.StatusInternalServerError, "Failed to redeem invite code."
+	}
+
+	if fresh, err := s.store.GetArcade(ctx, arcade.Slug); err == nil {
+		arcade = fresh
+	}
+	arcade.AdminSubs = cloudstore.NormalizeIDs(append(arcade.AdminSubs, userSub))
+	arcade.UpdatedAt = time.Now().UTC()
+	if err := s.store.UpsertArcade(ctx, arcade); err != nil {
+		s.cfg.Logger.Error("UpsertArcade failed during co-admin redeem", "arcade", arcade.Slug, "err", err)
+		return cloudstore.Arcade{}, http.StatusInternalServerError, "Failed to add co-admin to arcade."
+	}
+	s.cfg.Logger.Info("Redeemed co-admin invite", "arcade", arcade.Slug)
+	return arcade, 0, ""
+}
+
+func (s *Server) handlePlatformRemoveSuperAdmin(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.currentUser(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
+		return
+	}
+	if !s.isSuperAdmin(r.Context(), u.GoogleSub) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Super-admin access required."})
+		return
+	}
+	targetSub := strings.TrimSpace(r.PathValue("sub"))
+	if err := s.store.RemoveSuperAdmin(r.Context(), targetSub); err != nil {
+		if errors.Is(err, cloudstore.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "Super-admin not found."})
+			return
+		}
+		if errors.Is(err, cloudstore.ErrLastSuperAdmin) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Cannot remove the last super-admin."})
+			return
+		}
+		s.cfg.Logger.Error("RemoveSuperAdmin failed", "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to remove super-admin."})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handlePlatformDeleteArcade(w http.ResponseWriter, r *http.Request) {
@@ -1235,7 +1466,7 @@ func (s *Server) handlePlatformDeleteArcade(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load arcade."})
 		return
 	}
-	if !s.isArcadeOwner(arcade, u.GoogleSub) {
+	if !s.isArcadeOwner(r.Context(), arcade, u.GoogleSub) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Only arcade owners or super-admins can delete an arcade."})
 		return
 	}
@@ -1398,7 +1629,7 @@ func (s *Server) handleArcadeMe(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := time.Now().UTC()
-	isArcadeAdmin := s.isArcadeAdmin(arcade, u.GoogleSub)
+	isArcadeAdmin := s.isArcadeAdmin(r.Context(), arcade, u.GoogleSub)
 	isAnyCabAdmin := isArcadeAdmin
 	cabViews := make([]cabView, 0, len(cabs))
 	for _, c := range cabs {
@@ -2166,8 +2397,8 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	isArcadeAdmin := s.isArcadeAdmin(arcade, u.GoogleSub)
-	isArcadeOwner := s.isArcadeOwner(arcade, u.GoogleSub)
+	isArcadeAdmin := s.isArcadeAdmin(r.Context(), arcade, u.GoogleSub)
+	isArcadeOwner := s.isArcadeOwner(r.Context(), arcade, u.GoogleSub)
 	now := time.Now().UTC()
 	activeUntil := now.Add(s.cfg.ActiveWindow)
 
@@ -2245,7 +2476,7 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
 		return
 	}
-	if !s.isArcadeAdmin(arcade, u.GoogleSub) {
+	if !s.isArcadeAdmin(r.Context(), arcade, u.GoogleSub) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Arcade admin access required."})
 		return
 	}
@@ -2307,7 +2538,7 @@ func (s *Server) handleAdminCreateCoAdminInvite(w http.ResponseWriter, r *http.R
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
 		return
 	}
-	if !s.isArcadeAdmin(arcade, u.GoogleSub) {
+	if !s.isArcadeAdmin(r.Context(), arcade, u.GoogleSub) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Arcade admin access required."})
 		return
 	}
@@ -2347,7 +2578,7 @@ func (s *Server) handleAdminDeleteCoAdminInvite(w http.ResponseWriter, r *http.R
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
 		return
 	}
-	if !s.isArcadeAdmin(arcade, u.GoogleSub) {
+	if !s.isArcadeAdmin(r.Context(), arcade, u.GoogleSub) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Arcade admin access required."})
 		return
 	}
@@ -2384,7 +2615,7 @@ func (s *Server) handleAdminCreateCab(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
 		return
 	}
-	if !s.isArcadeAdmin(arcade, u.GoogleSub) {
+	if !s.isArcadeAdmin(r.Context(), arcade, u.GoogleSub) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Arcade admin access required."})
 		return
 	}
@@ -2613,7 +2844,7 @@ func (s *Server) handleAdminDeleteCab(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
 		return
 	}
-	if !s.isArcadeAdmin(arcade, u.GoogleSub) {
+	if !s.isArcadeAdmin(r.Context(), arcade, u.GoogleSub) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Arcade admin access required."})
 		return
 	}

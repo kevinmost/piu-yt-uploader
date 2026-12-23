@@ -2,6 +2,7 @@ package cloudserver
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -92,13 +93,16 @@ func newAdminTestHarness(t *testing.T, extraCfg func(*Config)) *adminTestHarness
 		UserInfoURL:  googleSrv.URL + "/userinfo",
 	}
 
+	if err := st.AddSuperAdmin(context.Background(), "sub-super"); err != nil {
+		t.Fatalf("AddSuperAdmin: %v", err)
+	}
+
 	cfg := Config{
-		SuperAdminSubs: []string{"sub-super"},
-		PublicBaseURL:  "http://cloud.local",
-		SessionTTL:     24 * time.Hour,
-		IdlePollSec:    15,
-		ActivePollSec:  2,
-		ActiveWindow:   5 * time.Minute,
+		PublicBaseURL: "http://cloud.local",
+		SessionTTL:    24 * time.Hour,
+		IdlePollSec:   15,
+		ActivePollSec: 2,
+		ActiveWindow:  5 * time.Minute,
 	}
 	if extraCfg != nil {
 		extraCfg(&cfg)
@@ -535,10 +539,9 @@ func TestOAuthSetupPendingMode(t *testing.T) {
 	t.Cleanup(func() { _ = blobs.Close() })
 
 	srv := New(h.store, blobs, auth.NewGoogleClient("", "", "http://cloud.local/auth/google/callback"), Config{
-		SuperAdminSubs: []string{"sub-super"},
-		PublicBaseURL:  "http://cloud.local",
-		SessionTTL:     24 * time.Hour,
-		ServerVersion:  "v0.6.0",
+		PublicBaseURL: "http://cloud.local",
+		SessionTTL:    24 * time.Hour,
+		ServerVersion: "v0.6.1",
 	})
 	ts := httptest.NewServer(srv)
 	t.Cleanup(ts.Close)
@@ -563,5 +566,204 @@ func TestOAuthSetupPendingMode(t *testing.T) {
 	_ = loginResp.Body.Close()
 	if loginResp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("/auth/google/login = %d, want 503", loginResp.StatusCode)
+	}
+}
+
+func TestBootstrapAndSuperAdminInvites(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	mockGoogle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			_ = r.ParseForm()
+			code := r.FormValue("code")
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "tok-" + code,
+				"refresh_token": "ref-" + code,
+				"expires_in":    3600,
+			})
+		case "/userinfo":
+			authHeader := r.Header.Get("Authorization")
+			if !strings.HasPrefix(authHeader, "Bearer tok-") {
+				http.Error(w, "unknown token", http.StatusUnauthorized)
+				return
+			}
+			suffix := strings.TrimPrefix(authHeader, "Bearer tok-")
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sub": "sub-" + suffix,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(mockGoogle.Close)
+
+	key, err := crypto.LoadOrCreateKey("", filepath.Join(dir, "secret.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	box, err := crypto.NewBox(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := cloudstore.OpenSQLite(filepath.Join(dir, "cloud.db"), box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	blobs, err := cloudstore.OpenDiskBlobStore(filepath.Join(dir, "blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = blobs.Close() })
+
+	googleClient := &auth.GoogleClient{
+		ClientID:     "cid",
+		ClientSecret: "csec",
+		RedirectURL:  "http://cloud.local/auth/google/callback",
+		HTTPClient:   mockGoogle.Client(),
+		AuthURL:      mockGoogle.URL + "/auth",
+		TokenURL:     mockGoogle.URL + "/token",
+		UserInfoURL:  mockGoogle.URL + "/userinfo",
+	}
+
+	srv := New(st, blobs, googleClient, Config{
+		PublicBaseURL: "http://cloud.local",
+		SessionTTL:    24 * time.Hour,
+	})
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+
+	// 1. Fresh instance needs bootstrap.
+	meUnauthResp, _ := ts.Client().Get(ts.URL + "/api/platform/me")
+	var meUnauth map[string]any
+	_ = json.NewDecoder(meUnauthResp.Body).Decode(&meUnauth)
+	_ = meUnauthResp.Body.Close()
+	if meUnauth["needs_bootstrap"] != true {
+		t.Fatalf("expected needs_bootstrap=true, got %+v", meUnauth)
+	}
+
+	// EnsureBootstrapSuperAdminInvite reuses the existing active code.
+	code1, _, err := srv.EnsureBootstrapSuperAdminInvite(ctx)
+	if err != nil || code1 == "" {
+		t.Fatalf("EnsureBootstrapSuperAdminInvite #1 = (%q, %v)", code1, err)
+	}
+	code2, created2, err := srv.EnsureBootstrapSuperAdminInvite(ctx)
+	if err != nil || code2 != code1 || created2 {
+		t.Fatalf("EnsureBootstrapSuperAdminInvite #2 = (%q, %v, %v), want (%q, false, nil)", code2, created2, err, code1)
+	}
+
+	// Simulate a stray concurrent multi-instance system bootstrap invite.
+	if err := st.CreateInviteCode(ctx, cloudstore.InviteCode{
+		Code:         "SC-STRY-BOOT",
+		Kind:         cloudstore.InviteSuperAdmin,
+		Label:        "Stray boot code",
+		CreatedBySub: "system",
+		CreatedAt:    time.Now().UTC(),
+		ExpiresAt:    time.Now().UTC().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	firstCl, _ := loginClient(t, ts.URL, "first", "return_to=/admin")
+	secondCl, _ := loginClient(t, ts.URL, "second", "return_to=/admin")
+	thirdCl, _ := loginClient(t, ts.URL, "third", "return_to=/admin")
+
+	// Redeem bootstrap code.
+	redeemResp, _ := firstCl.Post(ts.URL+"/api/platform/redeem-invite", "application/json", bytes.NewBufferString(`{"invite_code":"`+code1+`"}`))
+	var redeemOut map[string]any
+	_ = json.NewDecoder(redeemResp.Body).Decode(&redeemOut)
+	_ = redeemResp.Body.Close()
+	if redeemResp.StatusCode != http.StatusOK || redeemOut["kind"] != "super_admin" || redeemOut["is_super_admin"] != true {
+		t.Fatalf("bootstrap redeem = %d %+v", redeemResp.StatusCode, redeemOut)
+	}
+
+	// Stray bootstrap code is rejected (403) once a super-admin exists.
+	strayResp, _ := secondCl.Post(ts.URL+"/api/platform/redeem-invite", "application/json", bytes.NewBufferString(`{"invite_code":"SC-STRY-BOOT"}`))
+	_ = strayResp.Body.Close()
+	if strayResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("stray bootstrap redeem status = %d, want 403", strayResp.StatusCode)
+	}
+
+	// Confirm needs_bootstrap=false and super_admin_subs populated.
+	meFirstResp, _ := firstCl.Get(ts.URL + "/api/platform/me")
+	var meFirst map[string]any
+	_ = json.NewDecoder(meFirstResp.Body).Decode(&meFirst)
+	_ = meFirstResp.Body.Close()
+	if meFirst["needs_bootstrap"] != false || meFirst["is_super_admin"] != true {
+		t.Fatalf("first me = %+v", meFirst)
+	}
+
+	// 2. Super-admin mints a super_admin invite and second user redeems it.
+	mintSuperResp, _ := firstCl.Post(ts.URL+"/api/platform/invites", "application/json", bytes.NewBufferString(`{"kind":"super_admin","label":"Co-owner"}`))
+	var mintSuperOut struct {
+		Invite cloudstore.InviteCode `json:"invite"`
+	}
+	_ = json.NewDecoder(mintSuperResp.Body).Decode(&mintSuperOut)
+	_ = mintSuperResp.Body.Close()
+	if mintSuperResp.StatusCode != http.StatusCreated || mintSuperOut.Invite.Kind != cloudstore.InviteSuperAdmin {
+		t.Fatalf("mint super_admin invite = %d %+v", mintSuperResp.StatusCode, mintSuperOut)
+	}
+
+	redeem2Resp, _ := secondCl.Post(ts.URL+"/api/platform/redeem-invite", "application/json", bytes.NewBufferString(`{"invite_code":"`+mintSuperOut.Invite.Code+`"}`))
+	_ = redeem2Resp.Body.Close()
+	if redeem2Resp.StatusCode != http.StatusOK {
+		t.Fatalf("second super_admin redeem = %d, want 200", redeem2Resp.StatusCode)
+	}
+
+	// Remove second super-admin succeeds; removing last remaining fails with 400.
+	del2Req, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/platform/super-admins/sub-second", nil)
+	del2Resp, _ := firstCl.Do(del2Req)
+	_ = del2Resp.Body.Close()
+	if del2Resp.StatusCode != http.StatusOK {
+		t.Fatalf("remove second super-admin = %d, want 200", del2Resp.StatusCode)
+	}
+	delLastReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/platform/super-admins/sub-first", nil)
+	delLastResp, _ := firstCl.Do(delLastReq)
+	_ = delLastResp.Body.Close()
+	if delLastResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("remove last super-admin = %d, want 400", delLastResp.StatusCode)
+	}
+
+	// 3. Unified redeem-invite handles arcade_coadmin and rejects arcade_create with 400.
+	mintArcadeResp, _ := firstCl.Post(ts.URL+"/api/platform/invites", "application/json", bytes.NewBufferString(`{"kind":"arcade_create","label":"Arc"}`))
+	var mintArcadeOut struct {
+		Invite cloudstore.InviteCode `json:"invite"`
+	}
+	_ = json.NewDecoder(mintArcadeResp.Body).Decode(&mintArcadeOut)
+	_ = mintArcadeResp.Body.Close()
+	if mintArcadeResp.StatusCode != http.StatusCreated || mintArcadeOut.Invite.Kind != cloudstore.InviteArcadeCreate {
+		t.Fatalf("mint arcade_create invite = %d %+v", mintArcadeResp.StatusCode, mintArcadeOut)
+	}
+
+	wrongTabResp, _ := thirdCl.Post(ts.URL+"/api/platform/redeem-invite", "application/json", bytes.NewBufferString(`{"invite_code":"`+mintArcadeOut.Invite.Code+`"}`))
+	_ = wrongTabResp.Body.Close()
+	if wrongTabResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("arcade_create via redeem-invite = %d, want 400", wrongTabResp.StatusCode)
+	}
+
+	createArcResp, _ := firstCl.Post(ts.URL+"/api/platform/arcades", "application/json", bytes.NewBufferString(`{"name":"Test Arc","slug":"test-arc","timezone":"UTC","title_prefix":"TA"}`))
+	_ = createArcResp.Body.Close()
+	if createArcResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create arcade = %d, want 201", createArcResp.StatusCode)
+	}
+	coInvResp, _ := firstCl.Post(ts.URL+"/api/arcades/test-arc/admin/coadmin-invites", "application/json", bytes.NewBufferString(`{"label":"Staff"}`))
+	var coInvOut struct {
+		Invite cloudstore.InviteCode `json:"invite"`
+	}
+	_ = json.NewDecoder(coInvResp.Body).Decode(&coInvOut)
+	_ = coInvResp.Body.Close()
+	if coInvResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create coadmin invite = %d, want 201", coInvResp.StatusCode)
+	}
+	redeemCoResp, _ := thirdCl.Post(ts.URL+"/api/platform/redeem-invite", "application/json", bytes.NewBufferString(`{"invite_code":"`+coInvOut.Invite.Code+`"}`))
+	var redeemCoOut map[string]any
+	_ = json.NewDecoder(redeemCoResp.Body).Decode(&redeemCoOut)
+	_ = redeemCoResp.Body.Close()
+	if redeemCoResp.StatusCode != http.StatusOK || redeemCoOut["kind"] != "arcade_coadmin" {
+		t.Fatalf("coadmin via redeem-invite = %d %+v", redeemCoResp.StatusCode, redeemCoOut)
 	}
 }

@@ -38,7 +38,7 @@ Project configuration and encrypted secrets live in [`fnox.toml`](../fnox.toml) 
    # Optional custom domain (omit to run on the Cloud Run *.run.app URL):
    fnox set HUB_BASE_URL           # e.g. https://example.com
    ```
-   *(You will populate `HUB_SUPER_ADMIN_SUBS` right after your first deploy by signing in once and copying your opaque Google `sub` ID—see [Section 6](#bootstrapping-hub_super_admin_subs).)*
+   *(No super-admin env var is needed—on first startup with zero super-admins, the server logs a one-time `SC-XXXX-XXXX` bootstrap invite code. See [Bootstrapping Your First Super-Admin](#bootstrapping-your-first-super-admin).)*
 
 3. Check that your `fnox` configuration parses cleanly:
    ```bash
@@ -141,25 +141,25 @@ On every deploy, `deploy/deploy-hub.sh`:
 4. Auto-ensures a persistent 32-byte hex AES-GCM encryption key secret (`stream-cab-encryption-key`) in Secret Manager—created **once** if missing and **never overwritten**—and binds `ENCRYPTION_KEY_HEX` to Cloud Run.
 5. Syncs `HUB_GOOGLE_CLIENT_ID` / `HUB_GOOGLE_CLIENT_SECRET` to Secret Manager (`GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`).
 6. If R2 secrets are configured, syncs `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` to Secret Manager and sets `R2_ACCOUNT_ID` and `R2_BUCKET`.
-7. Deploys Cloud Run with `STORE_BACKEND=firestore`, `GCP_PROJECT_ID`, `PUBLIC_BASE_URL`, `SUPER_ADMIN_SUBS`, and `GITHUB_REPO`.
+7. Deploys Cloud Run with `STORE_BACKEND=firestore`, `GCP_PROJECT_ID`, `PUBLIC_BASE_URL`, and `GITHUB_REPO`.
 8. Verifies public invoker access (`allUsers` → `roles/run.invoker`), alerting if a Google Workspace org policy blocks it.
 9. Checks/creates the Cloud Run domain mapping (when `HUB_BASE_URL` is a custom domain) and auto-syncs Cloudflare DNS records in **DNS Only** mode if `HUB_CLOUDFLARE_API_TOKEN` is set.
-10. Prints the exact OAuth Authorized redirect URI (`<PUBLIC_BASE_URL>/auth/google/callback`) and a bootstrap reminder if `HUB_SUPER_ADMIN_SUBS` is empty.
+10. Prints the exact OAuth Authorized redirect URI (`<PUBLIC_BASE_URL>/auth/google/callback`) and first-time bootstrap instructions.
 
-### Bootstrapping `HUB_SUPER_ADMIN_SUBS`
+### Bootstrapping Your First Super-Admin
 
-Because Stream Cab does not collect Google email addresses, super-admins are identified by their opaque Google `sub` Account ID:
+Super-admins are stored directly in the database (Firestore `platform_config/singleton` or SQLite `super_admins`). When the server starts with zero super-admins configured, it logs a one-time `SC-XXXX-XXXX` bootstrap invite code:
 
-1. After your first deploy, visit `https://example.com/admin` (or your `*.run.app/admin` URL).
-2. Sign in with Google (`openid` only).
-3. Copy your opaque **Account ID (`sub`)** displayed on `/admin`.
-4. Encrypt it into `fnox.toml` (comma-separate multiple `sub` IDs if needed) and redeploy:
+1. After your first deploy, run:
    ```bash
-   fnox set HUB_SUPER_ADMIN_SUBS
-   mise run deploy
+   mise run hub:logs
    ```
+   (When running locally, check stdout from `mise run dev`.)
+2. Copy the `bootstrap_invite_code` (`SC-XXXX-XXXX`) from the startup warning log line.
+3. Visit `https://example.com/admin` (or your `*.run.app/admin` URL) and sign in with Google (`openid` only).
+4. Redeem the code in the **Redeem Admin Invite** tab.
 
-Super-admins can generate one-time `arcade_create` invite codes and manage all arcades on the instance.
+Once redeemed, the bootstrap code (and any other unredeemed system bootstrap code from concurrent cold starts) is immediately invalidated. From the **Super-Admin** panel on `/admin`, you can mint one-time `super_admin` invite codes to add co-super-admins (redeemed via the exact same **Redeem Admin Invite** tab), remove other super-admins (at least one must remain), and issue `arcade_create` invite codes.
 
 ### Automatic Deploys via GitHub Actions
 
@@ -204,7 +204,6 @@ To remove the 100-user cap, hide the warning screen, and support YouTube Brand A
 | `GCP_PROJECT_ID` | Firestore only | — | GCP project hosting Firestore. |
 | `FIRESTORE_DATABASE_ID` | No | `(default)` | Optional Firestore database ID. |
 | `PUBLIC_BASE_URL` | Production | `http://localhost:<PORT>` | Public origin used for OAuth callbacks and links (e.g., `https://example.com`). |
-| `SUPER_ADMIN_SUBS` | Recommended | — | Comma-separated opaque Google `sub` IDs allowed to mint `arcade_create` invite codes and manage all arcades. |
 | `GOOGLE_CLIENT_ID` | Yes (for OAuth) | — | Google OAuth 2.0 Web Client ID (Secret Manager in prod). |
 | `GOOGLE_CLIENT_SECRET` | Yes (for OAuth) | — | Google OAuth 2.0 Web Client Secret (Secret Manager in prod). |
 | `ENCRYPTION_KEY_HEX` | Production | auto-generated file in `DATA_DIR` | 32-byte (64 hex chars) AES-256-GCM key for encrypting YouTube refresh tokens (`stream-cab-encryption-key` in Secret Manager). |

@@ -120,12 +120,6 @@ func main() {
 	}
 	defer blobs.Close()
 
-	rawSuperAdminSubs := strings.TrimSpace(os.Getenv("SUPER_ADMIN_SUBS"))
-	var superAdminSubs []string
-	if rawSuperAdminSubs != "" {
-		superAdminSubs = cloudstore.NormalizeIDs(strings.Split(rawSuperAdminSubs, ","))
-	}
-
 	secureCookies := strings.HasPrefix(strings.ToLower(publicBaseURL), "https://")
 	if v := os.Getenv("COOKIE_SECURE"); v != "" {
 		if b, parseErr := strconv.ParseBool(v); parseErr == nil {
@@ -138,17 +132,20 @@ func main() {
 
 	googleClient := auth.NewGoogleClient(googleClientID, googleClientSecret, publicBaseURL+"/auth/google/callback")
 	srv := cloudserver.New(st, blobs, googleClient, cloudserver.Config{
-		SuperAdminSubs: superAdminSubs,
-		PublicBaseURL:  publicBaseURL,
-		SigningSecret:  signingSum[:],
-		SessionTTL:     90 * 24 * time.Hour,
-		SecureCookies:  secureCookies,
-		IdlePollSec:    envInt("DAEMON_IDLE_POLL_SEC", 15),
-		ActivePollSec:  envInt("DAEMON_ACTIVE_POLL_SEC", 2),
-		Logger:         logger,
-		ServerVersion:  version,
-		ReleaseRepo:    releaseRepo,
+		PublicBaseURL: publicBaseURL,
+		SigningSecret: signingSum[:],
+		SessionTTL:    90 * 24 * time.Hour,
+		SecureCookies: secureCookies,
+		IdlePollSec:   envInt("DAEMON_IDLE_POLL_SEC", 15),
+		ActivePollSec: envInt("DAEMON_ACTIVE_POLL_SEC", 2),
+		Logger:        logger,
+		ServerVersion: version,
+		ReleaseRepo:   releaseRepo,
 	})
+
+	if _, _, err := srv.EnsureBootstrapSuperAdminInvite(ctx); err != nil {
+		logger.Error("Failed to ensure bootstrap super-admin invite", "err", err)
+	}
 
 	httpSrv := &http.Server{
 		Addr:              ":" + port,
@@ -169,7 +166,6 @@ func main() {
 		"backend", backend,
 		"r2_configured", r2Configured,
 		"public_url", publicBaseURL,
-		"super_admin_subs", len(superAdminSubs),
 		"log_level", logLevel.String(),
 	)
 
