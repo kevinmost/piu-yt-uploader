@@ -21,10 +21,22 @@ export interface DirectoryEntry {
   name: string;
 }
 
+export type InviteKind = "arcade_create" | "arcade_coadmin";
+
+export interface InviteCodeItem {
+  code: string;
+  kind: InviteKind;
+  arcade_slug?: string;
+  label?: string;
+  created_by_sub?: string;
+  redeemed_by_sub?: string;
+  redeemed_at?: string;
+  created_at: string;
+  expires_at: string;
+}
+
 export interface PlatformUser {
-  email: string;
-  name: string;
-  picture: string;
+  sub: string;
 }
 
 export interface PlatformArcadeSummary {
@@ -32,7 +44,7 @@ export interface PlatformArcadeSummary {
   name: string;
   timezone: string;
   title_prefix: string;
-  has_custom_oauth: boolean;
+  coadmin_count?: number;
   created_at?: string;
 }
 
@@ -41,10 +53,9 @@ export interface PlatformMeResponse {
   oauth_configured: boolean;
   user?: PlatformUser;
   is_super_admin: boolean;
-  can_create_arcade: boolean;
   my_arcades: PlatformArcadeSummary[];
-  approved_creators?: string[];
   all_arcades?: PlatformArcadeSummary[];
+  invite_codes?: InviteCodeItem[];
 }
 
 export interface SlugCheckResponse {
@@ -53,19 +64,23 @@ export interface SlugCheckResponse {
 }
 
 export interface CreateArcadeRequest {
+  invite_code?: string;
   name: string;
   slug: string;
   timezone: string;
   title_prefix: string;
-  admin_emails: string[];
 }
 
 export interface CreateArcadeResponse {
   arcade: PlatformArcadeSummary;
 }
 
-export interface ApprovedCreatorsResponse {
-  approved_creators: string[];
+export interface CreateInviteResponse {
+  invite: InviteCodeItem;
+}
+
+export interface RedeemCoAdminResponse {
+  arcade: PlatformArcadeSummary;
 }
 
 export interface ArcadeInfo {
@@ -73,59 +88,122 @@ export interface ArcadeInfo {
   name: string;
   timezone: string;
   title_prefix: string;
-  has_custom_oauth: boolean;
 }
 
 export interface UserProfile {
-  name: string;
-  email: string;
-  picture: string;
-  is_global_admin: boolean;
+  sub: string;
+  is_arcade_admin: boolean;
   is_any_cab_admin: boolean;
   youtube_connected: boolean;
   needs_reconnect: boolean;
 }
+
+export type MembershipStatus = "none" | "pending" | "approved" | "blocked";
+export type MembershipRole = "" | "member" | "admin";
 
 export interface CabView {
   id: string;
   name: string;
   online: boolean;
   obs_connected: boolean;
-  replay_buffer_active: boolean;
+  recording_active: boolean;
+  split_supported: boolean;
+  recording_error?: string;
+  dvr_chunk_count: number;
+  dvr_retention_hours: number;
+  dvr_span_sec: number;
   last_seen_at: string;
-  can_trigger: boolean;
+  has_join_pin: boolean;
+  membership_status: MembershipStatus;
+  membership_role: MembershipRole;
+  display_name: string;
   can_admin: boolean;
 }
 
-export interface ReplayItem {
-  id: string;
+export type CabMemberStatus = "pending" | "approved" | "blocked";
+export type CabMemberRole = "member" | "admin";
+
+export interface CabMemberView {
   cab_id: string;
-  filename: string;
-  size_bytes: number;
-  duration_sec: number;
-  recorded_at: string;
-  has_thumb: boolean;
-  has_timelapse: boolean;
+  arcade_slug: string;
+  user_sub: string;
+  display_name: string;
+  status: CabMemberStatus;
+  role: CabMemberRole;
   created_at: string;
-  thumb_url?: string;
-  timelapse_url?: string;
+  updated_at: string;
 }
 
-export type JobStatus = "queued" | "trimming" | "uploading" | "done" | "failed";
+export interface JoinCabRequest {
+  display_name: string;
+  pin: string;
+}
+
+export interface JoinCabResponse {
+  membership: CabMemberView;
+}
+
+export interface DVRChunkItem {
+  id: string;
+  filename: string;
+  start_time: string;
+  end_time: string;
+  duration_sec: number;
+  size_bytes: number;
+  sprite_url: string;
+  sprite_cols: number;
+  sprite_rows: number;
+  sprite_tile_w: number;
+  sprite_tile_h: number;
+  sprite_interval_sec: number;
+  sprite_frames: number;
+}
+
+export interface CabTimelineResponse {
+  cab: CabView;
+  chunks: DVRChunkItem[];
+}
+
+export type ClipStatus = "queued" | "extracting" | "uploading" | "ready" | "failed";
+
+export interface ClipItem {
+  id: string;
+  cab_id: string;
+  cab_name?: string;
+  title: string;
+  start_time: string;
+  end_time: string;
+  duration_sec: number;
+  size_bytes: number;
+  bytes_uploaded: number;
+  status: ClipStatus;
+  status_detail: string;
+  error_message?: string;
+  video_url?: string;
+  download_url?: string;
+  created_at: string;
+  updated_at: string;
+  expires_at: string;
+}
+
+export interface ExtractClipRequest {
+  start_time: string;
+  end_time: string;
+  title: string;
+}
+
+export type JobStatus = "queued" | "uploading" | "done" | "failed";
 
 export interface JobItem {
   id: string;
   cab_id: string;
   cab_name?: string;
-  replay_id: string;
-  user_sub: string;
-  user_email?: string;
+  clip_id: string;
   title: string;
   status: JobStatus;
   status_detail: string;
   bytes_uploaded: number;
   bytes_total: number;
-  trimmed: boolean;
   duration_sec: number;
   youtube_video_id?: string;
   error_code?: string;
@@ -141,12 +219,8 @@ export interface MeResponse {
   arcade: ArcadeInfo;
   user?: UserProfile;
   cabs?: CabView[];
+  clips?: ClipItem[];
   jobs?: JobItem[];
-}
-
-export interface CabReplaysResponse {
-  cab: CabView;
-  replays: ReplayItem[];
 }
 
 export type CommandStatusValue = "pending" | "running" | "done" | "failed";
@@ -155,10 +229,9 @@ export interface CommandStatus {
   id: string;
   cab_id: string;
   type: string;
-  requested_by: string;
+  requested_by_sub: string;
   status: CommandStatusValue;
   status_detail?: string;
-  result_replay_id?: string;
   error_message?: string;
   created_at: string;
   updated_at: string;
@@ -168,75 +241,81 @@ export interface CommandStatus {
 export interface AdminArcadeSettings {
   slug: string;
   name: string;
-  owner_emails: string[];
-  admin_emails: string[];
   timezone: string;
   title_prefix: string;
-  has_custom_oauth: boolean;
-  oauth_client_id: string;
-  callback_url: string;
+  coadmin_count: number;
 }
 
 export interface AdminCabSummary {
   id: string;
   name: string;
-  allowed_emails: string[];
-  trigger_emails: string[];
-  admin_emails: string[];
   online: boolean;
   obs_connected: boolean;
-  replay_buffer_active: boolean;
+  recording_active: boolean;
+  split_supported: boolean;
+  recording_error?: string;
+  dvr_chunk_count: number;
+  dvr_retention_hours: number;
+  dvr_span_sec: number;
   obs_version?: string;
   daemon_version?: string;
   last_seen_at: string;
-  recent_replays_count: number;
+  has_join_pin: boolean;
   can_delete: boolean;
-}
-
-export interface AdminUserSummary {
-  google_sub: string;
-  email: string;
-  name: string;
-  picture: string;
-  created_at: string;
-  updated_at: string;
+  members: CabMemberView[];
 }
 
 export interface AdminOverviewResponse {
   arcade: AdminArcadeSettings;
   is_arcade_admin: boolean;
+  is_arcade_owner: boolean;
+  coadmin_invites?: InviteCodeItem[];
   server_version: string;
   desired_daemon_version: string;
   public_url: string;
   cabs: AdminCabSummary[];
-  recent_users: AdminUserSummary[];
 }
 
 export interface UpdateArcadeSettingsRequest {
   name: string;
-  admin_emails: string[];
   timezone: string;
   title_prefix: string;
-  oauth_client_id?: string;
-  oauth_client_secret?: string;
-  oauth_json?: string;
-  clear_custom_oauth?: boolean;
 }
 
 export interface UpdateArcadeSettingsResponse {
   arcade: AdminArcadeSettings;
 }
 
+export interface CreateCabRequest {
+  id: string;
+  name: string;
+  join_pin?: string;
+}
+
 export interface CreateCabResponse {
-  cab: {
-    id: string;
-    name: string;
-  };
+  cab: AdminCabSummary;
   cab_token?: string;
-  daemon_token?: string;
+}
+
+export interface UpdateCabRequest {
+  name: string;
+  join_pin?: string;
+  clear_join_pin?: boolean;
+}
+
+export interface UpdateCabResponse {
+  cab: AdminCabSummary;
+}
+
+export interface UpdateMemberRequest {
+  status: "approved" | "blocked";
+  role: "member" | "admin";
+}
+
+export interface UpdateMemberResponse {
+  member: CabMemberView;
 }
 
 export interface RotateTokenResponse {
   cab_token?: string;
-  daemon_token?: string;
 }

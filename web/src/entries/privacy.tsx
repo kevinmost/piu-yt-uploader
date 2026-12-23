@@ -9,43 +9,61 @@ function PrivacyPage() {
       <BrandHeader title="Privacy Policy" subtitle="Stream Cab" href="/" />
 
       <article className="space-y-6 rounded-2xl border border-border bg-surface p-6 text-sm leading-relaxed text-muted shadow-xl shadow-black/25 sm:p-8">
-        <p className="text-xs text-subtle">Last updated: December 22, 2026</p>
+        <p className="text-xs text-subtle">Last updated: December 23, 2026</p>
 
         <section className="space-y-2">
           <h2 className="text-base font-semibold text-ink">What Stream Cab does</h2>
           <p>
-            Stream Cab lets allowlisted arcade players preview short silent 5-minute time-lapses of
-            saved OBS replays from participating capture cabinets and upload their chosen replay
-            directly from the arcade capture PC to their own YouTube account as an{" "}
+            Stream Cab lets approved arcade players scrub 5-second storyboard sprite sheets from a
+            cabinet&apos;s rolling continuous DVR buffer, extract private 24-hour MP4 clips to
+            preview or download, and optionally upload a chosen clip directly from the arcade
+            capture PC to their own YouTube channel as an{" "}
             <code className="rounded bg-bg px-1.5 py-0.5 font-mono text-xs text-ink">unlisted</code>{" "}
             video.
           </p>
         </section>
 
         <section className="space-y-2.5">
-          <h2 className="text-base font-semibold text-ink">Google user data we access and why</h2>
+          <h2 className="text-base font-semibold text-ink">
+            Google user data we access (zero PII sign-in)
+          </h2>
           <ul className="list-disc space-y-2.5 pl-5">
             <li>
               <strong className="font-semibold text-ink">
-                Basic Google profile (
-                <code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">openid</code>,{" "}
-                <code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">email</code>,{" "}
-                <code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">profile</code>
+                Opaque sign-in identifier (
+                <code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">openid</code>
                 ):
               </strong>{" "}
-              Used solely to identify your session, check per-arcade and per-cabinet allowlists,
-              verify arcade administrator access, and display your own upload history.
+              Stream Cab does <strong className="font-semibold text-ink">not</strong> request your
+              Google email address, real name, or profile picture (<code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">email</code>{" "}
+              and{" "}
+              <code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">profile</code>{" "}
+              scopes are never requested). We store only Google&apos;s opaque account identifier (
+              <code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">sub</code>) to
+              keep your session signed in, track per-cabinet membership approvals, and associate
+              your private clips and optional YouTube upload jobs with your session.
             </li>
             <li>
               <strong className="font-semibold text-ink">
-                YouTube upload permission (
+                Per-cabinet self-chosen display name:
+              </strong>{" "}
+              When requesting access to a cabinet, you choose any display name (1–40 characters). It
+              is stored per cabinet and shown only to that cabinet&apos;s administrators so they can
+              approve or manage access without seeing your Google identity.
+            </li>
+            <li>
+              <strong className="font-semibold text-ink">
+                Optional YouTube upload permission (
                 <code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">
                   https://www.googleapis.com/auth/youtube.upload
                 </code>
                 ):
               </strong>{" "}
-              Used solely to upload the specific replay video you explicitly choose to your personal
-              YouTube channel (default privacy{" "}
+              Requested only if you explicitly click{" "}
+              <strong className="font-semibold text-ink">Connect YouTube to Upload</strong>.
+              Timeline scrubbing, private clip preview, and MP4 downloads work without granting
+              YouTube access. When connected, this scope is used solely to upload the specific clip
+              you choose to your personal YouTube channel (default privacy{" "}
               <code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">unlisted</code>
               ). Stream Cab cannot read, modify, or delete your existing YouTube videos, playlists,
               subscriptions, or comments.
@@ -81,8 +99,8 @@ function PrivacyPage() {
         <section className="space-y-2">
           <h2 className="text-base font-semibold text-ink">YouTube API Services</h2>
           <p>
-            Stream Cab uses YouTube API Services to upload replays that you choose to your YouTube
-            channel. By using those features, you acknowledge the{" "}
+            Stream Cab optionally uses YouTube API Services to upload clips that you choose to your
+            YouTube channel. By using those features, you acknowledge the{" "}
             <a
               href="https://policies.google.com/privacy"
               target="_blank"
@@ -109,18 +127,23 @@ function PrivacyPage() {
             Storage, encryption, retention &amp; deletion
           </h2>
           <p>
-            Player OAuth refresh tokens (and any optional custom arcade OAuth client secrets) are
-            encrypted at rest (AES-256-GCM) in Google Cloud Firestore. No OAuth client secrets or
-            long-lived refresh tokens are stored on capture PCs — when you start an upload, only a
-            short-lived access token is sent to the arcade capture PC so it can stream your chosen
-            full-resolution replay video directly to YouTube.
+            If you connect YouTube, your OAuth refresh token is encrypted at rest (AES-256-GCM) in
+            Google Cloud Firestore. No OAuth client secrets or long-lived refresh tokens are ever
+            stored on arcade capture PCs — when you start an upload, only a short-lived access token
+            is sent to the capture PC so it can stream your extracted MP4 directly to YouTube.
           </p>
           <p>
-            Silent 5-minute time-lapse previews and replay thumbnails are stored in{" "}
-            <strong className="font-semibold text-ink">Cloudflare R2</strong> with automatic
-            48-hour expiration. Full replay videos are never uploaded to or stored in Cloudflare R2
-            or the Stream Cab web server. Upload history records and allowlist entries are stored in
-            Google Cloud Firestore and managed by your arcade administrator.
+            5-second timeline JPEG sprite sheets and private extracted MP4 clips are stored in{" "}
+            <strong className="font-semibold text-ink">Cloudflare R2</strong> with automatic{" "}
+            <strong className="font-semibold text-ink">24-hour expiration</strong>. Private clips
+            are accessible only to the session that extracted them via short-lived signed URLs.
+            Full continuous MKV recordings remain on the participating arcade&apos;s local capture
+            PC (default 6-hour rolling retention).
+          </p>
+          <p>
+            Opaque account identifiers, invite codes, per-cabinet display names/membership states,
+            timeline manifests, clip metadata, and upload job history are stored in Google Cloud
+            Firestore.
           </p>
         </section>
 
@@ -137,8 +160,8 @@ function PrivacyPage() {
             >
               Google Account Permissions
             </a>{" "}
-            page. To request removal of your email from a cabinet allowlist or deletion of upload
-            history metadata, contact your arcade administrator directly or reach out to the
+            page. To request removal of your cabinet membership/display name or deletion of clip
+            and upload metadata, contact your arcade administrator directly or reach out to the
             operator of the Stream Cab instance you use.
           </p>
         </section>

@@ -1,8 +1,21 @@
-import { type ChangeEvent, type DragEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { APIError, type ArcadeAPI } from "../lib/api";
-import { copyToClipboard, formatSeenAgo, trimTrailingSlash } from "../lib/hub";
+import {
+  copyToClipboard,
+  formatExpiresIn,
+  formatRelativeTime,
+  formatSeenAgo,
+  formatSpanDuration,
+  trimTrailingSlash,
+} from "../lib/hub";
 import { ensureTimezoneOption, getSortedTimezones } from "../lib/timezones";
-import type { AdminArcadeSettings, AdminCabSummary, AdminUserSummary } from "../types";
+import type {
+  AdminArcadeSettings,
+  AdminCabSummary,
+  CabMemberRole,
+  CabMemberView,
+  InviteCodeItem,
+} from "../types";
 
 export interface AdminViewProps {
   api: ArcadeAPI;
@@ -15,23 +28,15 @@ export interface AdminViewProps {
   onCabsChanged?: () => void;
 }
 
-type CabUserRole = "admin" | "triggerer" | "uploader";
-
-interface CabUserRow {
-  id: string;
-  email: string;
-  role: CabUserRole;
-}
-
 interface CabDraft {
   name: string;
-  users: CabUserRow[];
+  joinPin: string;
+  clearJoinPin: boolean;
   dirty: boolean;
 }
 
 interface ArcadeSettingsDraft {
   name: string;
-  adminText: string;
   timezone: string;
   titlePrefix: string;
   dirty: boolean;
@@ -52,89 +57,15 @@ const ADMIN_POLL_INTERVAL_MS = 5000;
 const TEST_POLL_INTERVAL_MS = 750;
 const TEST_TIMEOUT_MS = 90_000;
 
-const ROLE_RANK: Record<CabUserRole, number> = {
-  admin: 0,
-  triggerer: 1,
-  uploader: 2,
-};
-
-let nextCabUserRowSeq = 1;
-function makeCabUserRow(email = "", role: CabUserRole = "uploader"): CabUserRow {
-  return { id: `row-${nextCabUserRowSeq++}`, email, role };
-}
-
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
-}
-
-function parseEmailLines(raw: string): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const part of raw.split(/[\r\n,]+/)) {
-    const email = part.trim();
-    if (!email) continue;
-    const key = email.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(email);
-  }
-  return out;
-}
-
-function allowlistsToRows(cab: {
-  allowed_emails?: string[];
-  trigger_emails?: string[];
-  admin_emails?: string[];
-}): CabUserRow[] {
-  const byEmail = new Map<string, CabUserRow>();
-  const add = (list: string[] | undefined, role: CabUserRole) => {
-    for (const raw of list || []) {
-      const email = raw.trim().toLowerCase();
-      if (!email) continue;
-      const existing = byEmail.get(email);
-      if (!existing || ROLE_RANK[role] < ROLE_RANK[existing.role]) {
-        byEmail.set(email, makeCabUserRow(email, role));
-      }
-    }
-  };
-  add(cab.admin_emails, "admin");
-  add(cab.trigger_emails, "triggerer");
-  add(cab.allowed_emails, "uploader");
-  return Array.from(byEmail.values()).sort((a, b) => {
-    const rankDiff = ROLE_RANK[a.role] - ROLE_RANK[b.role];
-    return rankDiff !== 0 ? rankDiff : a.email.localeCompare(b.email);
-  });
-}
-
-function rowsToAllowlists(rows: CabUserRow[]): {
-  admin_emails: string[];
-  trigger_emails: string[];
-  allowed_emails: string[];
-} {
-  const byEmail = new Map<string, CabUserRole>();
-  for (const row of rows) {
-    const email = row.email.trim().toLowerCase();
-    if (!email) continue;
-    const existing = byEmail.get(email);
-    if (!existing || ROLE_RANK[row.role] < ROLE_RANK[existing]) {
-      byEmail.set(email, row.role);
-    }
-  }
-  const admin_emails: string[] = [];
-  const trigger_emails: string[] = [];
-  const allowed_emails: string[] = [];
-  for (const [email, role] of byEmail.entries()) {
-    if (role === "admin") admin_emails.push(email);
-    else if (role === "triggerer") trigger_emails.push(email);
-    else allowed_emails.push(email);
-  }
-  return { admin_emails, trigger_emails, allowed_emails };
 }
 
 function draftFromCab(cab: AdminCabSummary): CabDraft {
   return {
     name: cab.name || "",
-    users: allowlistsToRows(cab),
+    joinPin: "",
+    clearJoinPin: false,
     dirty: false,
   };
 }
@@ -142,7 +73,6 @@ function draftFromCab(cab: AdminCabSummary): CabDraft {
 function draftFromArcade(arcade: AdminArcadeSettings): ArcadeSettingsDraft {
   return {
     name: arcade.name || "",
-    adminText: (arcade.admin_emails || []).join("\n"),
     timezone: arcade.timezone || "UTC",
     titlePrefix: arcade.title_prefix || "Cab Replay",
     dirty: false,
@@ -156,25 +86,13 @@ function formatUpdatedClock(d: Date): string {
 function badgeClasses(kind: "ok" | "warn" | "err" | "info"): { pill: string; dot: string } {
   switch (kind) {
     case "ok":
-      return {
-        pill: "border-ok/35 bg-ok/12 text-emerald-200",
-        dot: "bg-ok",
-      };
+      return { pill: "border-ok/35 bg-ok/12 text-emerald-200", dot: "bg-ok" };
     case "warn":
-      return {
-        pill: "border-warn/35 bg-warn/12 text-amber-200",
-        dot: "bg-warn",
-      };
+      return { pill: "border-warn/35 bg-warn/12 text-amber-200", dot: "bg-warn" };
     case "err":
-      return {
-        pill: "border-danger/35 bg-danger/12 text-red-200",
-        dot: "bg-danger",
-      };
+      return { pill: "border-danger/35 bg-danger/12 text-red-200", dot: "bg-danger" };
     case "info":
-      return {
-        pill: "border-border-strong bg-elevated text-muted",
-        dot: "bg-indigo-400",
-      };
+      return { pill: "border-border-strong bg-elevated text-muted", dot: "bg-indigo-400" };
   }
 }
 
@@ -196,17 +114,28 @@ function resultBannerClass(kind: "pending" | "ok" | "err"): string {
   return "border-accent/35 bg-accent/10 text-indigo-200";
 }
 
-function extractClientIDFromJSON(raw: string): string {
-  try {
-    const parsed = JSON.parse(raw) as {
-      web?: { client_id?: string };
-      installed?: { client_id?: string };
-      client_id?: string;
+function inviteState(inv: InviteCodeItem): { label: string; className: string; active: boolean } {
+  if (inv.redeemed_at && !inv.redeemed_at.startsWith("0001-")) {
+    return {
+      label: `Redeemed ${formatRelativeTime(inv.redeemed_at)}`,
+      className: "border-border-strong bg-elevated text-muted",
+      active: false,
     };
-    return parsed.web?.client_id || parsed.installed?.client_id || parsed.client_id || "";
-  } catch {
-    return "";
   }
+  const exp = new Date(inv.expires_at).getTime();
+  if (!Number.isNaN(exp) && exp < Date.now()) {
+    return {
+      label: "Expired",
+      className: "border-danger/30 bg-danger/10 text-red-200",
+      active: false,
+    };
+  }
+  const inLabel = formatExpiresIn(inv.expires_at);
+  return {
+    label: inLabel ? `Active · expires ${inLabel}` : "Active",
+    className: "border-ok/35 bg-ok/12 text-emerald-200",
+    active: true,
+  };
 }
 
 export function AdminView({
@@ -224,24 +153,21 @@ export function AdminView({
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsStatus, setSettingsStatus] = useState<StatusMessage | null>(null);
 
-  // Custom YouTube OAuth state
-  const [oauthClientID, setOAuthClientID] = useState("");
-  const [oauthClientSecret, setOAuthClientSecret] = useState("");
-  const [oauthJSON, setOAuthJSON] = useState("");
-  const [oauthFileName, setOAuthFileName] = useState("");
-  const [oauthDragActive, setOAuthDragActive] = useState(false);
-  const [savingOAuth, setSavingOAuth] = useState(false);
-  const [oauthStatus, setOAuthStatus] = useState<StatusMessage | null>(null);
-  const [redirectCopied, setRedirectCopied] = useState(false);
+  // Co-Admin invites
+  const [coAdminInvites, setCoAdminInvites] = useState<InviteCodeItem[]>([]);
+  const [inviteLabel, setInviteLabel] = useState("");
+  const [creatingInvite, setCreatingInvite] = useState(false);
+  const [freshInviteCode, setFreshInviteCode] = useState("");
+  const [copiedCode, setCopiedCode] = useState("");
+  const [revokingCodes, setRevokingCodes] = useState<Record<string, boolean>>({});
 
   const [cabs, setCabs] = useState<AdminCabSummary[]>([]);
   const [drafts, setDrafts] = useState<Record<string, CabDraft>>({});
-  const [users, setUsers] = useState<AdminUserSummary[]>([]);
   const [arcadeAdmin, setArcadeAdmin] = useState(initialIsArcadeAdmin);
   const [lastUpdated, setLastUpdated] = useState<string>("Auto-refreshing every 5s");
   const [refreshing, setRefreshing] = useState(false);
 
-  // Compact server status
+  // Server & daemon metadata
   const [serverVersion, setServerVersion] = useState("");
   const [desiredDaemonVersion, setDesiredDaemonVersion] = useState("");
   const [publicURL, setPublicURL] = useState("");
@@ -252,26 +178,25 @@ export function AdminView({
   const [playerLinkCopied, setPlayerLinkCopied] = useState(false);
   const [installCmdCopied, setInstallCmdCopied] = useState(false);
   const [serverURLCopied, setServerURLCopied] = useState(false);
-  const [copiedUserEmail, setCopiedUserEmail] = useState("");
 
   // Create cab state
   const [newCabID, setNewCabID] = useState("");
   const [newCabName, setNewCabName] = useState("");
+  const [newCabPin, setNewCabPin] = useState("");
   const [creatingCab, setCreatingCab] = useState(false);
 
   // Per-cab transient UI state
   const [testStates, setTestStates] = useState<Record<string, TestState>>({});
   const [savingCabs, setSavingCabs] = useState<Record<string, "saving" | "saved" | "failed">>({});
   const [deletingCabs, setDeletingCabs] = useState<Record<string, boolean>>({});
+  const [busyMembers, setBusyMembers] = useState<Record<string, boolean>>({});
 
   const mountedRef = useRef(true);
   const tokenCardRef = useRef<HTMLDivElement | null>(null);
-  const oauthFileInputRef = useRef<HTMLInputElement | null>(null);
-  const pendingFocusRowIDRef = useRef<string | null>(null);
-  const rowInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
   const timezoneOptions = useMemo(
-    () => ensureTimezoneOption(getSortedTimezones(), settingsDraft?.timezone || arcade?.timezone || "UTC"),
+    () =>
+      ensureTimezoneOption(getSortedTimezones(), settingsDraft?.timezone || arcade?.timezone || "UTC"),
     [arcade?.timezone, settingsDraft?.timezone],
   );
 
@@ -281,16 +206,6 @@ export function AdminView({
       mountedRef.current = false;
     };
   }, []);
-
-  useEffect(() => {
-    const targetID = pendingFocusRowIDRef.current;
-    if (!targetID) return;
-    const el = rowInputRefs.current[targetID];
-    if (el) {
-      el.focus();
-      pendingFocusRowIDRef.current = null;
-    }
-  }, [drafts]);
 
   useEffect(() => {
     setArcadeAdmin((prev) => prev || initialIsArcadeAdmin);
@@ -304,10 +219,10 @@ export function AdminView({
         if (!mountedRef.current) return;
 
         setArcadeAdmin(Boolean(data.is_arcade_admin));
+        setCoAdminInvites(data.coadmin_invites || []);
         setServerVersion(data.server_version || "");
         setDesiredDaemonVersion(data.desired_daemon_version || "");
         setPublicURL(trimTrailingSlash(data.public_url || ""));
-        setUsers(data.recent_users || []);
 
         if (data.arcade) {
           setArcade(data.arcade);
@@ -322,7 +237,6 @@ export function AdminView({
         const nextCabs = data.cabs || [];
         setCabs(nextCabs);
 
-        // Preserve unsaved form edits: only initialize/refresh non-dirty drafts.
         setDrafts((prev) => {
           const next: Record<string, CabDraft> = {};
           for (const cab of nextCabs) {
@@ -361,7 +275,6 @@ export function AdminView({
   const effectivePublicURL = trimTrailingSlash(publicURL || baseUrl || window.location.origin);
   const shareablePlayerURL = `${effectivePublicURL}/${encodeURIComponent(slug)}`;
   const installCommand = `irm https://raw.githubusercontent.com/${githubRepo || "kevinmost/stream-cab"}/main/scripts/install-daemon.ps1 | iex`;
-  const callbackURL = arcade?.callback_url || `${effectivePublicURL}/auth/google/callback`;
 
   const flashCopy = async (text: string, setFlag: (v: boolean) => void) => {
     if (!text) return;
@@ -373,25 +286,24 @@ export function AdminView({
     }
   };
 
+  const handleCopyInvite = async (code: string) => {
+    if (!code) return;
+    if (await copyToClipboard(code)) {
+      setCopiedCode(code);
+      window.setTimeout(() => {
+        if (mountedRef.current) {
+          setCopiedCode((curr) => (curr === code ? "" : curr));
+        }
+      }, 1500);
+    }
+  };
+
   const revealToken = (token: string) => {
     setRevealedToken(token);
     setTokenCopied(false);
     window.requestAnimationFrame(() => {
       tokenCardRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
     });
-  };
-
-  const handleCopyUserEmail = async (email: string) => {
-    if (!email) return;
-    const ok = await copyToClipboard(email);
-    if (ok) {
-      setCopiedUserEmail(email);
-      window.setTimeout(() => {
-        if (mountedRef.current) {
-          setCopiedUserEmail((curr) => (curr === email ? "" : curr));
-        }
-      }, 1500);
-    }
   };
 
   const updateSettingsField = (
@@ -419,18 +331,15 @@ export function AdminView({
     }
     setSavingSettings(true);
     try {
-      const adminEmails = parseEmailLines(settingsDraft.adminText);
       const res = await api.updateSettings({
         name: cleanName,
-        admin_emails: adminEmails,
         timezone: settingsDraft.timezone,
         title_prefix: settingsDraft.titlePrefix.trim() || "Cab Replay",
       });
       if (!mountedRef.current) return;
-      const updated = res.arcade;
-      setArcade(updated);
-      setSettingsDraft(draftFromArcade(updated));
-      onArcadeUpdated?.(updated.name);
+      setArcade(res.arcade);
+      setSettingsDraft(draftFromArcade(res.arcade));
+      onArcadeUpdated?.(res.arcade.name);
       setSettingsStatus({ kind: "ok", text: "✓ Arcade settings saved." });
     } catch (err) {
       if (mountedRef.current) {
@@ -444,137 +353,44 @@ export function AdminView({
     }
   };
 
-  const readOAuthFile = (file: File) => {
-    setOAuthStatus(null);
-    const reader = new FileReader();
-    reader.onload = () => {
-      const content = String(reader.result || "");
-      const detectedID = extractClientIDFromJSON(content);
-      if (!detectedID) {
-        setOAuthStatus({
-          kind: "err",
-          text: "Could not find client_id inside that JSON file. Upload the OAuth Web Client JSON downloaded from Google Cloud.",
-        });
-        return;
-      }
-      setOAuthJSON(content);
-      setOAuthFileName(file.name);
-      setOAuthClientID(detectedID);
-      setOAuthClientSecret("");
-      setOAuthStatus({
-        kind: "pending",
-        text: `Loaded ${file.name} (${detectedID}). Click Save Custom OAuth to apply.`,
-      });
-    };
-    reader.onerror = () => {
-      setOAuthStatus({ kind: "err", text: "Failed to read that JSON file." });
-    };
-    reader.readAsText(file);
-  };
-
-  const handleOAuthDrop = (e: DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    setOAuthDragActive(false);
-    const file = e.dataTransfer.files?.[0];
-    if (file) readOAuthFile(file);
-  };
-
-  const handleOAuthFileInput = (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) readOAuthFile(file);
-    e.target.value = "";
-  };
-
-  const handleSaveCustomOAuth = async () => {
-    if (!arcade) return;
-    setOAuthStatus(null);
-
-    const hasJSON = oauthJSON.trim() !== "";
-    const hasPair = oauthClientID.trim() !== "" && oauthClientSecret.trim() !== "";
-    if (!hasJSON && !hasPair) {
-      setOAuthStatus({
-        kind: "err",
-        text: "Drop a client_secret_*.json file or enter both Client ID and Client Secret.",
-      });
-      return;
-    }
-
-    const activeDraft = settingsDraft || draftFromArcade(arcade);
-    setSavingOAuth(true);
+  const handleCreateCoAdminInvite = async () => {
+    onAlert("");
+    setCreatingInvite(true);
     try {
-      const res = await api.updateSettings({
-        name: activeDraft.name.trim() || arcade.name,
-        admin_emails: parseEmailLines(activeDraft.adminText),
-        timezone: activeDraft.timezone || arcade.timezone,
-        title_prefix: activeDraft.titlePrefix.trim() || arcade.title_prefix || "Cab Replay",
-        ...(hasJSON
-          ? { oauth_json: oauthJSON }
-          : {
-              oauth_client_id: oauthClientID.trim(),
-              oauth_client_secret: oauthClientSecret.trim(),
-            }),
-      });
+      const { invite } = await api.createCoAdminInvite(inviteLabel.trim());
       if (!mountedRef.current) return;
-      setArcade(res.arcade);
-      setOAuthJSON("");
-      setOAuthFileName("");
-      setOAuthClientID("");
-      setOAuthClientSecret("");
-      setOAuthStatus({
-        kind: "ok",
-        text: "✓ Custom YouTube OAuth client saved (encrypted at rest). Players will reconnect on their next upload.",
-      });
+      setInviteLabel("");
+      setFreshInviteCode(invite.code);
+      setCoAdminInvites((prev) => [invite, ...prev]);
     } catch (err) {
       if (mountedRef.current) {
-        setOAuthStatus({
-          kind: "err",
-          text: `✗ ${err instanceof Error ? err.message : "Failed to save custom OAuth client."}`,
-        });
+        onAlert(err instanceof Error ? err.message : "Failed to generate Co-Admin invite.");
       }
     } finally {
-      if (mountedRef.current) setSavingOAuth(false);
+      if (mountedRef.current) setCreatingInvite(false);
     }
   };
 
-  const handleResetOAuth = async () => {
-    if (!arcade) return;
-    if (
-      !window.confirm(
-        "Reset this arcade back to the shared instance YouTube OAuth client? Custom credentials will be removed.",
-      )
-    ) {
-      return;
-    }
-    const activeDraft = settingsDraft || draftFromArcade(arcade);
-    setOAuthStatus(null);
-    setSavingOAuth(true);
+  const handleRevokeCoAdminInvite = async (code: string) => {
+    onAlert("");
+    setRevokingCodes((prev) => ({ ...prev, [code]: true }));
     try {
-      const res = await api.updateSettings({
-        name: activeDraft.name.trim() || arcade.name,
-        admin_emails: parseEmailLines(activeDraft.adminText),
-        timezone: activeDraft.timezone || arcade.timezone,
-        title_prefix: activeDraft.titlePrefix.trim() || arcade.title_prefix || "Cab Replay",
-        clear_custom_oauth: true,
-      });
+      await api.deleteCoAdminInvite(code);
       if (!mountedRef.current) return;
-      setArcade(res.arcade);
-      setOAuthJSON("");
-      setOAuthFileName("");
-      setOAuthClientID("");
-      setOAuthClientSecret("");
-      setOAuthStatus({
-        kind: "ok",
-        text: "✓ Reset to shared instance YouTube OAuth client.",
-      });
+      setCoAdminInvites((prev) => prev.filter((inv) => inv.code !== code));
+      if (freshInviteCode === code) setFreshInviteCode("");
     } catch (err) {
       if (mountedRef.current) {
-        setOAuthStatus({
-          kind: "err",
-          text: `✗ ${err instanceof Error ? err.message : "Failed to reset OAuth client."}`,
-        });
+        onAlert(err instanceof Error ? err.message : "Failed to revoke invite code.");
       }
     } finally {
-      if (mountedRef.current) setSavingOAuth(false);
+      if (mountedRef.current) {
+        setRevokingCodes((prev) => {
+          const next = { ...prev };
+          delete next[code];
+          return next;
+        });
+      }
     }
   };
 
@@ -582,18 +398,23 @@ export function AdminView({
     onAlert("");
     const id = newCabID.trim().toLowerCase();
     const name = newCabName.trim();
+    const pin = newCabPin.trim();
     if (!id) {
       onAlert("Enter a Cab ID (e.g. main-cab-1).");
       return;
     }
     setCreatingCab(true);
     try {
-      const data = await api.createCab(id, name);
+      const data = await api.createCab({
+        id,
+        name: name || id,
+        ...(pin ? { join_pin: pin } : {}),
+      });
       if (!mountedRef.current) return;
       setNewCabID("");
       setNewCabName("");
-      const token = data.cab_token || data.daemon_token || "";
-      if (token) revealToken(token);
+      setNewCabPin("");
+      if (data.cab_token) revealToken(data.cab_token);
       await loadOverview(true);
       onCabsChanged?.();
     } catch (err) {
@@ -605,64 +426,14 @@ export function AdminView({
     }
   };
 
-  const updateDraftName = (cabID: string, cab: AdminCabSummary, value: string) => {
+  const updateCabDraft = (cabID: string, cab: AdminCabSummary, patch: Partial<CabDraft>) => {
     setDrafts((prev) => {
       const base = prev[cabID] || draftFromCab(cab);
       return {
         ...prev,
         [cabID]: {
           ...base,
-          name: value,
-          dirty: true,
-        },
-      };
-    });
-  };
-
-  const addDraftUser = (cabID: string, cab: AdminCabSummary) => {
-    const row = makeCabUserRow("", "uploader");
-    pendingFocusRowIDRef.current = row.id;
-    setDrafts((prev) => {
-      const base = prev[cabID] || draftFromCab(cab);
-      return {
-        ...prev,
-        [cabID]: {
-          ...base,
-          users: [...base.users, row],
-          dirty: true,
-        },
-      };
-    });
-  };
-
-  const updateDraftUser = (
-    cabID: string,
-    cab: AdminCabSummary,
-    rowID: string,
-    patch: Partial<Pick<CabUserRow, "email" | "role">>,
-  ) => {
-    setDrafts((prev) => {
-      const base = prev[cabID] || draftFromCab(cab);
-      return {
-        ...prev,
-        [cabID]: {
-          ...base,
-          users: base.users.map((r) => (r.id === rowID ? { ...r, ...patch } : r)),
-          dirty: true,
-        },
-      };
-    });
-  };
-
-  const removeDraftUser = (cabID: string, cab: AdminCabSummary, rowID: string) => {
-    delete rowInputRefs.current[rowID];
-    setDrafts((prev) => {
-      const base = prev[cabID] || draftFromCab(cab);
-      return {
-        ...prev,
-        [cabID]: {
-          ...base,
-          users: base.users.filter((r) => r.id !== rowID),
+          ...patch,
           dirty: true,
         },
       };
@@ -671,25 +442,21 @@ export function AdminView({
 
   const handleSaveCab = async (cab: AdminCabSummary) => {
     const draft = drafts[cab.id] || draftFromCab(cab);
-    const lists = rowsToAllowlists(draft.users);
-    const payload = {
-      name: draft.name,
-      ...lists,
-    };
+    const cleanPin = draft.joinPin.trim();
     onAlert("");
     setSavingCabs((prev) => ({ ...prev, [cab.id]: "saving" }));
     try {
-      await api.updateCab(cab.id, payload);
+      const res = await api.updateCab(cab.id, {
+        name: draft.name.trim() || cab.id,
+        ...(draft.clearJoinPin ? { clear_join_pin: true } : cleanPin ? { join_pin: cleanPin } : {}),
+      });
       if (!mountedRef.current) return;
+      const updatedCab = res.cab;
+      setCabs((prev) => prev.map((c) => (c.id === cab.id ? updatedCab : c)));
       setDrafts((prev) => ({
         ...prev,
-        [cab.id]: {
-          name: payload.name,
-          users: allowlistsToRows(payload),
-          dirty: false,
-        },
+        [cab.id]: draftFromCab(updatedCab),
       }));
-      setCabs((prev) => prev.map((c) => (c.id === cab.id ? { ...c, ...payload } : c)));
       setSavingCabs((prev) => ({ ...prev, [cab.id]: "saved" }));
       onCabsChanged?.();
     } catch (err) {
@@ -709,6 +476,79 @@ export function AdminView({
     }
   };
 
+  const handleUpdateMember = async (
+    cabID: string,
+    member: CabMemberView,
+    status: "approved" | "blocked",
+    role: CabMemberRole,
+  ) => {
+    const key = `${cabID}:${member.user_sub}`;
+    onAlert("");
+    setBusyMembers((prev) => ({ ...prev, [key]: true }));
+    try {
+      const { member: updated } = await api.updateMember(cabID, member.user_sub, { status, role });
+      if (!mountedRef.current) return;
+      setCabs((prev) =>
+        prev.map((c) =>
+          c.id === cabID
+            ? {
+                ...c,
+                members: (c.members || []).map((m) =>
+                  m.user_sub === member.user_sub ? updated : m,
+                ),
+              }
+            : c,
+        ),
+      );
+      onCabsChanged?.();
+    } catch (err) {
+      if (mountedRef.current) {
+        onAlert(err instanceof Error ? err.message : "Failed to update member.");
+      }
+    } finally {
+      if (mountedRef.current) {
+        setBusyMembers((prev) => {
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      }
+    }
+  };
+
+  const handleDeleteMember = async (cabID: string, member: CabMemberView, actionLabel: string) => {
+    const key = `${cabID}:${member.user_sub}`;
+    onAlert("");
+    setBusyMembers((prev) => ({ ...prev, [key]: true }));
+    try {
+      await api.deleteMember(cabID, member.user_sub);
+      if (!mountedRef.current) return;
+      setCabs((prev) =>
+        prev.map((c) =>
+          c.id === cabID
+            ? {
+                ...c,
+                members: (c.members || []).filter((m) => m.user_sub !== member.user_sub),
+              }
+            : c,
+        ),
+      );
+      onCabsChanged?.();
+    } catch (err) {
+      if (mountedRef.current) {
+        onAlert(err instanceof Error ? err.message : `Failed to ${actionLabel} member.`);
+      }
+    } finally {
+      if (mountedRef.current) {
+        setBusyMembers((prev) => {
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      }
+    }
+  };
+
   const handleRotateToken = async (cab: AdminCabSummary) => {
     if (
       !window.confirm(
@@ -721,9 +561,8 @@ export function AdminView({
     try {
       const data = await api.rotateCabToken(cab.id);
       if (!mountedRef.current) return;
-      const token = data.cab_token || data.daemon_token || "";
-      if (token) {
-        revealToken(token);
+      if (data.cab_token) {
+        revealToken(data.cab_token);
       } else {
         onAlert("Failed to rotate token.");
       }
@@ -738,7 +577,7 @@ export function AdminView({
     const displayName = cab.name || cab.id;
     if (
       !window.confirm(
-        `Permanently delete cab "${displayName}" (${cab.id})? Its synced replay metadata will be removed and its daemon token will stop working.`,
+        `Permanently delete cab "${displayName}" (${cab.id})? Its timeline, memberships, and daemon token will stop working.`,
       )
     ) {
       return;
@@ -771,15 +610,15 @@ export function AdminView({
     }
   };
 
-  const handleTestTrigger = async (cab: AdminCabSummary) => {
+  const handleTestSplit = async (cab: AdminCabSummary) => {
     if (testStates[cab.id]?.testing) return;
     setTestStates((prev) => ({
       ...prev,
-      [cab.id]: { testing: true, kind: "pending", message: "Sending save_replay to daemon…" },
+      [cab.id]: { testing: true, kind: "pending", message: "Requesting DVR split…" },
     }));
 
     try {
-      const { command } = await api.triggerSave(cab.id);
+      const { command } = await api.splitDVR(cab.id);
       if (!command?.id) {
         if (mountedRef.current) {
           setTestStates((prev) => ({
@@ -825,6 +664,7 @@ export function AdminView({
           }
           throw pollErr;
         }
+
         if (cmd.status === "pending" || cmd.status === "running") {
           setTestStates((prev) => ({
             ...prev,
@@ -834,20 +674,19 @@ export function AdminView({
               message:
                 cmd.status_detail ||
                 (cmd.status === "running"
-                  ? "Cab daemon is saving replay…"
+                  ? "Splitting OBS MKV recording & generating sprite sheet…"
                   : "Queued — waiting for cab daemon…"),
             },
           }));
           continue;
         }
         if (cmd.status === "done") {
-          const rid = cmd.result_replay_id ? ` ${cmd.result_replay_id}` : "";
           setTestStates((prev) => ({
             ...prev,
             [cab.id]: {
               testing: false,
               kind: "ok",
-              message: `✓ ${cmd.status_detail || `Daemon triggered OBS & synced replay${rid}`}`,
+              message: `✓ ${cmd.status_detail || "OBS split the recording and synced the new DVR chunk!"}`,
             },
           }));
           finished = true;
@@ -860,7 +699,7 @@ export function AdminView({
             [cab.id]: {
               testing: false,
               kind: "err",
-              message: `✗ Failed: ${cmd.error_message || "Cab failed to save replay"}`,
+              message: `✗ Failed: ${cmd.error_message || "Cab failed to split recording"}`,
             },
           }));
           finished = true;
@@ -932,7 +771,8 @@ export function AdminView({
           </div>
         </div>
         <p className="mt-1 text-xs text-muted">
-          Share this unlisted link with players so they can preview &amp; upload their replays.
+          Share this unlisted link with players so they can request access, scrub the DVR timeline,
+          and extract private 24h clips.
         </p>
         <a
           href={shareablePlayerURL}
@@ -964,14 +804,14 @@ export function AdminView({
         </div>
       </div>
 
-      {/* Arcade Settings (arcade admin / super-admin only) */}
+      {/* Arcade Settings (arcade admin only) */}
       {arcadeAdmin && arcade && settingsDraft ? (
         <section className="space-y-4 rounded-2xl border border-border bg-surface p-4 shadow-md shadow-black/20 sm:p-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h3 className="text-sm font-semibold text-ink">Arcade Settings</h3>
               <p className="mt-0.5 text-xs text-muted">
-                Configure display name, arcade-level admins, timezone, and YouTube title prefix.
+                Configure display name, IANA timezone, and default clip/YouTube title prefix.
               </p>
             </div>
             {settingsDraft.dirty ? (
@@ -994,7 +834,7 @@ export function AdminView({
             </label>
 
             <label className="block space-y-1">
-              <span className="text-xs font-medium text-muted">Replay Title Prefix</span>
+              <span className="text-xs font-medium text-muted">Default Title Prefix</span>
               <input
                 type="text"
                 maxLength={60}
@@ -1007,7 +847,7 @@ export function AdminView({
           </div>
 
           <label className="block space-y-1">
-            <span className="text-xs font-medium text-muted">Timezone</span>
+            <span className="text-xs font-medium text-muted">IANA Timezone</span>
             <select
               value={settingsDraft.timezone}
               onChange={(e) => updateSettingsField("timezone", e.target.value)}
@@ -1019,23 +859,6 @@ export function AdminView({
                 </option>
               ))}
             </select>
-          </label>
-
-          <label className="block space-y-1">
-            <span className="text-xs font-medium text-muted">
-              Admin Google Emails (one per line or comma-separated)
-            </span>
-            <textarea
-              rows={2}
-              value={settingsDraft.adminText}
-              onChange={(e) => updateSettingsField("adminText", e.target.value)}
-              className="w-full rounded-xl border border-border bg-bg px-3 py-2 font-mono text-xs text-ink focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
-            />
-            {arcade.owner_emails?.length ? (
-              <span className="block text-[11px] text-subtle">
-                Owners: {arcade.owner_emails.join(", ")}
-              </span>
-            ) : null}
           </label>
 
           <div className="flex flex-wrap items-center gap-3">
@@ -1057,176 +880,113 @@ export function AdminView({
               {settingsStatus.text}
             </div>
           ) : null}
-
-          {/* Collapsible Optional Custom YouTube OAuth Client */}
-          <details className="group overflow-hidden rounded-xl border border-border bg-bg/50">
-            <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-4 py-3 text-xs font-semibold text-muted transition hover:text-ink">
-              <div className="flex flex-wrap items-center gap-2">
-                <span>Custom YouTube OAuth Client (Optional — High-Volume Arcades)</span>
-                {arcade.has_custom_oauth ? (
-                  <span className="rounded-full border border-ok/35 bg-ok/15 px-2 py-0.5 text-[10px] font-medium text-emerald-200">
-                    Custom Active
-                  </span>
-                ) : (
-                  <span className="rounded-full border border-border-strong bg-elevated px-2 py-0.5 text-[10px] font-medium text-muted">
-                    Shared Default
-                  </span>
-                )}
-              </div>
-              <span className="text-subtle transition group-open:rotate-180">▾</span>
-            </summary>
-
-            <div className="space-y-4 border-t border-border px-4 py-4">
-              <p className="text-xs leading-relaxed text-muted">
-                By default, this arcade uses the shared instance YouTube OAuth client with zero
-                setup required. High-volume arcades can optionally attach their own Google Cloud
-                OAuth Web Client for dedicated YouTube Data API upload quota.
-              </p>
-
-              {arcade.has_custom_oauth && arcade.oauth_client_id ? (
-                <div className="rounded-xl border border-ok/30 bg-ok/10 px-3 py-2 text-xs text-emerald-200">
-                  Active custom client ID:{" "}
-                  <code className="break-all font-mono">{arcade.oauth_client_id}</code>
-                </div>
-              ) : null}
-
-              <div className="space-y-1.5">
-                <div className="text-xs font-medium text-muted">Authorized Redirect URI</div>
-                <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border bg-surface px-3 py-2">
-                  <code className="min-w-0 flex-1 break-all font-mono text-xs text-ink">
-                    {callbackURL}
-                  </code>
-                  <button
-                    type="button"
-                    onClick={() => void flashCopy(callbackURL, setRedirectCopied)}
-                    className="shrink-0 rounded-lg border border-border-strong bg-elevated px-2.5 py-1 text-[11px] font-medium text-ink transition hover:bg-border"
-                  >
-                    {redirectCopied ? "Copied ✓" : "Copy URI"}
-                  </button>
-                </div>
-              </div>
-
-              <div
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  setOAuthDragActive(true);
-                }}
-                onDragLeave={() => setOAuthDragActive(false)}
-                onDrop={handleOAuthDrop}
-                className={`rounded-xl border border-dashed px-4 py-4 text-center transition ${
-                  oauthDragActive
-                    ? "border-accent bg-accent/10"
-                    : "border-border-strong bg-surface/60"
-                }`}
-              >
-                <input
-                  ref={oauthFileInputRef}
-                  type="file"
-                  accept="application/json,.json"
-                  onChange={handleOAuthFileInput}
-                  className="hidden"
-                />
-                <p className="text-xs text-muted">
-                  Drag and drop your{" "}
-                  <code className="rounded bg-bg px-1 py-0.5 font-mono text-[11px] text-ink">
-                    client_secret_*.json
-                  </code>{" "}
-                  file here, or{" "}
-                  <button
-                    type="button"
-                    onClick={() => oauthFileInputRef.current?.click()}
-                    className="font-semibold text-indigo-300 hover:text-indigo-200 hover:underline"
-                  >
-                    browse
-                  </button>
-                </p>
-                {oauthFileName ? (
-                  <div className="mt-2 inline-flex items-center gap-2 rounded-lg border border-indigo-400/35 bg-indigo-500/15 px-2.5 py-1 text-[11px] text-indigo-200">
-                    <span className="font-mono">{oauthFileName}</span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setOAuthJSON("");
-                        setOAuthFileName("");
-                        setOAuthClientID("");
-                      }}
-                      className="text-indigo-200/80 hover:text-white"
-                    >
-                      ✕
-                    </button>
-                  </div>
-                ) : null}
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <label className="block space-y-1">
-                  <span className="text-xs font-medium text-muted">Or Client ID</span>
-                  <input
-                    type="text"
-                    value={oauthClientID}
-                    onChange={(e) => {
-                      setOAuthJSON("");
-                      setOAuthFileName("");
-                      setOAuthClientID(e.target.value);
-                    }}
-                    placeholder="123456.apps.googleusercontent.com"
-                    autoComplete="off"
-                    className="w-full rounded-xl border border-border bg-surface px-3 py-2 font-mono text-xs text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
-                  />
-                </label>
-
-                <label className="block space-y-1">
-                  <span className="text-xs font-medium text-muted">Client Secret</span>
-                  <input
-                    type="password"
-                    value={oauthClientSecret}
-                    onChange={(e) => {
-                      setOAuthJSON("");
-                      setOAuthFileName("");
-                      setOAuthClientSecret(e.target.value);
-                    }}
-                    placeholder={oauthJSON ? "Loaded from JSON file" : "GOCSPX-..."}
-                    autoComplete="off"
-                    className="w-full rounded-xl border border-border bg-surface px-3 py-2 font-mono text-xs text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
-                  />
-                </label>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  disabled={savingOAuth}
-                  onClick={() => void handleSaveCustomOAuth()}
-                  className="rounded-xl bg-accent px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {savingOAuth ? "Saving…" : "Save Custom OAuth"}
-                </button>
-                {arcade.has_custom_oauth ? (
-                  <button
-                    type="button"
-                    disabled={savingOAuth}
-                    onClick={() => void handleResetOAuth()}
-                    className="rounded-xl border border-danger/40 bg-danger/15 px-3.5 py-1.5 text-xs font-semibold text-red-200 transition hover:bg-danger/25 disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    Reset to Shared OAuth
-                  </button>
-                ) : null}
-              </div>
-
-              {oauthStatus ? (
-                <div
-                  role="status"
-                  className={`rounded-xl border px-3 py-2 text-xs ${resultBannerClass(oauthStatus.kind)}`}
-                >
-                  {oauthStatus.text}
-                </div>
-              ) : null}
-            </div>
-          </details>
         </section>
       ) : null}
 
-      {/* One-time daemon token reveal */}
+      {/* Arcade Co-Admins (arcade admin only) */}
+      {arcadeAdmin && arcade ? (
+        <section className="space-y-4 rounded-2xl border border-border bg-surface p-4 shadow-md shadow-black/20 sm:p-5">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-ink">Arcade Co-Admins</h3>
+              <p className="mt-0.5 text-xs text-muted">
+                Generate a one-time invite code so another organizer can join as an arcade Co-Admin
+                from <span className="font-mono text-ink">/admin</span> — no Google emails needed.
+              </p>
+            </div>
+            <span className="rounded-full border border-border-strong bg-elevated px-2.5 py-0.5 text-[11px] font-medium text-muted">
+              {arcade.coadmin_count} {arcade.coadmin_count === 1 ? "co-admin" : "co-admins"}
+            </span>
+          </div>
+
+          <div className="flex flex-col gap-2 sm:flex-row">
+            <input
+              type="text"
+              maxLength={60}
+              value={inviteLabel}
+              onChange={(e) => setInviteLabel(e.target.value)}
+              placeholder="Optional label (e.g. Friday TO)"
+              className="min-w-0 flex-1 rounded-xl border border-border bg-bg px-3 py-2 text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
+            />
+            <button
+              type="button"
+              disabled={creatingInvite}
+              onClick={() => void handleCreateCoAdminInvite()}
+              className="shrink-0 rounded-xl bg-accent px-4 py-2 text-xs font-semibold text-white transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {creatingInvite ? "Generating…" : "Generate Co-Admin Invite"}
+            </button>
+          </div>
+
+          {freshInviteCode ? (
+            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-ok/35 bg-ok/10 px-3.5 py-2.5">
+              <span className="text-xs text-emerald-200">New code:</span>
+              <code className="flex-1 font-mono text-sm font-semibold tracking-wider text-white">
+                {freshInviteCode}
+              </code>
+              <button
+                type="button"
+                onClick={() => void handleCopyInvite(freshInviteCode)}
+                className="rounded-lg border border-ok/40 bg-elevated px-3 py-1 text-xs font-medium text-ink transition hover:bg-border"
+              >
+                {copiedCode === freshInviteCode ? "Copied ✓" : "Copy Code"}
+              </button>
+            </div>
+          ) : null}
+
+          {coAdminInvites.length > 0 ? (
+            <ul className="divide-y divide-border rounded-xl border border-border bg-bg/50">
+              {coAdminInvites.map((inv) => {
+                const st = inviteState(inv);
+                const revoking = Boolean(revokingCodes[inv.code]);
+                return (
+                  <li
+                    key={inv.code}
+                    className="flex flex-wrap items-center justify-between gap-2.5 px-3 py-2.5"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <code className="font-mono text-xs font-semibold text-ink">{inv.code}</code>
+                        <span
+                          className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${st.className}`}
+                        >
+                          {st.label}
+                        </span>
+                      </div>
+                      {inv.label ? (
+                        <div className="mt-0.5 truncate text-xs text-subtle">{inv.label}</div>
+                      ) : null}
+                    </div>
+                    {st.active ? (
+                      <div className="flex shrink-0 items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyInvite(inv.code)}
+                          className="rounded-lg border border-border-strong bg-elevated px-2.5 py-1 text-[11px] font-medium text-ink transition hover:bg-border"
+                        >
+                          {copiedCode === inv.code ? "Copied ✓" : "Copy"}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={revoking}
+                          onClick={() => void handleRevokeCoAdminInvite(inv.code)}
+                          className="rounded-lg border border-danger/40 bg-danger/15 px-2.5 py-1 text-[11px] font-semibold text-red-200 transition hover:bg-danger/25 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {revoking ? "Revoking…" : "Revoke"}
+                        </button>
+                      </div>
+                    ) : null}
+                  </li>
+                );
+              })}
+            </ul>
+          ) : (
+            <p className="text-xs text-subtle">No Co-Admin invite codes generated yet.</p>
+          )}
+        </section>
+      ) : null}
+
+      {/* One-time cab token reveal */}
       {revealedToken ? (
         <div
           ref={tokenCardRef}
@@ -1268,18 +1028,47 @@ export function AdminView({
         </div>
       ) : null}
 
-      {/* Windows Cab Daemon Installer card */}
-      <div className="rounded-2xl border border-border bg-surface p-4 shadow-md shadow-black/20">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h3 className="text-sm font-semibold text-ink">Windows Cab Daemon Setup</h3>
-            <p className="mt-0.5 text-xs text-muted">
-              Run in PowerShell on each cabinet&apos;s Windows OBS PC to install and connect the
-              daemon.
-            </p>
-          </div>
+      {/* OBS MKV DVR Setup Checklist + Windows Cab Daemon Setup */}
+      <div className="space-y-4 rounded-2xl border border-border bg-surface p-4 shadow-md shadow-black/20 sm:p-5">
+        <div>
+          <h3 className="text-sm font-semibold text-ink">
+            OBS MKV DVR &amp; Windows Cab Daemon Setup
+          </h3>
+          <p className="mt-0.5 text-xs text-muted">
+            Configure OBS continuous MKV recording once per PC, then run the PowerShell installer.
+          </p>
         </div>
-        <div className="mt-3 space-y-2.5">
+
+        <ol className="list-decimal space-y-1.5 rounded-xl border border-border bg-bg/60 py-3 pr-4 pl-8 text-xs leading-relaxed text-muted">
+          <li>
+            In OBS: <strong className="font-semibold text-ink">Settings → Output</strong> → Output
+            Mode: <strong className="font-semibold text-ink">Advanced</strong> → Recording tab.
+          </li>
+          <li>
+            Set <strong className="font-semibold text-ink">Recording Format</strong> to{" "}
+            <code className="rounded bg-elevated px-1.5 py-0.5 font-mono text-[11px] text-ink">
+              Matroska Video (.mkv)
+            </code>{" "}
+            <span className="text-subtle">
+              (avoid Hybrid MP4 — OBS has a known time-splitting bug)
+            </span>
+            .
+          </li>
+          <li>
+            If already streaming, choose{" "}
+            <code className="rounded bg-elevated px-1.5 py-0.5 font-mono text-[11px] text-ink">
+              (Use stream encoder)
+            </code>{" "}
+            for zero extra GPU/CPU encoding overhead.
+          </li>
+          <li>
+            Enable <strong className="font-semibold text-ink">Automatic File Splitting</strong>{" "}
+            (e.g. split every 5–10 minutes) and turn on{" "}
+            <strong className="font-semibold text-ink">Tools → WebSocket Server Settings</strong>.
+          </li>
+        </ol>
+
+        <div className="space-y-2.5">
           <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border bg-bg px-3 py-2">
             <code className="min-w-0 flex-1 break-all font-mono text-xs text-ink">
               {installCommand}
@@ -1308,11 +1097,11 @@ export function AdminView({
         </div>
       </div>
 
-      {/* Add New Cab (arcade admin only) */}
+      {/* Create Cab (arcade admin only) */}
       {arcadeAdmin ? (
-        <div className="rounded-2xl border border-border bg-surface p-4 shadow-md shadow-black/20">
+        <div className="rounded-2xl border border-border bg-surface p-4 shadow-md shadow-black/20 sm:p-5">
           <h3 className="text-sm font-semibold text-ink">Add New Cab</h3>
-          <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+          <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
             <input
               type="text"
               value={newCabID}
@@ -1324,8 +1113,16 @@ export function AdminView({
               type="text"
               value={newCabName}
               onChange={(e) => setNewCabName(e.target.value)}
-              placeholder="Display name (e.g. Main Arcade Cab #1)"
+              placeholder="Display name (e.g. Cab #1)"
               className="rounded-xl border border-border bg-bg px-3 py-2 text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
+            />
+            <input
+              type="text"
+              autoComplete="off"
+              value={newCabPin}
+              onChange={(e) => setNewCabPin(e.target.value)}
+              placeholder="Optional Join PIN"
+              className="rounded-xl border border-border bg-bg px-3 py-2 font-mono text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
             />
           </div>
           <button
@@ -1351,26 +1148,42 @@ export function AdminView({
             const testState = testStates[cab.id];
             const saveState = savingCabs[cab.id];
             const isDeleting = Boolean(deletingCabs[cab.id]);
-            const canTest = Boolean(
-              cab.online && cab.obs_connected && cab.replay_buffer_active && !testState?.testing,
+            const canTestSplit = Boolean(
+              cab.online &&
+                cab.obs_connected &&
+                cab.recording_active &&
+                cab.split_supported &&
+                !testState?.testing,
             );
 
             let testDisabledReason = "";
             if (!cab.online) testDisabledReason = "Daemon is offline";
             else if (!cab.obs_connected) testDisabledReason = "OBS is disconnected";
-            else if (!cab.replay_buffer_active) testDisabledReason = "OBS Replay Buffer is OFF";
+            else if (!cab.recording_active) testDisabledReason = "DVR Recording is OFF";
+            else if (!cab.split_supported) testDisabledReason = "OBS split is unavailable";
 
             const seen = formatSeenAgo(cab.last_seen_at);
             const daemonVer = cab.daemon_version || "";
             const daemonVersionMismatch = Boolean(
               cab.online && desiredDaemonVersion && daemonVer !== desiredDaemonVersion,
             );
-            const replayCount = Number(cab.recent_replays_count || 0);
+
+            const members = cab.members || [];
+            const pendingMembers = members.filter((m) => m.status === "pending");
+            const approvedMembers = members
+              .filter((m) => m.status === "approved")
+              .sort((a, b) => {
+                if (a.role !== b.role) return a.role === "admin" ? -1 : 1;
+                return a.display_name.localeCompare(b.display_name);
+              });
+            const blockedMembers = members.filter((m) => m.status === "blocked");
+
+            const bufferSummary = `${formatSpanDuration(cab.dvr_span_sec)} · ${cab.dvr_chunk_count} ${cab.dvr_chunk_count === 1 ? "chunk" : "chunks"} · retention ${cab.dvr_retention_hours || 6}h`;
 
             return (
               <article
                 key={cab.id}
-                className="rounded-2xl border border-border bg-surface p-4 shadow-md shadow-black/20"
+                className="space-y-4 rounded-2xl border border-border bg-surface p-4 shadow-md shadow-black/20 sm:p-5"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-base font-semibold text-ink">
@@ -1385,12 +1198,12 @@ export function AdminView({
                 </div>
 
                 {/* Live health badges */}
-                <div className="mt-2.5 flex flex-wrap gap-2">
+                <div className="flex flex-wrap gap-2">
                   {cab.online ? (
                     daemonVersionMismatch ? (
                       <HealthBadge
                         kind="warn"
-                        label={`Daemon ${daemonVer || "unknown"} → syncing to ${desiredDaemonVersion} (${seen})`}
+                        label={`Daemon ${daemonVer || "unknown"} → ${desiredDaemonVersion} (${seen})`}
                       />
                     ) : (
                       <HealthBadge
@@ -1418,175 +1231,326 @@ export function AdminView({
                     <HealthBadge kind="err" label="OBS Disconnected" />
                   )}
 
-                  {cab.online && cab.obs_connected && cab.replay_buffer_active ? (
-                    <HealthBadge kind="ok" label="Replay Buffer Active" />
+                  {cab.online && cab.obs_connected && cab.recording_active ? (
+                    <HealthBadge kind="ok" label="DVR Recording Active" />
                   ) : (
-                    <HealthBadge kind="warn" label="Replay Buffer OFF" />
+                    <HealthBadge kind="warn" label="DVR Recording OFF" />
                   )}
 
-                  <HealthBadge
-                    kind="info"
-                    label={`${replayCount} ${replayCount === 1 ? "replay" : "replays"} (48h)`}
-                  />
+                  <HealthBadge kind="info" label={bufferSummary} />
+
+                  {cab.has_join_pin ? <HealthBadge kind="info" label="PIN Protected" /> : null}
                 </div>
 
-                {/* Test trigger */}
-                <div className="mt-3 flex flex-wrap items-center gap-2.5">
-                  <button
-                    type="button"
-                    disabled={!canTest}
-                    title={
-                      testDisabledReason
-                        ? `Cannot test trigger: ${testDisabledReason}`
-                        : "Send save_replay to daemon and verify OBS saves & syncs a replay"
-                    }
-                    onClick={() => void handleTestTrigger(cab)}
-                    className="rounded-xl border border-border-strong bg-elevated px-3 py-1.5 text-xs font-semibold text-ink transition hover:bg-border disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    {testState?.testing ? "Testing…" : "Test Trigger OBS Save"}
-                  </button>
-                  {testDisabledReason && !testState?.testing ? (
-                    <span className="text-xs text-subtle">{testDisabledReason}</span>
-                  ) : null}
-                </div>
-
-                {testState?.kind && testState.message ? (
+                {/* Prominent recording error warning */}
+                {cab.recording_error ? (
                   <div
-                    role="status"
-                    className={`mt-2.5 flex items-center gap-2 rounded-xl border px-3 py-2 text-xs ${resultBannerClass(testState.kind)}`}
+                    role="alert"
+                    className="rounded-xl border border-warn/45 bg-warn/12 px-3.5 py-2.5 text-xs leading-relaxed text-amber-200"
                   >
-                    {testState.kind === "pending" ? (
-                      <span
-                        className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-indigo-400"
-                        aria-hidden="true"
-                      />
-                    ) : null}
-                    <span>{testState.message}</span>
+                    <strong className="font-semibold">Recording warning:</strong>{" "}
+                    {cab.recording_error}
                   </div>
                 ) : null}
 
-                {/* Editable form fields */}
-                <div className="mt-4 space-y-4">
-                  <div>
-                    <label
-                      htmlFor={`cab-name-${cab.id}`}
-                      className="mb-1 block text-xs font-medium text-muted"
+                {/* Test DVR Split */}
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <button
+                      type="button"
+                      disabled={!canTestSplit}
+                      title={
+                        testDisabledReason
+                          ? `Cannot test DVR split: ${testDisabledReason}`
+                          : "Ask OBS to split the active recording and verify a new DVR chunk syncs"
+                      }
+                      onClick={() => void handleTestSplit(cab)}
+                      className="rounded-xl border border-border-strong bg-elevated px-3 py-1.5 text-xs font-semibold text-ink transition hover:bg-border disabled:cursor-not-allowed disabled:opacity-50"
                     >
-                      Display Name
-                    </label>
-                    <input
-                      id={`cab-name-${cab.id}`}
-                      type="text"
-                      value={draft.name}
-                      onChange={(e) => updateDraftName(cab.id, cab, e.target.value)}
-                      className="w-full rounded-xl border border-border bg-bg px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
-                    />
+                      {testState?.testing ? "Splitting…" : "Test DVR Split"}
+                    </button>
+                    {testDisabledReason && !testState?.testing ? (
+                      <span className="text-xs text-subtle">{testDisabledReason}</span>
+                    ) : null}
                   </div>
 
-                  <div>
-                    <div className="mb-1.5 text-xs font-medium text-muted">Users &amp; Roles</div>
-                    <p className="mb-2.5 text-xs leading-relaxed text-subtle">
-                      <span className="font-semibold text-muted">Admin</span> — Edit cab users,
-                      settings, and daemon token (includes Triggerer &amp; Uploader).{" "}
-                      <span className="font-semibold text-muted">Triggerer</span> — Remotely
-                      trigger OBS Save Replay Buffer (includes Uploader).{" "}
-                      <span className="font-semibold text-muted">Uploader</span> — View saved
-                      replays and upload clips to YouTube.
-                    </p>
-
-                    <div className="rounded-xl border border-border bg-bg/60">
-                      {draft.users.length > 0 ? (
-                        <>
-                          <div className="flex items-center gap-2 border-b border-border px-3 py-1.5 text-[11px] font-medium uppercase tracking-wide text-subtle">
-                            <span className="min-w-0 flex-1">Email</span>
-                            <span className="w-32 shrink-0">Role</span>
-                            <span className="w-7 shrink-0" aria-hidden="true" />
-                          </div>
-                          <div className="divide-y divide-border/70">
-                            {draft.users.map((row) => (
-                              <div key={row.id} className="flex items-center gap-2 px-3 py-2">
-                                <input
-                                  ref={(el) => {
-                                    if (el) {
-                                      rowInputRefs.current[row.id] = el;
-                                    } else {
-                                      delete rowInputRefs.current[row.id];
-                                    }
-                                  }}
-                                  type="email"
-                                  list="arcade-recent-users"
-                                  aria-label="User email"
-                                  placeholder="player@example.com"
-                                  value={row.email}
-                                  onChange={(e) =>
-                                    updateDraftUser(cab.id, cab, row.id, { email: e.target.value })
-                                  }
-                                  className="min-w-0 flex-1 rounded-lg border border-border bg-bg px-2.5 py-1.5 font-mono text-xs text-ink placeholder:text-subtle/70 focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
-                                />
-                                <div className="flex shrink-0 items-center gap-2">
-                                  <select
-                                    aria-label="Role"
-                                    value={row.role}
-                                    onChange={(e) =>
-                                      updateDraftUser(cab.id, cab, row.id, {
-                                        role: e.target.value as CabUserRole,
-                                      })
-                                    }
-                                    className="w-32 rounded-lg border border-border bg-bg px-2.5 py-1.5 text-xs font-medium text-ink focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
-                                  >
-                                    <option value="admin">Admin</option>
-                                    <option value="triggerer">Triggerer</option>
-                                    <option value="uploader">Uploader</option>
-                                  </select>
-                                  <button
-                                    type="button"
-                                    aria-label="Remove user"
-                                    title="Remove user"
-                                    onClick={() => removeDraftUser(cab.id, cab, row.id)}
-                                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-transparent text-sm leading-none text-subtle transition hover:border-danger/35 hover:bg-danger/15 hover:text-red-200"
-                                  >
-                                    ×
-                                  </button>
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                        </>
-                      ) : (
-                        <div className="px-3 py-3 text-xs text-subtle">
-                          No cab-specific users yet. Arcade admins always have full access.
-                        </div>
-                      )}
-
-                      <div className="border-t border-border/80 px-3 py-2">
-                        <button
-                          type="button"
-                          onClick={() => addDraftUser(cab.id, cab)}
-                          className="rounded-lg border border-border-strong bg-elevated px-3 py-1 text-xs font-medium text-ink transition hover:bg-border"
-                        >
-                          + Add User
-                        </button>
-                      </div>
+                  {testState?.kind && testState.message ? (
+                    <div
+                      role="status"
+                      className={`flex items-center gap-2 rounded-xl border px-3 py-2 text-xs ${resultBannerClass(testState.kind)}`}
+                    >
+                      {testState.kind === "pending" ? (
+                        <span
+                          className="h-2 w-2 shrink-0 animate-pulse-dot rounded-full bg-indigo-400"
+                          aria-hidden="true"
+                        />
+                      ) : null}
+                      <span>{testState.message}</span>
                     </div>
+                  ) : null}
+                </div>
+
+                {/* Editable cab name + Join PIN */}
+                <div className="grid grid-cols-1 gap-3 rounded-xl border border-border bg-bg/50 p-3.5 sm:grid-cols-2">
+                  <label className="block space-y-1">
+                    <span className="text-xs font-medium text-muted">Display Name</span>
+                    <input
+                      type="text"
+                      value={draft.name}
+                      onChange={(e) => updateCabDraft(cab.id, cab, { name: e.target.value })}
+                      className="w-full rounded-xl border border-border bg-surface px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
+                    />
+                  </label>
+
+                  <div className="space-y-1.5">
+                    <label className="block space-y-1">
+                      <span className="text-xs font-medium text-muted">
+                        {cab.has_join_pin ? "Replace Join PIN" : "Set Join PIN (Optional)"}
+                      </span>
+                      <input
+                        type="text"
+                        autoComplete="off"
+                        disabled={draft.clearJoinPin}
+                        value={draft.joinPin}
+                        onChange={(e) =>
+                          updateCabDraft(cab.id, cab, {
+                            joinPin: e.target.value,
+                            clearJoinPin: false,
+                          })
+                        }
+                        placeholder={
+                          cab.has_join_pin
+                            ? "Leave blank to keep current PIN"
+                            : "Optional PIN players enter to join"
+                        }
+                        className="w-full rounded-xl border border-border bg-surface px-3 py-2 font-mono text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30 disabled:opacity-50"
+                      />
+                    </label>
+                    {cab.has_join_pin ? (
+                      <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-muted">
+                        <input
+                          type="checkbox"
+                          checked={draft.clearJoinPin}
+                          onChange={(e) =>
+                            updateCabDraft(cab.id, cab, {
+                              clearJoinPin: e.target.checked,
+                              joinPin: e.target.checked ? "" : draft.joinPin,
+                            })
+                          }
+                          className="h-3.5 w-3.5 rounded border-border accent-accent"
+                        />
+                        <span>Clear existing Join PIN</span>
+                      </label>
+                    ) : null}
+                  </div>
+
+                  <div className="flex flex-wrap gap-2 sm:col-span-2">
+                    <button
+                      type="button"
+                      disabled={saveState === "saving"}
+                      onClick={() => void handleSaveCab(cab)}
+                      className="rounded-xl bg-accent px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {saveState === "saving"
+                        ? "Saving…"
+                        : saveState === "saved"
+                          ? "Saved ✓"
+                          : saveState === "failed"
+                            ? "Save Failed"
+                            : "Save Changes"}
+                    </button>
                   </div>
                 </div>
 
-                {/* Actions */}
-                <div className="mt-4 flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    disabled={saveState === "saving"}
-                    onClick={() => void handleSaveCab(cab)}
-                    className="rounded-xl bg-accent px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    {saveState === "saving"
-                      ? "Saving…"
-                      : saveState === "saved"
-                        ? "Saved ✓"
-                        : saveState === "failed"
-                          ? "Save Failed"
-                          : "Save Changes"}
-                  </button>
+                {/* Pending Join Requests (ZERO PII: display_name + relative time only) */}
+                {pendingMembers.length > 0 ? (
+                  <div className="space-y-2 rounded-xl border border-warn/35 bg-warn/8 p-3.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <h4 className="text-xs font-semibold uppercase tracking-wide text-amber-200">
+                        Pending Join Requests ({pendingMembers.length})
+                      </h4>
+                    </div>
+                    <ul className="divide-y divide-warn/20">
+                      {pendingMembers.map((member) => {
+                        const busy = Boolean(busyMembers[`${cab.id}:${member.user_sub}`]);
+                        return (
+                          <li
+                            key={member.user_sub}
+                            className="flex flex-col gap-2.5 py-2.5 first:pt-1 last:pb-0 sm:flex-row sm:items-center sm:justify-between"
+                          >
+                            <div className="min-w-0">
+                              <div className="truncate text-sm font-semibold text-ink">
+                                {member.display_name}
+                              </div>
+                              <div className="text-[11px] text-amber-100/75">
+                                Requested {formatRelativeTime(member.created_at)}
+                              </div>
+                            </div>
+                            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() =>
+                                  void handleUpdateMember(cab.id, member, "approved", "member")
+                                }
+                                className="rounded-lg bg-ok/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 ring-1 ring-ok/40 transition hover:bg-ok/30 disabled:opacity-50"
+                              >
+                                Approve (Member)
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() =>
+                                  void handleUpdateMember(cab.id, member, "approved", "admin")
+                                }
+                                className="rounded-lg bg-accent/20 px-2.5 py-1 text-[11px] font-semibold text-indigo-200 ring-1 ring-accent/40 transition hover:bg-accent/30 disabled:opacity-50"
+                              >
+                                Approve (Admin)
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleDeleteMember(cab.id, member, "deny")}
+                                className="rounded-lg border border-border-strong bg-elevated px-2.5 py-1 text-[11px] font-medium text-muted transition hover:text-ink disabled:opacity-50"
+                              >
+                                Deny
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() =>
+                                  void handleUpdateMember(cab.id, member, "blocked", "member")
+                                }
+                                className="rounded-lg border border-danger/40 bg-danger/15 px-2.5 py-1 text-[11px] font-semibold text-red-200 transition hover:bg-danger/25 disabled:opacity-50"
+                              >
+                                Block
+                              </button>
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                ) : null}
+
+                {/* Members & Admins 2-column table */}
+                <div className="space-y-2">
+                  <div className="text-xs font-medium text-muted">
+                    Members &amp; Admins ({approvedMembers.length})
+                  </div>
+                  <div className="overflow-hidden rounded-xl border border-border bg-bg/60">
+                    {approvedMembers.length === 0 ? (
+                      <div className="px-3 py-3 text-xs text-subtle">
+                        No approved cabinet members yet. Arcade admins always have full access.
+                      </div>
+                    ) : (
+                      <table className="w-full text-left text-xs">
+                        <thead className="border-b border-border text-[11px] font-medium uppercase tracking-wide text-subtle">
+                          <tr>
+                            <th className="px-3 py-2">Display Name</th>
+                            <th className="px-3 py-2 text-right">Role &amp; Actions</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-border/70">
+                          {approvedMembers.map((member) => {
+                            const busy = Boolean(busyMembers[`${cab.id}:${member.user_sub}`]);
+                            return (
+                              <tr key={member.user_sub}>
+                                <td className="px-3 py-2.5 font-medium text-ink">
+                                  {member.display_name}
+                                </td>
+                                <td className="px-3 py-2.5">
+                                  <div className="flex flex-wrap items-center justify-end gap-2">
+                                    <select
+                                      aria-label={`Role for ${member.display_name}`}
+                                      disabled={busy}
+                                      value={member.role}
+                                      onChange={(e) =>
+                                        void handleUpdateMember(
+                                          cab.id,
+                                          member,
+                                          "approved",
+                                          e.target.value as CabMemberRole,
+                                        )
+                                      }
+                                      className="rounded-lg border border-border bg-surface px-2.5 py-1 text-xs font-medium text-ink focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30 disabled:opacity-50"
+                                    >
+                                      <option value="admin">Admin</option>
+                                      <option value="member">Member</option>
+                                    </select>
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() =>
+                                        void handleDeleteMember(cab.id, member, "remove")
+                                      }
+                                      className="rounded-lg border border-border-strong bg-elevated px-2.5 py-1 text-[11px] font-medium text-muted transition hover:text-ink disabled:opacity-50"
+                                    >
+                                      Remove
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() =>
+                                        void handleUpdateMember(
+                                          cab.id,
+                                          member,
+                                          "blocked",
+                                          "member",
+                                        )
+                                      }
+                                      className="rounded-lg border border-danger/40 bg-danger/15 px-2.5 py-1 text-[11px] font-semibold text-red-200 transition hover:bg-danger/25 disabled:opacity-50"
+                                    >
+                                      Block
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    )}
+                  </div>
+                </div>
+
+                {/* Collapsible Blocked Users */}
+                {blockedMembers.length > 0 ? (
+                  <details className="group overflow-hidden rounded-xl border border-border bg-bg/40">
+                    <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 text-xs font-medium text-muted transition hover:text-ink">
+                      <span>Blocked Users ({blockedMembers.length})</span>
+                      <span className="text-subtle transition group-open:rotate-180">▾</span>
+                    </summary>
+                    <ul className="divide-y divide-border/70 border-t border-border">
+                      {blockedMembers.map((member) => {
+                        const busy = Boolean(busyMembers[`${cab.id}:${member.user_sub}`]);
+                        return (
+                          <li
+                            key={member.user_sub}
+                            className="flex items-center justify-between gap-2 px-3 py-2"
+                          >
+                            <span className="truncate text-xs text-muted">
+                              {member.display_name}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() =>
+                                void handleUpdateMember(cab.id, member, "approved", "member")
+                              }
+                              className="shrink-0 rounded-lg border border-border-strong bg-elevated px-2.5 py-1 text-[11px] font-medium text-ink transition hover:bg-border disabled:opacity-50"
+                            >
+                              Unblock
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </details>
+                ) : null}
+
+                {/* Footer cab token / delete actions */}
+                <div className="flex flex-wrap gap-2 border-t border-border/60 pt-3">
                   <button
                     type="button"
                     onClick={() => void handleRotateToken(cab)}
@@ -1610,47 +1574,6 @@ export function AdminView({
           })}
         </div>
       )}
-
-      <datalist id="arcade-recent-users">
-        {users.map((u) => (
-          <option key={u.google_sub || u.email} value={u.email} />
-        ))}
-      </datalist>
-
-      {/* Recently Signed-In Users */}
-      <div className="rounded-2xl border border-border bg-surface p-4 shadow-md shadow-black/20">
-        <h3 className="text-sm font-semibold text-ink">Recently Signed-In Users</h3>
-        <p className="mt-1 text-xs text-muted">
-          Players associated with this arcade appear here so you can easily copy their Google email
-          into a cab allowlist.
-        </p>
-
-        {users.length === 0 ? (
-          <div className="mt-3 text-xs text-subtle">No users found for this arcade yet.</div>
-        ) : (
-          <div className="mt-3 divide-y divide-border">
-            {users.map((u) => (
-              <div
-                key={u.google_sub || u.email}
-                className="flex items-center justify-between gap-3 py-2.5"
-              >
-                <div className="min-w-0">
-                  <span className="break-all font-mono text-xs text-ink">{u.email}</span>
-                  {u.name ? <span className="ml-2 text-xs text-muted">({u.name})</span> : null}
-                </div>
-                <button
-                  type="button"
-                  title={`Copy ${u.email}`}
-                  onClick={() => void handleCopyUserEmail(u.email)}
-                  className="shrink-0 rounded-lg border border-border bg-elevated px-2.5 py-1 text-[11px] font-medium text-ink transition hover:border-border-strong hover:bg-border"
-                >
-                  {copiedUserEmail === u.email ? "Copied ✓" : "Copy"}
-                </button>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
     </div>
   );
 }

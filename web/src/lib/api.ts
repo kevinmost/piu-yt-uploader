@@ -1,19 +1,29 @@
 import type {
   AdminOverviewResponse,
-  ApprovedCreatorsResponse,
-  CabReplaysResponse,
+  CabTimelineResponse,
+  ClipItem,
   CommandStatus,
   CreateArcadeRequest,
   CreateArcadeResponse,
+  CreateCabRequest,
   CreateCabResponse,
+  CreateInviteResponse,
   DirectoryEntry,
+  ExtractClipRequest,
   JobItem,
+  JoinCabRequest,
+  JoinCabResponse,
   MeResponse,
   PlatformMeResponse,
+  RedeemCoAdminResponse,
   RotateTokenResponse,
   SlugCheckResponse,
   UpdateArcadeSettingsRequest,
   UpdateArcadeSettingsResponse,
+  UpdateCabRequest,
+  UpdateCabResponse,
+  UpdateMemberRequest,
+  UpdateMemberResponse,
 } from "../types";
 
 export class APIError extends Error {
@@ -63,11 +73,25 @@ export const platformAPI = {
     });
   },
 
-  setApprovedCreators(emails: string[]): Promise<ApprovedCreatorsResponse> {
-    return fetchJSON<ApprovedCreatorsResponse>("/api/platform/approved-creators", {
-      method: "PUT",
+  createInvite(label: string): Promise<CreateInviteResponse> {
+    return fetchJSON<CreateInviteResponse>("/api/platform/invites", {
+      method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ emails }),
+      body: JSON.stringify({ label }),
+    });
+  },
+
+  deleteInvite(code: string): Promise<{ ok: boolean }> {
+    return fetchJSON<{ ok: boolean }>(`/api/platform/invites/${encodeURIComponent(code)}`, {
+      method: "DELETE",
+    });
+  },
+
+  redeemCoAdmin(inviteCode: string): Promise<RedeemCoAdminResponse> {
+    return fetchJSON<RedeemCoAdminResponse>("/api/platform/redeem-coadmin", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ invite_code: inviteCode }),
     });
   },
 
@@ -102,26 +126,45 @@ export function createArcadeAPI(slug: string) {
       await fetchJSON<{ ok: boolean }>("/auth/logout", { method: "POST" });
     },
 
-    getReplays(cabID: string): Promise<CabReplaysResponse> {
-      return fetchJSON<CabReplaysResponse>(`${base}/cabs/${encodeURIComponent(cabID)}/replays`);
+    joinCab(cabID: string, payload: JoinCabRequest): Promise<JoinCabResponse> {
+      return fetchJSON<JoinCabResponse>(`${base}/cabs/${encodeURIComponent(cabID)}/join`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
     },
 
-    uploadReplay(cabID: string, replayID: string): Promise<{ job: JobItem }> {
-      return fetchJSON<{ job: JobItem }>(
-        `${base}/cabs/${encodeURIComponent(cabID)}/replays/${encodeURIComponent(replayID)}/upload`,
-        { method: "POST" },
+    getTimeline(cabID: string): Promise<CabTimelineResponse> {
+      return fetchJSON<CabTimelineResponse>(
+        `${base}/cabs/${encodeURIComponent(cabID)}/dvr/timeline`,
       );
     },
 
-    triggerSave(cabID: string): Promise<{ command: CommandStatus }> {
+    splitDVR(cabID: string): Promise<{ command: CommandStatus }> {
       return fetchJSON<{ command: CommandStatus }>(
-        `${base}/cabs/${encodeURIComponent(cabID)}/trigger-save`,
+        `${base}/cabs/${encodeURIComponent(cabID)}/dvr/split`,
         { method: "POST" },
       );
     },
 
     getCommand(cmdID: string): Promise<{ command: CommandStatus }> {
       return fetchJSON<{ command: CommandStatus }>(`${base}/commands/${encodeURIComponent(cmdID)}`);
+    },
+
+    extractClip(cabID: string, payload: ExtractClipRequest): Promise<{ clip: ClipItem }> {
+      return fetchJSON<{ clip: ClipItem }>(`${base}/cabs/${encodeURIComponent(cabID)}/clips`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    },
+
+    uploadClip(clipID: string, title?: string): Promise<{ job: JobItem }> {
+      return fetchJSON<{ job: JobItem }>(`${base}/clips/${encodeURIComponent(clipID)}/upload`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(title ? { title } : {}),
+      });
     },
 
     retryJob(jobID: string): Promise<{ job: JobItem }> {
@@ -142,28 +185,57 @@ export function createArcadeAPI(slug: string) {
       });
     },
 
-    createCab(id: string, name: string): Promise<CreateCabResponse> {
-      return fetchJSON<CreateCabResponse>(`${base}/admin/cabs`, {
+    createCoAdminInvite(label: string): Promise<CreateInviteResponse> {
+      return fetchJSON<CreateInviteResponse>(`${base}/admin/coadmin-invites`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id, name }),
+        body: JSON.stringify({ label }),
       });
     },
 
-    async updateCab(
-      cabID: string,
-      payload: {
-        name: string;
-        allowed_emails: string[];
-        trigger_emails: string[];
-        admin_emails: string[];
-      },
-    ): Promise<void> {
-      await fetchJSON<unknown>(`${base}/admin/cabs/${encodeURIComponent(cabID)}`, {
+    deleteCoAdminInvite(code: string): Promise<{ ok: boolean }> {
+      return fetchJSON<{ ok: boolean }>(
+        `${base}/admin/coadmin-invites/${encodeURIComponent(code)}`,
+        { method: "DELETE" },
+      );
+    },
+
+    createCab(payload: CreateCabRequest): Promise<CreateCabResponse> {
+      return fetchJSON<CreateCabResponse>(`${base}/admin/cabs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    },
+
+    updateCab(cabID: string, payload: UpdateCabRequest): Promise<UpdateCabResponse> {
+      return fetchJSON<UpdateCabResponse>(`${base}/admin/cabs/${encodeURIComponent(cabID)}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
+    },
+
+    updateMember(
+      cabID: string,
+      userSub: string,
+      payload: UpdateMemberRequest,
+    ): Promise<UpdateMemberResponse> {
+      return fetchJSON<UpdateMemberResponse>(
+        `${base}/admin/cabs/${encodeURIComponent(cabID)}/members/${encodeURIComponent(userSub)}`,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        },
+      );
+    },
+
+    deleteMember(cabID: string, userSub: string): Promise<{ ok: boolean }> {
+      return fetchJSON<{ ok: boolean }>(
+        `${base}/admin/cabs/${encodeURIComponent(cabID)}/members/${encodeURIComponent(userSub)}`,
+        { method: "DELETE" },
+      );
     },
 
     rotateCabToken(cabID: string): Promise<RotateTokenResponse> {

@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,29 +41,40 @@ func StaticFS() fs.FS {
 const (
 	sessionCookieName    = "stream_cab_session"
 	oauthStateCookieName = "stream_cab_oauth"
-	maxMultipartBytes    = 25 << 20 // 25 MiB cap for thumb + 5-min time-lapse MP4
 	defaultReleaseRepo   = "kevinmost/stream-cab"
-	defaultTitlePrefix   = "Cab Replay"
+	defaultTitlePrefix   = "Cab Clip"
 	defaultTimezone      = "UTC"
 	robotsTxtBody        = "User-agent: *\nAllow: /$\nAllow: /privacy\nAllow: /terms\nAllow: /favicon.svg\nDisallow: /\n"
 	oauthStateTTL        = 10 * time.Minute
 	presignPutTTL        = 10 * time.Minute
 	presignGetTTL        = 15 * time.Minute
+	presignMultipartTTL  = 2 * time.Hour
+	directSinglePutLimit = 64 << 20
+	multipartPartSize    = 32 << 20
+	maxMultipartParts    = 10000
+	splitCooldown        = 15 * time.Second
+	clipRetention        = 24 * time.Hour
+	inviteTTL            = 14 * 24 * time.Hour
+	maxSpriteBytes       = 5 << 20
+	maxFallbackReadBytes = 64 << 20
 	releaseCacheTTL      = 10 * time.Minute
 	releaseErrCacheTTL   = 5 * time.Minute
+	inviteCodeAlphabet   = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 )
 
-var validCabIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,48}$`)
+var (
+	validCabIDRe     = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,48}$`)
+	validSegmentIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
+	safeFilenameRe   = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
+)
 
 // Config holds runtime configuration for the multi-tenant Stream Cab server.
 type Config struct {
-	SuperAdmins     []string
+	SuperAdminSubs  []string
 	PublicBaseURL   string
 	SigningSecret   []byte
 	SessionTTL      time.Duration
 	SecureCookies   bool
-	ReplayMaxAge    time.Duration
-	ReplayMaxFiles  int
 	IdlePollSec     int
 	ActivePollSec   int
 	ActiveWindow    time.Duration
@@ -92,12 +104,6 @@ type Server struct {
 func New(st cloudstore.Store, blobs cloudstore.BlobStore, g *auth.GoogleClient, cfg Config) *Server {
 	if cfg.SessionTTL <= 0 {
 		cfg.SessionTTL = 90 * 24 * time.Hour
-	}
-	if cfg.ReplayMaxAge <= 0 {
-		cfg.ReplayMaxAge = 48 * time.Hour
-	}
-	if cfg.ReplayMaxFiles <= 0 {
-		cfg.ReplayMaxFiles = 20
 	}
 	if cfg.IdlePollSec <= 0 {
 		cfg.IdlePollSec = 15
@@ -129,7 +135,7 @@ func New(st cloudstore.Store, blobs cloudstore.BlobStore, g *auth.GoogleClient, 
 		copy(cp, cfg.SigningSecret)
 		cfg.SigningSecret = cp
 	}
-	cfg.SuperAdmins = cloudstore.NormalizeEmails(cfg.SuperAdmins)
+	cfg.SuperAdminSubs = cloudstore.NormalizeIDs(cfg.SuperAdminSubs)
 
 	mac := hmac.New(sha256.New, cfg.SigningSecret)
 	_, _ = mac.Write([]byte("oauth-state-cookie-v1"))
@@ -147,6 +153,23 @@ func New(st cloudstore.Store, blobs cloudstore.BlobStore, g *auth.GoogleClient, 
 	return s
 }
 
+func generateInviteCode() (string, error) {
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", err
+	}
+	var out strings.Builder
+	out.Grow(12)
+	out.WriteString("SC-")
+	for i := range buf {
+		if i == 4 {
+			out.WriteByte('-')
+		}
+		out.WriteByte(inviteCodeAlphabet[int(buf[i])%len(inviteCodeAlphabet)])
+	}
+	return out.String(), nil
+}
+
 func (s *Server) r2Configured() bool {
 	ps, ok := s.blobs.(cloudstore.PresigningBlobStore)
 	return ok && strings.TrimSpace(ps.PublicHost()) != ""
@@ -162,41 +185,6 @@ func clientConfigured(c *auth.GoogleClient) bool {
 		strings.TrimSpace(c.ClientSecret) != ""
 }
 
-func (s *Server) callbackURL() string {
-	if s.cfg.PublicBaseURL != "" {
-		return s.cfg.PublicBaseURL + "/auth/google/callback"
-	}
-	if s.google != nil && strings.TrimSpace(s.google.RedirectURL) != "" {
-		return s.google.RedirectURL
-	}
-	return "/auth/google/callback"
-}
-
-func (s *Server) clientForArcade(a *cloudstore.Arcade) *auth.GoogleClient {
-	if a == nil || !a.HasCustomOAuth() {
-		return s.google
-	}
-	cl := auth.NewGoogleClient(strings.TrimSpace(a.OAuthClientID), strings.TrimSpace(a.OAuthClientSecret), s.callbackURL())
-	if s.google != nil {
-		if s.google.RedirectURL != "" {
-			cl.RedirectURL = s.google.RedirectURL
-		}
-		if s.google.HTTPClient != nil {
-			cl.HTTPClient = s.google.HTTPClient
-		}
-		if s.google.AuthURL != "" {
-			cl.AuthURL = s.google.AuthURL
-		}
-		if s.google.TokenURL != "" {
-			cl.TokenURL = s.google.TokenURL
-		}
-		if s.google.UserInfoURL != "" {
-			cl.UserInfoURL = s.google.UserInfoURL
-		}
-	}
-	return cl
-}
-
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.applySecurityHeaders(w)
 	s.mux.ServeHTTP(w, r)
@@ -207,7 +195,7 @@ func (s *Server) applySecurityHeaders(w http.ResponseWriter) {
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 
-	imgSrc := "'self' data: https://lh3.googleusercontent.com"
+	imgSrc := "'self' data:"
 	mediaSrc := "'self' blob:"
 	if ps, ok := s.blobs.(cloudstore.PresigningBlobStore); ok {
 		if host := strings.TrimSpace(ps.PublicHost()); host != "" {
@@ -291,7 +279,7 @@ func (s *Server) registerRoutes() {
 		})
 	})
 
-	// Google OAuth routes.
+	// Google OAuth routes (single central client, zero-PII openid sign-in).
 	s.mux.HandleFunc("GET /auth/google/login", s.handleGoogleLogin)
 	s.mux.HandleFunc("GET /auth/google/callback", s.handleGoogleCallback)
 	s.mux.HandleFunc("POST /auth/logout", s.handleLogout)
@@ -299,41 +287,56 @@ func (s *Server) registerRoutes() {
 	// Public unlisted directory route (single slug lookup only; no list-all endpoint).
 	s.mux.HandleFunc("GET /api/directory/{slug}", s.handleDirectoryLookup)
 
-	// Platform / Admin Hub APIs.
+	// Platform / Super-Admin APIs.
 	s.mux.HandleFunc("GET /api/platform/me", s.handlePlatformMe)
 	s.mux.HandleFunc("GET /api/platform/slug-check", s.handlePlatformSlugCheck)
 	s.mux.HandleFunc("POST /api/platform/arcades", s.handlePlatformCreateArcade)
-	s.mux.HandleFunc("PUT /api/platform/approved-creators", s.handlePlatformSetApprovedCreators)
+	s.mux.HandleFunc("POST /api/platform/invites", s.handlePlatformCreateInvite)
+	s.mux.HandleFunc("DELETE /api/platform/invites/{code}", s.handlePlatformDeleteInvite)
+	s.mux.HandleFunc("POST /api/platform/redeem-coadmin", s.handlePlatformRedeemCoAdmin)
 	s.mux.HandleFunc("DELETE /api/platform/arcades/{slug}", s.handlePlatformDeleteArcade)
 
 	// Arcade Player APIs (multi-tenant, strictly scoped by slug).
 	s.mux.HandleFunc("GET /api/arcades/{slug}/me", s.handleArcadeMe)
-	s.mux.HandleFunc("GET /api/arcades/{slug}/cabs/{cabId}/replays", s.handleCabReplays)
-	s.mux.HandleFunc("GET /api/arcades/{slug}/cabs/{cabId}/replays/{replayId}/thumb", s.handleReplayThumb)
-	s.mux.HandleFunc("GET /api/arcades/{slug}/cabs/{cabId}/replays/{replayId}/timelapse", s.handleReplayTimelapse)
-	s.mux.HandleFunc("POST /api/arcades/{slug}/cabs/{cabId}/replays/{replayId}/upload", s.handleUploadReplay)
-	s.mux.HandleFunc("POST /api/arcades/{slug}/cabs/{cabId}/trigger-save", s.handleTriggerSave)
+	s.mux.HandleFunc("POST /api/arcades/{slug}/cabs/{cabId}/join", s.handleCabJoin)
+	s.mux.HandleFunc("GET /api/arcades/{slug}/cabs/{cabId}/dvr/timeline", s.handleDVRTimeline)
+	s.mux.HandleFunc("GET /api/arcades/{slug}/cabs/{cabId}/dvr/chunks/{chunkId}/sprite", s.handleDVRChunkSprite)
+	s.mux.HandleFunc("POST /api/arcades/{slug}/cabs/{cabId}/dvr/split", s.handleDVRSplit)
 	s.mux.HandleFunc("GET /api/arcades/{slug}/commands/{cmdId}", s.handleGetCommand)
+	s.mux.HandleFunc("POST /api/arcades/{slug}/cabs/{cabId}/clips", s.handleCreateClip)
+	s.mux.HandleFunc("GET /api/arcades/{slug}/clips/{clipId}/video", s.handleClipVideo)
+	s.mux.HandleFunc("POST /api/arcades/{slug}/clips/{clipId}/upload", s.handleUploadClip)
 	s.mux.HandleFunc("POST /api/arcades/{slug}/jobs/{jobId}/retry", s.handleRetryJob)
 
 	// Arcade Admin APIs (multi-tenant, strictly scoped by slug).
 	s.mux.HandleFunc("GET /api/arcades/{slug}/admin/overview", s.handleAdminOverview)
 	s.mux.HandleFunc("PUT /api/arcades/{slug}/admin/settings", s.handleAdminUpdateSettings)
+	s.mux.HandleFunc("POST /api/arcades/{slug}/admin/coadmin-invites", s.handleAdminCreateCoAdminInvite)
+	s.mux.HandleFunc("DELETE /api/arcades/{slug}/admin/coadmin-invites/{code}", s.handleAdminDeleteCoAdminInvite)
 	s.mux.HandleFunc("POST /api/arcades/{slug}/admin/cabs", s.handleAdminCreateCab)
 	s.mux.HandleFunc("PUT /api/arcades/{slug}/admin/cabs/{cabId}", s.handleAdminUpdateCab)
+	s.mux.HandleFunc("PUT /api/arcades/{slug}/admin/cabs/{cabId}/members/{userSub}", s.handleAdminUpdateCabMember)
+	s.mux.HandleFunc("DELETE /api/arcades/{slug}/admin/cabs/{cabId}/members/{userSub}", s.handleAdminDeleteCabMember)
 	s.mux.HandleFunc("POST /api/arcades/{slug}/admin/cabs/{cabId}/rotate-token", s.handleAdminRotateToken)
 	s.mux.HandleFunc("DELETE /api/arcades/{slug}/admin/cabs/{cabId}", s.handleAdminDeleteCab)
 
 	// Outbound Cab Daemon APIs (authenticated via per-cab Bearer token).
 	s.mux.HandleFunc("POST /daemon/v1/heartbeat", s.handleDaemonHeartbeat)
-	s.mux.HandleFunc("POST /daemon/v1/replays/{replayId}/presign", s.handleDaemonPresignReplay)
-	s.mux.HandleFunc("POST /daemon/v1/replays/{replayId}", s.handleDaemonUploadReplay)
+	s.mux.HandleFunc("POST /daemon/v1/dvr/chunks/{chunkId}/presign", s.handleDaemonPresignDVRChunk)
+	s.mux.HandleFunc("PUT /daemon/v1/dvr/chunks/{chunkId}/sprite", s.handleDaemonUploadDVRChunkSprite)
+	s.mux.HandleFunc("POST /daemon/v1/dvr/timeline", s.handleDaemonUploadDVRTimeline)
+	s.mux.HandleFunc("POST /daemon/v1/commands/{cmdId}/result", s.handleDaemonCommandResult)
+	s.mux.HandleFunc("POST /daemon/v1/commands/{cmdId}", s.handleDaemonCommandResult)
+	s.mux.HandleFunc("POST /daemon/v1/clips/{clipId}/claim", s.handleDaemonClaimClip)
+	s.mux.HandleFunc("POST /daemon/v1/clips/{clipId}/presign", s.handleDaemonPresignClip)
+	s.mux.HandleFunc("POST /daemon/v1/clips/{clipId}/complete-multipart", s.handleDaemonCompleteClipMultipart)
+	s.mux.HandleFunc("POST /daemon/v1/clips/{clipId}/abort-multipart", s.handleDaemonAbortClipMultipart)
+	s.mux.HandleFunc("PUT /daemon/v1/clips/{clipId}/blob", s.handleDaemonUploadClipBlob)
+	s.mux.HandleFunc("POST /daemon/v1/clips/{clipId}/progress", s.handleDaemonClipProgress)
 	s.mux.HandleFunc("POST /daemon/v1/jobs/{jobId}/claim", s.handleDaemonClaimJob)
 	s.mux.HandleFunc("POST /daemon/v1/jobs/{jobId}/progress", s.handleDaemonJobProgress)
 	s.mux.HandleFunc("POST /daemon/v1/jobs/{jobId}/complete", s.handleDaemonJobComplete)
 	s.mux.HandleFunc("POST /daemon/v1/jobs/{jobId}/fail", s.handleDaemonJobFail)
-	s.mux.HandleFunc("POST /daemon/v1/commands/{cmdId}/result", s.handleDaemonCommandResult)
-	s.mux.HandleFunc("POST /daemon/v1/commands/{cmdId}", s.handleDaemonCommandResult)
 }
 
 func (s *Server) requestBaseURL(r *http.Request) string {
@@ -441,36 +444,44 @@ func (s *Server) serveNotFound(w http.ResponseWriter, slug string) {
 </html>`, safeSlug)
 }
 
-func (s *Server) isSuperAdmin(email string) bool {
-	return containsEmail(s.cfg.SuperAdmins, email)
-}
+// --- Auth & membership helpers ---
 
-func (s *Server) arcadePrivilegedEmails(a cloudstore.Arcade) []string {
-	merged := make([]string, 0, len(a.OwnerEmails)+len(a.AdminEmails)+len(s.cfg.SuperAdmins))
-	merged = append(merged, a.OwnerEmails...)
-	merged = append(merged, a.AdminEmails...)
-	merged = append(merged, s.cfg.SuperAdmins...)
-	return cloudstore.NormalizeEmails(merged)
-}
-
-func containsEmail(list []string, email string) bool {
-	target := strings.ToLower(strings.TrimSpace(email))
+func (s *Server) isSuperAdmin(sub string) bool {
+	target := strings.TrimSpace(sub)
 	if target == "" {
 		return false
 	}
-	return slices.ContainsFunc(list, func(s string) bool {
-		return strings.ToLower(strings.TrimSpace(s)) == target
+	return slices.ContainsFunc(s.cfg.SuperAdminSubs, func(id string) bool {
+		return strings.TrimSpace(id) == target
 	})
 }
 
-func nonNilEmails(list []string) []string {
-	if list == nil {
-		return []string{}
-	}
-	return list
+func (s *Server) isArcadeOwner(a cloudstore.Arcade, sub string) bool {
+	return a.IsOwner(sub, s.cfg.SuperAdminSubs)
 }
 
-func replayBlobPrefix(cab cloudstore.Cab) string {
+func (s *Server) isArcadeAdmin(a cloudstore.Arcade, sub string) bool {
+	return a.CanAdmin(sub, s.cfg.SuperAdminSubs)
+}
+
+func (s *Server) cabAccess(ctx context.Context, arcade cloudstore.Arcade, cab cloudstore.Cab, sub string) (member cloudstore.CabMember, hasMember bool, isApproved bool, isCabAdmin bool) {
+	m, err := s.store.GetCabMember(ctx, cab.ID, sub)
+	if err == nil {
+		member = m
+		hasMember = true
+	} else if !errors.Is(err, cloudstore.ErrNotFound) {
+		s.cfg.Logger.Warn("GetCabMember failed during access check", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
+	}
+	if s.isArcadeAdmin(arcade, sub) {
+		return member, hasMember, true, true
+	}
+	if hasMember && member.Status == cloudstore.MemberApproved {
+		return member, true, true, member.Role == cloudstore.RoleAdmin
+	}
+	return member, hasMember, false, false
+}
+
+func cabBlobPrefix(cab cloudstore.Cab) string {
 	slug := strings.TrimSpace(cab.ArcadeSlug)
 	if slug == "" {
 		slug = "default"
@@ -478,8 +489,31 @@ func replayBlobPrefix(cab cloudstore.Cab) string {
 	return slug + "/" + cab.ID
 }
 
-func isValidReplayID(replayID string) bool {
-	return replayID != "" && !strings.ContainsAny(replayID, `/\.`)
+func isValidSegmentID(id string) bool {
+	return validSegmentIDRe.MatchString(id)
+}
+
+func validBlobKeyForPrefix(key, expectedPrefix string) bool {
+	if key == "" {
+		return true
+	}
+	if strings.Contains(key, "..") || strings.Contains(key, `\`) {
+		return false
+	}
+	return strings.HasPrefix(key, expectedPrefix)
+}
+
+func slugifyFilename(title string) string {
+	s := strings.TrimSpace(title)
+	s = safeFilenameRe.ReplaceAllString(s, "-")
+	s = strings.Trim(s, "-_")
+	if len(s) > 80 {
+		s = strings.Trim(s[:80], "-_")
+	}
+	if s == "" {
+		return "stream-cab-clip"
+	}
+	return s
 }
 
 // --- Release tag cache ---
@@ -529,13 +563,12 @@ func (s *Server) desiredDaemonVersion(ctx context.Context) string {
 	return fallback
 }
 
-// --- Google OAuth ---
+// --- Google OAuth (single central client, openid-only sign-in) ---
 
 type oauthStatePayload struct {
 	Nonce        string `json:"nonce"`
 	PKCEVerifier string `json:"pkce_verifier"`
 	ReturnTo     string `json:"return_to"`
-	ArcadeSlug   string `json:"arcade_slug,omitempty"`
 	ScopeMode    string `json:"scope_mode"` // "signin" or "youtube"
 	ExpiresAt    int64  `json:"exp"`
 }
@@ -611,7 +644,6 @@ func (s *Server) redirectAuthError(w http.ResponseWriter, r *http.Request, retur
 func (s *Server) handleGoogleLogin(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	returnTo := validateReturnTo(q.Get("return_to"))
-	arcadeSlug := strings.ToLower(strings.TrimSpace(q.Get("arcade")))
 	scopeMode := strings.ToLower(strings.TrimSpace(q.Get("scope")))
 	if scopeMode == "" {
 		scopeMode = "signin"
@@ -620,24 +652,7 @@ func (s *Server) handleGoogleLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid scope parameter (expected signin or youtube)."})
 		return
 	}
-
-	var arcadePtr *cloudstore.Arcade
-	if arcadeSlug != "" {
-		arcade, err := s.store.GetArcade(r.Context(), arcadeSlug)
-		if errors.Is(err, cloudstore.ErrNotFound) {
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": "Arcade not found."})
-			return
-		}
-		if err != nil {
-			s.cfg.Logger.Error("GetArcade failed during OAuth login", "arcade", arcadeSlug, "err", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load arcade."})
-			return
-		}
-		arcadePtr = &arcade
-	}
-
-	client := s.clientForArcade(arcadePtr)
-	if !clientConfigured(client) {
+	if !s.oauthConfigured() {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 			"error": "Google OAuth credentials are not configured yet. Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.",
 		})
@@ -661,7 +676,6 @@ func (s *Server) handleGoogleLogin(w http.ResponseWriter, r *http.Request) {
 		Nonce:        nonce,
 		PKCEVerifier: verifier,
 		ReturnTo:     returnTo,
-		ArcadeSlug:   arcadeSlug,
 		ScopeMode:    scopeMode,
 		ExpiresAt:    time.Now().UTC().Add(oauthStateTTL).Unix(),
 	})
@@ -687,7 +701,7 @@ func (s *Server) handleGoogleLogin(w http.ResponseWriter, r *http.Request) {
 		scopes = auth.ScopeYouTubeUpload
 		forceConsent = true
 	}
-	http.Redirect(w, r, client.AuthCodeURLWithScopes(nonce, verifier, scopes, forceConsent), http.StatusFound)
+	http.Redirect(w, r, s.google.AuthCodeURLWithScopes(nonce, verifier, scopes, forceConsent), http.StatusFound)
 }
 
 func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
@@ -734,21 +748,7 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 		s.redirectAuthError(w, r, returnTo, "invalid_state")
 		return
 	}
-
-	var arcadePtr *cloudstore.Arcade
-	scopeKey := "shared"
-	if saved.ArcadeSlug != "" {
-		arcade, err := s.store.GetArcade(r.Context(), saved.ArcadeSlug)
-		if err != nil {
-			s.cfg.Logger.Warn("OAuth callback arcade lookup failed", "arcade", saved.ArcadeSlug, "err", err)
-			s.redirectAuthError(w, r, returnTo, "arcade_not_found")
-			return
-		}
-		arcadePtr = &arcade
-		scopeKey = arcade.OAuthScopeKey()
-	}
-	client := s.clientForArcade(arcadePtr)
-	if !clientConfigured(client) {
+	if !s.oauthConfigured() {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 			"error": "Google OAuth credentials are not configured.",
 		})
@@ -758,41 +758,31 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 
-	tokens, err := client.Exchange(ctx, code, saved.PKCEVerifier)
+	tokens, err := s.google.Exchange(ctx, code, saved.PKCEVerifier)
 	if err != nil {
-		s.cfg.Logger.Warn("OAuth token exchange failed", "arcade", saved.ArcadeSlug, "err", err)
+		s.cfg.Logger.Warn("OAuth token exchange failed", "err", err)
 		s.redirectAuthError(w, r, returnTo, "exchange_failed")
 		return
 	}
-	info, err := client.FetchUserInfo(ctx, tokens.AccessToken)
+	info, err := s.google.FetchUserInfo(ctx, tokens.AccessToken)
 	if err != nil {
-		s.cfg.Logger.Warn("OAuth userinfo failed", "arcade", saved.ArcadeSlug, "err", err)
+		s.cfg.Logger.Warn("OAuth userinfo failed", "err", err)
 		s.redirectAuthError(w, r, returnTo, "userinfo_failed")
 		return
 	}
 
-	userEmail := strings.ToLower(strings.TrimSpace(info.Email))
 	if err := s.store.UpsertUser(ctx, cloudstore.User{
 		GoogleSub: info.Sub,
-		Email:     userEmail,
-		Name:      info.Name,
-		Picture:   info.Picture,
 	}); err != nil {
-		s.cfg.Logger.Error("Failed to upsert user", "user", userEmail, "err", err)
+		s.cfg.Logger.Error("Failed to upsert user", "err", err)
 		s.redirectAuthError(w, r, returnTo, "store_failed")
 		return
 	}
 
 	if saved.ScopeMode == "youtube" {
 		expiry := time.Now().UTC().Add(time.Duration(tokens.ExpiresIn) * time.Second)
-		if err := s.store.UpsertUserOAuthToken(ctx, cloudstore.UserOAuthToken{
-			GoogleSub:    info.Sub,
-			ScopeKey:     scopeKey,
-			RefreshToken: tokens.RefreshToken,
-			AccessToken:  tokens.AccessToken,
-			TokenExpiry:  expiry,
-		}); err != nil {
-			s.cfg.Logger.Error("Failed to persist scoped YouTube OAuth token", "user", userEmail, "scope_key", scopeKey, "err", err)
+		if err := s.store.UpdateUserTokens(ctx, info.Sub, tokens.AccessToken, tokens.RefreshToken, expiry); err != nil {
+			s.cfg.Logger.Error("Failed to persist YouTube OAuth token", "err", err)
 			s.redirectAuthError(w, r, returnTo, "store_failed")
 			return
 		}
@@ -800,7 +790,7 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 
 	rawSession, err := s.store.CreateSession(ctx, info.Sub, s.cfg.SessionTTL)
 	if err != nil {
-		s.cfg.Logger.Error("Failed to create session", "user", userEmail, "err", err)
+		s.cfg.Logger.Error("Failed to create session", "err", err)
 		s.redirectAuthError(w, r, returnTo, "session_failed")
 		return
 	}
@@ -850,22 +840,20 @@ func (s *Server) currentUser(r *http.Request) (cloudstore.User, bool) {
 // --- Directory & Platform APIs ---
 
 type arcadeSummaryView struct {
-	Slug           string    `json:"slug"`
-	Name           string    `json:"name"`
-	Timezone       string    `json:"timezone"`
-	TitlePrefix    string    `json:"title_prefix"`
-	HasCustomOAuth bool      `json:"has_custom_oauth"`
-	CreatedAt      time.Time `json:"created_at,omitempty"`
+	Slug        string    `json:"slug"`
+	Name        string    `json:"name"`
+	Timezone    string    `json:"timezone"`
+	TitlePrefix string    `json:"title_prefix"`
+	CreatedAt   time.Time `json:"created_at,omitempty"`
 }
 
 func (s *Server) toArcadeSummary(a cloudstore.Arcade) arcadeSummaryView {
 	return arcadeSummaryView{
-		Slug:           a.Slug,
-		Name:           a.Name,
-		Timezone:       a.Timezone,
-		TitlePrefix:    a.TitlePrefix,
-		HasCustomOAuth: a.HasCustomOAuth(),
-		CreatedAt:      a.CreatedAt,
+		Slug:        a.Slug,
+		Name:        a.Name,
+		Timezone:    a.Timezone,
+		TitlePrefix: a.TitlePrefix,
+		CreatedAt:   a.CreatedAt,
 	}
 }
 
@@ -901,16 +889,10 @@ func (s *Server) handlePlatformMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	isSuper := s.isSuperAdmin(u.Email)
-	platCfg, err := s.store.GetPlatformConfig(r.Context())
+	isSuper := s.isSuperAdmin(u.GoogleSub)
+	myArcadesRaw, err := s.store.ListArcadesByAdminSub(r.Context(), u.GoogleSub)
 	if err != nil {
-		s.cfg.Logger.Warn("GetPlatformConfig failed in platform/me", "user", u.Email, "err", err)
-	}
-	canCreate := isSuper || containsEmail(platCfg.ApprovedCreators, u.Email)
-
-	myArcadesRaw, err := s.store.ListArcadesByAdmin(r.Context(), u.Email)
-	if err != nil {
-		s.cfg.Logger.Error("ListArcadesByAdmin failed in platform/me", "user", u.Email, "err", err)
+		s.cfg.Logger.Error("ListArcadesByAdminSub failed in platform/me", "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load arcades."})
 		return
 	}
@@ -920,22 +902,18 @@ func (s *Server) handlePlatformMe(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := map[string]any{
-		"authenticated":     true,
-		"oauth_configured":  s.oauthConfigured(),
+		"authenticated":    true,
+		"oauth_configured": s.oauthConfigured(),
 		"user": map[string]any{
-			"email":   u.Email,
-			"name":    u.Name,
-			"picture": u.Picture,
+			"sub": u.GoogleSub,
 		},
-		"is_super_admin":    isSuper,
-		"can_create_arcade": canCreate,
-		"my_arcades":        myArcades,
+		"is_super_admin": isSuper,
+		"my_arcades":     myArcades,
 	}
 	if isSuper {
-		resp["approved_creators"] = nonNilEmails(platCfg.ApprovedCreators)
 		allRaw, err := s.store.ListArcades(r.Context())
 		if err != nil {
-			s.cfg.Logger.Error("ListArcades failed in platform/me", "user", u.Email, "err", err)
+			s.cfg.Logger.Error("ListArcades failed in platform/me", "err", err)
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load all arcades."})
 			return
 		}
@@ -944,6 +922,17 @@ func (s *Server) handlePlatformMe(w http.ResponseWriter, r *http.Request) {
 			allArcades = append(allArcades, s.toArcadeSummary(a))
 		}
 		resp["all_arcades"] = allArcades
+
+		invites, err := s.store.ListInviteCodes(r.Context(), cloudstore.InviteArcadeCreate, "")
+		if err != nil {
+			s.cfg.Logger.Error("ListInviteCodes failed in platform/me", "err", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load invite codes."})
+			return
+		}
+		if invites == nil {
+			invites = []cloudstore.InviteCode{}
+		}
+		resp["invite_codes"] = invites
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -983,24 +972,13 @@ func (s *Server) handlePlatformCreateArcade(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Please sign in with Google first."})
 		return
 	}
-	isSuper := s.isSuperAdmin(u.Email)
-	platCfg, err := s.store.GetPlatformConfig(r.Context())
-	if err != nil {
-		s.cfg.Logger.Error("GetPlatformConfig failed in create arcade", "user", u.Email, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to check creator permissions."})
-		return
-	}
-	if !isSuper && !containsEmail(platCfg.ApprovedCreators, u.Email) {
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Your account is not approved to create arcades."})
-		return
-	}
 
 	var req struct {
-		Name        string   `json:"name"`
-		Slug        string   `json:"slug"`
-		Timezone    string   `json:"timezone"`
-		TitlePrefix string   `json:"title_prefix"`
-		AdminEmails []string `json:"admin_emails"`
+		InviteCode  string `json:"invite_code"`
+		Name        string `json:"name"`
+		Slug        string `json:"slug"`
+		Timezone    string `json:"timezone"`
+		TitlePrefix string `json:"title_prefix"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
@@ -1034,12 +1012,40 @@ func (s *Server) handlePlatformCreateArcade(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	// Pre-check slug availability before redeeming a single-use invite code.
+	if _, err := s.store.GetArcade(r.Context(), slug); err == nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "An arcade with that slug already exists."})
+		return
+	} else if !errors.Is(err, cloudstore.ErrNotFound) {
+		s.cfg.Logger.Error("GetArcade failed before create arcade", "slug", slug, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to check slug availability."})
+		return
+	}
+
+	isSuper := s.isSuperAdmin(u.GoogleSub)
+	if !isSuper {
+		code := strings.ToUpper(strings.TrimSpace(req.InviteCode))
+		if code == "" {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "An invite code is required to create an arcade."})
+			return
+		}
+		if _, err := s.store.RedeemInviteCode(r.Context(), code, u.GoogleSub, cloudstore.InviteArcadeCreate, ""); err != nil {
+			if errors.Is(err, cloudstore.ErrInviteInvalid) {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "Invalid, expired, or already-used invite code."})
+				return
+			}
+			s.cfg.Logger.Error("RedeemInviteCode failed in create arcade", "slug", slug, "err", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to verify invite code."})
+			return
+		}
+	}
+
 	now := time.Now().UTC()
 	arcade := cloudstore.Arcade{
 		Slug:        slug,
 		Name:        name,
-		OwnerEmails: cloudstore.NormalizeEmails([]string{u.Email}),
-		AdminEmails: cloudstore.NormalizeEmails(append(req.AdminEmails, u.Email)),
+		OwnerSub:    u.GoogleSub,
+		AdminSubs:   []string{},
 		Timezone:    tz,
 		TitlePrefix: titlePrefix,
 		CreatedAt:   now,
@@ -1050,41 +1056,165 @@ func (s *Server) handlePlatformCreateArcade(w http.ResponseWriter, r *http.Reque
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "An arcade with that slug already exists."})
 			return
 		}
-		s.cfg.Logger.Error("CreateArcade failed", "slug", slug, "user", u.Email, "err", err)
+		s.cfg.Logger.Error("CreateArcade failed", "slug", slug, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to create arcade."})
 		return
 	}
-	s.cfg.Logger.Info("Created arcade", "slug", slug, "user", u.Email)
+	s.cfg.Logger.Info("Created arcade", "slug", slug)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"arcade": s.toArcadeSummary(arcade),
 	})
 }
 
-func (s *Server) handlePlatformSetApprovedCreators(w http.ResponseWriter, r *http.Request) {
+func (s *Server) createUniqueInvite(ctx context.Context, inv cloudstore.InviteCode) (cloudstore.InviteCode, error) {
+	now := time.Now().UTC()
+	inv.CreatedAt = now
+	if inv.ExpiresAt.IsZero() {
+		inv.ExpiresAt = now.Add(inviteTTL)
+	}
+	for attempt := 0; attempt < 5; attempt++ {
+		code, err := generateInviteCode()
+		if err != nil {
+			return cloudstore.InviteCode{}, err
+		}
+		inv.Code = code
+		err = s.store.CreateInviteCode(ctx, inv)
+		if err == nil {
+			return inv, nil
+		}
+		if !errors.Is(err, cloudstore.ErrAlreadyExists) {
+			return cloudstore.InviteCode{}, err
+		}
+	}
+	return cloudstore.InviteCode{}, errors.New("could not generate unique invite code")
+}
+
+func (s *Server) handlePlatformCreateInvite(w http.ResponseWriter, r *http.Request) {
 	u, ok := s.currentUser(r)
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
 		return
 	}
-	if !s.isSuperAdmin(u.Email) {
+	if !s.isSuperAdmin(u.GoogleSub) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Super-admin access required."})
 		return
 	}
 	var req struct {
-		Emails []string `json:"emails"`
+		Label string `json:"label"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
 		return
 	}
-	normalized := cloudstore.NormalizeEmails(req.Emails)
-	if err := s.store.SetApprovedCreators(r.Context(), normalized); err != nil {
-		s.cfg.Logger.Error("SetApprovedCreators failed", "user", u.Email, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to update approved creators."})
+	label := strings.TrimSpace(req.Label)
+	if len([]rune(label)) > 80 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invite label must be 80 characters or fewer."})
 		return
 	}
+	inv, err := s.createUniqueInvite(r.Context(), cloudstore.InviteCode{
+		Kind:         cloudstore.InviteArcadeCreate,
+		Label:        label,
+		CreatedBySub: u.GoogleSub,
+	})
+	if err != nil {
+		s.cfg.Logger.Error("CreateInviteCode failed", "kind", cloudstore.InviteArcadeCreate, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to create invite code."})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"invite": inv})
+}
+
+func (s *Server) handlePlatformDeleteInvite(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.currentUser(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
+		return
+	}
+	if !s.isSuperAdmin(u.GoogleSub) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Super-admin access required."})
+		return
+	}
+	code := strings.ToUpper(strings.TrimSpace(r.PathValue("code")))
+	if err := s.store.DeleteInviteCode(r.Context(), code); err != nil {
+		if errors.Is(err, cloudstore.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "Invite code not found."})
+			return
+		}
+		s.cfg.Logger.Error("DeleteInviteCode failed", "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to revoke invite code."})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handlePlatformRedeemCoAdmin(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.currentUser(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Please sign in with Google first."})
+		return
+	}
+	var req struct {
+		InviteCode string `json:"invite_code"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
+		return
+	}
+	code := strings.ToUpper(strings.TrimSpace(req.InviteCode))
+	if code == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invite code is required."})
+		return
+	}
+
+	inv, err := s.store.GetInviteCode(r.Context(), code)
+	if errors.Is(err, cloudstore.ErrNotFound) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Invalid, expired, or already-used invite code."})
+		return
+	}
+	if err != nil {
+		s.cfg.Logger.Error("GetInviteCode failed during co-admin redeem", "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to look up invite code."})
+		return
+	}
+	if inv.Kind != cloudstore.InviteArcadeCoAdmin || strings.TrimSpace(inv.ArcadeSlug) == "" {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "This invite code is not a co-admin invite."})
+		return
+	}
+
+	arcade, err := s.store.GetArcade(r.Context(), inv.ArcadeSlug)
+	if errors.Is(err, cloudstore.ErrNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Target arcade no longer exists."})
+		return
+	}
+	if err != nil {
+		s.cfg.Logger.Error("GetArcade failed during co-admin redeem", "arcade", inv.ArcadeSlug, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load arcade."})
+		return
+	}
+
+	if _, err := s.store.RedeemInviteCode(r.Context(), code, u.GoogleSub, cloudstore.InviteArcadeCoAdmin, arcade.Slug); err != nil {
+		if errors.Is(err, cloudstore.ErrInviteInvalid) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "Invalid, expired, or already-used invite code."})
+			return
+		}
+		s.cfg.Logger.Error("RedeemInviteCode failed during co-admin redeem", "arcade", arcade.Slug, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to redeem invite code."})
+		return
+	}
+
+	if fresh, err := s.store.GetArcade(r.Context(), arcade.Slug); err == nil {
+		arcade = fresh
+	}
+	arcade.AdminSubs = cloudstore.NormalizeIDs(append(arcade.AdminSubs, u.GoogleSub))
+	arcade.UpdatedAt = time.Now().UTC()
+	if err := s.store.UpsertArcade(r.Context(), arcade); err != nil {
+		s.cfg.Logger.Error("UpsertArcade failed during co-admin redeem", "arcade", arcade.Slug, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to add co-admin to arcade."})
+		return
+	}
+	s.cfg.Logger.Info("Redeemed co-admin invite", "arcade", arcade.Slug)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"approved_creators": nonNilEmails(normalized),
+		"arcade": s.toArcadeSummary(arcade),
 	})
 }
 
@@ -1101,11 +1231,11 @@ func (s *Server) handlePlatformDeleteArcade(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if err != nil {
-		s.cfg.Logger.Error("GetArcade failed on delete", "slug", slug, "user", u.Email, "err", err)
+		s.cfg.Logger.Error("GetArcade failed on delete", "slug", slug, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load arcade."})
 		return
 	}
-	if !s.isSuperAdmin(u.Email) && !containsEmail(arcade.OwnerEmails, u.Email) {
+	if !s.isArcadeOwner(arcade, u.GoogleSub) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Only arcade owners or super-admins can delete an arcade."})
 		return
 	}
@@ -1124,31 +1254,73 @@ func (s *Server) handlePlatformDeleteArcade(w http.ResponseWriter, r *http.Reque
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "Arcade not found."})
 			return
 		}
-		s.cfg.Logger.Error("DeleteArcade failed", "slug", slug, "user", u.Email, "err", err)
+		s.cfg.Logger.Error("DeleteArcade failed", "slug", slug, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to delete arcade."})
 		return
 	}
-	s.cfg.Logger.Info("Deleted arcade", "slug", slug, "user", u.Email)
+	s.cfg.Logger.Info("Deleted arcade", "slug", slug)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 // --- Arcade Player APIs ---
 
 type cabView struct {
-	ID                 string    `json:"id"`
-	Name               string    `json:"name"`
-	Online             bool      `json:"online"`
-	OBSConnected       bool      `json:"obs_connected"`
-	ReplayBufferActive bool      `json:"replay_buffer_active"`
-	LastSeenAt         time.Time `json:"last_seen_at"`
-	CanTrigger         bool      `json:"can_trigger"`
-	CanAdmin           bool      `json:"can_admin"`
+	ID                string    `json:"id"`
+	Name              string    `json:"name"`
+	Online            bool      `json:"online"`
+	OBSConnected      bool      `json:"obs_connected"`
+	RecordingActive   bool      `json:"recording_active"`
+	SplitSupported    bool      `json:"split_supported"`
+	RecordingError    string    `json:"recording_error,omitempty"`
+	DVRChunkCount     int       `json:"dvr_chunk_count"`
+	DVRRetentionHours int       `json:"dvr_retention_hours"`
+	DVRSpanSec        float64   `json:"dvr_span_sec"`
+	LastSeenAt        time.Time `json:"last_seen_at"`
+	HasJoinPIN        bool      `json:"has_join_pin"`
+	MembershipStatus  string    `json:"membership_status"`
+	MembershipRole    string    `json:"membership_role"`
+	DisplayName       string    `json:"display_name"`
+	CanAdmin          bool      `json:"can_admin"`
 }
 
-type replayView struct {
-	cloudstore.ReplayMeta
-	ThumbURL     string `json:"thumb_url,omitempty"`
-	TimelapseURL string `json:"timelapse_url,omitempty"`
+type dvrChunkView struct {
+	cloudstore.DVRChunkMeta
+	SpriteURL string `json:"sprite_url,omitempty"`
+}
+
+type clipView struct {
+	cloudstore.Clip
+	VideoURL    string `json:"video_url,omitempty"`
+	DownloadURL string `json:"download_url,omitempty"`
+}
+
+func (s *Server) toCabView(c cloudstore.Cab, member cloudstore.CabMember, hasMember bool, isCabAdmin bool, now time.Time) cabView {
+	status := "none"
+	role := ""
+	displayName := ""
+	if hasMember {
+		status = string(member.Status)
+		role = string(member.Role)
+		displayName = member.DisplayName
+	}
+	return cabView{
+		ID:                c.ID,
+		Name:              c.Name,
+		Online:            c.Online(now),
+		OBSConnected:      c.OBSConnected,
+		RecordingActive:   c.RecordingActive,
+		SplitSupported:    c.SplitSupported,
+		RecordingError:    c.RecordingError,
+		DVRChunkCount:     c.DVRChunkCount,
+		DVRRetentionHours: c.DVRRetentionHours,
+		DVRSpanSec:        c.DVRSpanSec,
+		LastSeenAt:        c.LastSeenAt,
+		HasJoinPIN:        c.HasJoinPIN(),
+		MembershipStatus:  status,
+		MembershipRole:    role,
+		DisplayName:       displayName,
+		CanAdmin:          isCabAdmin,
+	}
 }
 
 func (s *Server) loadArcade(w http.ResponseWriter, r *http.Request) (cloudstore.Arcade, bool) {
@@ -1170,18 +1342,18 @@ func (s *Server) loadArcade(w http.ResponseWriter, r *http.Request) (cloudstore.
 	return arcade, true
 }
 
-func (s *Server) youtubeTokenStatus(ctx context.Context, googleSub, scopeKey string, now time.Time) (connected bool, needsReconnect bool) {
-	tok, err := s.store.GetUserOAuthToken(ctx, googleSub, scopeKey)
+func (s *Server) youtubeTokenStatus(ctx context.Context, googleSub string, now time.Time) (connected bool, needsReconnect bool) {
+	u, err := s.store.GetUser(ctx, googleSub)
 	if err != nil {
 		return false, false
 	}
-	if tok.RefreshToken != "" {
+	if u.RefreshToken != "" {
 		return true, false
 	}
-	if tok.AccessToken != "" && now.Before(tok.TokenExpiry) {
+	if u.AccessToken != "" && now.Before(u.TokenExpiry) {
 		return true, false
 	}
-	if tok.AccessToken != "" {
+	if u.AccessToken != "" {
 		return false, true
 	}
 	return false, false
@@ -1193,13 +1365,12 @@ func (s *Server) handleArcadeMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	arcadeInfo := map[string]any{
-		"slug":             arcade.Slug,
-		"name":             arcade.Name,
-		"timezone":         arcade.Timezone,
-		"title_prefix":     arcade.TitlePrefix,
-		"has_custom_oauth": arcade.HasCustomOAuth(),
+		"slug":         arcade.Slug,
+		"name":         arcade.Name,
+		"timezone":     arcade.Timezone,
+		"title_prefix": arcade.TitlePrefix,
 	}
-	oauthReady := clientConfigured(s.clientForArcade(&arcade))
+	oauthReady := s.oauthConfigured()
 
 	u, authed := s.currentUser(r)
 	if !authed {
@@ -1213,350 +1384,360 @@ func (s *Server) handleArcadeMe(w http.ResponseWriter, r *http.Request) {
 
 	cabs, err := s.store.ListCabsByArcade(r.Context(), arcade.Slug)
 	if err != nil {
-		s.cfg.Logger.Error("ListCabsByArcade failed", "arcade", arcade.Slug, "user", u.Email, "err", err)
+		s.cfg.Logger.Error("ListCabsByArcade failed", "arcade", arcade.Slug, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load cabs."})
 		return
 	}
+	memberships, err := s.store.ListCabMembershipsByUserAndArcade(r.Context(), u.GoogleSub, arcade.Slug)
+	if err != nil {
+		s.cfg.Logger.Warn("ListCabMembershipsByUserAndArcade failed", "arcade", arcade.Slug, "err", err)
+	}
+	memberByCab := make(map[string]cloudstore.CabMember, len(memberships))
+	for _, m := range memberships {
+		memberByCab[m.CabID] = m
+	}
 
 	now := time.Now().UTC()
-	priv := s.arcadePrivilegedEmails(arcade)
-	isArcadeAdmin := arcade.CanAdmin(u.Email, s.cfg.SuperAdmins)
+	isArcadeAdmin := s.isArcadeAdmin(arcade, u.GoogleSub)
 	isAnyCabAdmin := isArcadeAdmin
-	myCabs := make([]cabView, 0)
+	cabViews := make([]cabView, 0, len(cabs))
 	for _, c := range cabs {
-		if !c.CanAccess(u.Email, priv) {
-			continue
-		}
-		canAdmin := c.CanAdmin(u.Email, priv)
-		if canAdmin {
+		m, hasMember := memberByCab[c.ID]
+		isCabAdmin := isArcadeAdmin || (hasMember && m.Status == cloudstore.MemberApproved && m.Role == cloudstore.RoleAdmin)
+		if isCabAdmin {
 			isAnyCabAdmin = true
 		}
-		myCabs = append(myCabs, cabView{
-			ID:                 c.ID,
-			Name:               c.Name,
-			Online:             c.Online(now),
-			OBSConnected:       c.OBSConnected,
-			ReplayBufferActive: c.ReplayBufferActive,
-			LastSeenAt:         c.LastSeenAt,
-			CanTrigger:         c.CanTrigger(u.Email, priv),
-			CanAdmin:           canAdmin,
-		})
+		cabViews = append(cabViews, s.toCabView(c, m, hasMember, isCabAdmin, now))
+	}
+
+	rawClips, err := s.store.ListClipsByUserAndArcade(r.Context(), u.GoogleSub, arcade.Slug, 50)
+	if err != nil {
+		s.cfg.Logger.Error("ListClipsByUserAndArcade failed", "arcade", arcade.Slug, "err", err)
+		rawClips = nil
+	}
+	clips := make([]clipView, 0, len(rawClips))
+	for _, cl := range rawClips {
+		if !cl.ExpiresAt.After(now) {
+			continue
+		}
+		cv := clipView{Clip: cl}
+		if cl.Status == cloudstore.ClipStatusReady {
+			base := fmt.Sprintf("/api/arcades/%s/clips/%s/video", url.PathEscape(arcade.Slug), url.PathEscape(cl.ID))
+			cv.VideoURL = base
+			cv.DownloadURL = base + "?download=1"
+		}
+		clips = append(clips, cv)
 	}
 
 	userJobs, err := s.store.ListJobsByUserAndArcade(r.Context(), u.GoogleSub, arcade.Slug, 25)
 	if err != nil {
-		s.cfg.Logger.Error("ListJobsByUserAndArcade failed", "arcade", arcade.Slug, "user", u.Email, "err", err)
-		userJobs = []cloudstore.Job{}
+		s.cfg.Logger.Error("ListJobsByUserAndArcade failed", "arcade", arcade.Slug, "err", err)
+		userJobs = nil
 	}
 	if userJobs == nil {
 		userJobs = []cloudstore.Job{}
 	}
 
-	ytConnected, needsReconnect := s.youtubeTokenStatus(r.Context(), u.GoogleSub, arcade.OAuthScopeKey(), now)
+	ytConnected, needsReconnect := s.youtubeTokenStatus(r.Context(), u.GoogleSub, now)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated":    true,
 		"oauth_configured": oauthReady,
 		"arcade":           arcadeInfo,
 		"user": map[string]any{
-			"email":             u.Email,
-			"name":              u.Name,
-			"picture":           u.Picture,
-			"is_global_admin":   isArcadeAdmin,
+			"sub":               u.GoogleSub,
+			"is_arcade_admin":   isArcadeAdmin,
 			"is_any_cab_admin":  isAnyCabAdmin,
 			"youtube_connected": ytConnected,
 			"needs_reconnect":   needsReconnect,
 		},
-		"cabs": myCabs,
-		"jobs": userJobs,
+		"cabs":  cabViews,
+		"clips": clips,
+		"jobs":  userJobs,
 	})
 }
 
-func (s *Server) authorizeArcadeCab(r *http.Request, requireTrigger bool) (cloudstore.Arcade, cloudstore.User, cloudstore.Cab, int, string) {
+type cabAuthResult struct {
+	arcade     cloudstore.Arcade
+	user       cloudstore.User
+	cab        cloudstore.Cab
+	member     cloudstore.CabMember
+	hasMember  bool
+	isApproved bool
+	isCabAdmin bool
+	statusCode int
+	errMsg     string
+}
+
+func (s *Server) authorizeCabAccess(r *http.Request) cabAuthResult {
 	u, ok := s.currentUser(r)
 	if !ok {
-		return cloudstore.Arcade{}, cloudstore.User{}, cloudstore.Cab{}, http.StatusUnauthorized, "Please sign in with Google first."
+		return cabAuthResult{statusCode: http.StatusUnauthorized, errMsg: "Please sign in with Google first."}
 	}
 	slug := strings.ToLower(strings.TrimSpace(r.PathValue("slug")))
+	if cloudstore.IsReservedSlug(slug) {
+		return cabAuthResult{statusCode: http.StatusNotFound, errMsg: "Arcade not found."}
+	}
 	arcade, err := s.store.GetArcade(r.Context(), slug)
 	if errors.Is(err, cloudstore.ErrNotFound) {
-		return cloudstore.Arcade{}, u, cloudstore.Cab{}, http.StatusNotFound, "Arcade not found."
+		return cabAuthResult{statusCode: http.StatusNotFound, errMsg: "Arcade not found."}
 	}
 	if err != nil {
-		s.cfg.Logger.Error("GetArcade failed during cab authorization", "arcade", slug, "user", u.Email, "err", err)
-		return cloudstore.Arcade{}, u, cloudstore.Cab{}, http.StatusInternalServerError, "Failed to load arcade."
+		s.cfg.Logger.Error("GetArcade failed during cab authorization", "arcade", slug, "err", err)
+		return cabAuthResult{statusCode: http.StatusInternalServerError, errMsg: "Failed to load arcade."}
 	}
 
 	cabID := r.PathValue("cabId")
 	cab, err := s.store.GetCab(r.Context(), cabID)
 	if errors.Is(err, cloudstore.ErrNotFound) || (err == nil && cab.ArcadeSlug != arcade.Slug) {
-		return arcade, u, cloudstore.Cab{}, http.StatusNotFound, "Cab not found."
+		return cabAuthResult{statusCode: http.StatusNotFound, errMsg: "Cab not found."}
 	}
 	if err != nil {
-		s.cfg.Logger.Error("GetCab failed during authorization", "arcade", arcade.Slug, "cab_id", cabID, "user", u.Email, "err", err)
-		return arcade, u, cloudstore.Cab{}, http.StatusInternalServerError, "Failed to load cab."
+		s.cfg.Logger.Error("GetCab failed during cab authorization", "arcade", arcade.Slug, "cab_id", cabID, "err", err)
+		return cabAuthResult{statusCode: http.StatusInternalServerError, errMsg: "Failed to load cab."}
 	}
 
-	priv := s.arcadePrivilegedEmails(arcade)
-	if requireTrigger {
-		if !cab.CanTrigger(u.Email, priv) {
-			s.cfg.Logger.Warn("Cab trigger access denied", "arcade", arcade.Slug, "cab_id", cab.ID, "user", u.Email, "require_trigger", true)
-			return arcade, u, cab, http.StatusForbidden, fmt.Sprintf("Your signed-in account (%s) is not on this cab's trigger allowlist.", u.Email)
+	member, hasMember, isApproved, isCabAdmin := s.cabAccess(r.Context(), arcade, cab, u.GoogleSub)
+	if !isApproved {
+		if hasMember && member.Status == cloudstore.MemberBlocked {
+			return cabAuthResult{statusCode: http.StatusForbidden, errMsg: "Your access to this cabinet has been blocked."}
 		}
-	} else if !cab.CanAccess(u.Email, priv) {
-		s.cfg.Logger.Warn("Cab access denied", "arcade", arcade.Slug, "cab_id", cab.ID, "user", u.Email, "require_trigger", false)
-		return arcade, u, cab, http.StatusForbidden, fmt.Sprintf("Your signed-in account (%s) is not on this cab's allowlist.", u.Email)
+		if hasMember && member.Status == cloudstore.MemberPending {
+			return cabAuthResult{statusCode: http.StatusForbidden, errMsg: "Your join request for this cabinet is awaiting admin approval."}
+		}
+		return cabAuthResult{statusCode: http.StatusForbidden, errMsg: "Join this cabinet and wait for admin approval first."}
 	}
-	return arcade, u, cab, http.StatusOK, ""
+	return cabAuthResult{
+		arcade:     arcade,
+		user:       u,
+		cab:        cab,
+		member:     member,
+		hasMember:  hasMember,
+		isApproved: isApproved,
+		isCabAdmin: isCabAdmin,
+		statusCode: http.StatusOK,
+	}
 }
 
-func (s *Server) handleCabReplays(w http.ResponseWriter, r *http.Request) {
-	arcade, u, cab, code, msg := s.authorizeArcadeCab(r, false)
-	if code != http.StatusOK {
-		writeJSON(w, code, map[string]any{"error": msg})
+func (s *Server) handleCabJoin(w http.ResponseWriter, r *http.Request) {
+	arcade, ok := s.loadArcade(w, r)
+	if !ok {
 		return
 	}
-	if err := s.store.TouchCabActivity(r.Context(), cab.ID, time.Now().UTC().Add(s.cfg.ActiveWindow)); err != nil {
-		s.cfg.Logger.Warn("TouchCabActivity failed", "arcade", arcade.Slug, "cab_id", cab.ID, "user", u.Email, "err", err)
+	u, authed := s.currentUser(r)
+	if !authed {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Please sign in with Google first."})
+		return
+	}
+	cabID := r.PathValue("cabId")
+	cab, err := s.store.GetCab(r.Context(), cabID)
+	if errors.Is(err, cloudstore.ErrNotFound) || (err == nil && cab.ArcadeSlug != arcade.Slug) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Cab not found."})
+		return
+	}
+	if err != nil {
+		s.cfg.Logger.Error("GetCab failed during join", "arcade", arcade.Slug, "cab_id", cabID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load cab."})
+		return
 	}
 
-	replays, err := s.store.ListReplaysByCab(r.Context(), cab.ID, s.cfg.ReplayMaxAge, s.cfg.ReplayMaxFiles)
-	if err != nil {
-		s.cfg.Logger.Error("ListReplaysByCab failed", "arcade", arcade.Slug, "cab_id", cab.ID, "user", u.Email, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load replays."})
+	var req struct {
+		DisplayName string `json:"display_name"`
+		PIN         string `json:"pin"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
+		return
+	}
+	displayName := strings.TrimSpace(req.DisplayName)
+	nameLen := len([]rune(displayName))
+	if nameLen < 1 || nameLen > 40 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Display name must be between 1 and 40 characters."})
+		return
+	}
+
+	var (
+		existing    cloudstore.CabMember
+		hasExisting bool
+	)
+	if m, err := s.store.GetCabMember(r.Context(), cab.ID, u.GoogleSub); err == nil {
+		existing = m
+		hasExisting = true
+	} else if !errors.Is(err, cloudstore.ErrNotFound) {
+		s.cfg.Logger.Error("GetCabMember failed during join", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to check membership."})
 		return
 	}
 
 	now := time.Now().UTC()
-	priv := s.arcadePrivilegedEmails(arcade)
-	views := make([]replayView, 0, len(replays))
-	for _, m := range replays {
-		v := replayView{ReplayMeta: m}
-		base := fmt.Sprintf("/api/arcades/%s/cabs/%s/replays/%s", url.PathEscape(arcade.Slug), url.PathEscape(cab.ID), url.PathEscape(m.ID))
-		if m.HasThumb {
-			v.ThumbURL = base + "/thumb"
+	if hasExisting {
+		if existing.Status == cloudstore.MemberBlocked {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "Your access to this cabinet has been blocked."})
+			return
 		}
-		if m.HasTimelapse {
-			v.TimelapseURL = base + "/timelapse"
+		if existing.Status == cloudstore.MemberApproved {
+			existing.DisplayName = displayName
+			existing.UpdatedAt = now
+			if err := s.store.UpsertCabMember(r.Context(), existing); err != nil {
+				s.cfg.Logger.Error("UpsertCabMember failed updating approved display name", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to update display name."})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"membership": existing})
+			return
 		}
-		views = append(views, v)
+	}
+
+	if cab.HasJoinPIN() {
+		gotHash := crypto.HashToken(strings.TrimSpace(req.PIN))
+		if subtle.ConstantTimeCompare([]byte(gotHash), []byte(cab.JoinPINHash)) != 1 {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "Incorrect cabinet PIN."})
+			return
+		}
+	}
+
+	createdAt := now
+	role := cloudstore.RoleMember
+	if hasExisting {
+		if !existing.CreatedAt.IsZero() {
+			createdAt = existing.CreatedAt
+		}
+		if existing.Role != "" {
+			role = existing.Role
+		}
+	}
+	member := cloudstore.CabMember{
+		CabID:       cab.ID,
+		ArcadeSlug:  arcade.Slug,
+		UserSub:     u.GoogleSub,
+		DisplayName: displayName,
+		Status:      cloudstore.MemberPending,
+		Role:        role,
+		CreatedAt:   createdAt,
+		UpdatedAt:   now,
+	}
+	if err := s.store.UpsertCabMember(r.Context(), member); err != nil {
+		s.cfg.Logger.Error("UpsertCabMember failed during join", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to submit join request."})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"membership": member})
+}
+
+func (s *Server) handleDVRTimeline(w http.ResponseWriter, r *http.Request) {
+	authRes := s.authorizeCabAccess(r)
+	if authRes.statusCode != http.StatusOK {
+		writeJSON(w, authRes.statusCode, map[string]any{"error": authRes.errMsg})
+		return
+	}
+	now := time.Now().UTC()
+	if err := s.store.TouchCabActivity(r.Context(), authRes.cab.ID, now.Add(s.cfg.ActiveWindow)); err != nil {
+		s.cfg.Logger.Warn("TouchCabActivity failed", "arcade", authRes.arcade.Slug, "cab_id", authRes.cab.ID, "err", err)
+	}
+
+	tl, err := s.store.GetCabTimeline(r.Context(), authRes.cab.ID)
+	if err != nil && !errors.Is(err, cloudstore.ErrNotFound) {
+		s.cfg.Logger.Error("GetCabTimeline failed", "arcade", authRes.arcade.Slug, "cab_id", authRes.cab.ID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load DVR timeline."})
+		return
+	}
+
+	chunks := make([]dvrChunkView, 0, len(tl.Chunks))
+	for _, ch := range tl.Chunks {
+		v := dvrChunkView{DVRChunkMeta: ch}
+		if ch.SpriteBlobKey != "" {
+			v.SpriteURL = fmt.Sprintf("/api/arcades/%s/cabs/%s/dvr/chunks/%s/sprite",
+				url.PathEscape(authRes.arcade.Slug),
+				url.PathEscape(authRes.cab.ID),
+				url.PathEscape(ch.ID),
+			)
+		}
+		chunks = append(chunks, v)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"cab": cabView{
-			ID:                 cab.ID,
-			Name:               cab.Name,
-			Online:             cab.Online(now),
-			OBSConnected:       cab.OBSConnected,
-			ReplayBufferActive: cab.ReplayBufferActive,
-			LastSeenAt:         cab.LastSeenAt,
-			CanTrigger:         cab.CanTrigger(u.Email, priv),
-			CanAdmin:           cab.CanAdmin(u.Email, priv),
-		},
-		"replays": views,
+		"cab":    s.toCabView(authRes.cab, authRes.member, authRes.hasMember, authRes.isCabAdmin, now),
+		"chunks": chunks,
 	})
 }
 
-func (s *Server) handleReplayThumb(w http.ResponseWriter, r *http.Request) {
-	_, _, cab, code, msg := s.authorizeArcadeCab(r, false)
-	if code != http.StatusOK {
-		http.Error(w, msg, code)
+func (s *Server) handleDVRChunkSprite(w http.ResponseWriter, r *http.Request) {
+	authRes := s.authorizeCabAccess(r)
+	if authRes.statusCode != http.StatusOK {
+		http.Error(w, authRes.errMsg, authRes.statusCode)
 		return
 	}
-	meta, err := s.store.GetReplay(r.Context(), cab.ID, r.PathValue("replayId"))
-	if err != nil || !meta.HasThumb || meta.ThumbBlobKey == "" {
+	chunkID := r.PathValue("chunkId")
+	tl, err := s.store.GetCabTimeline(r.Context(), authRes.cab.ID)
+	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
-	s.serveOrRedirectBlob(w, r, meta.ThumbBlobKey, "image/jpeg", meta.RecordedAt)
-}
-
-func (s *Server) handleReplayTimelapse(w http.ResponseWriter, r *http.Request) {
-	_, _, cab, code, msg := s.authorizeArcadeCab(r, false)
-	if code != http.StatusOK {
-		http.Error(w, msg, code)
-		return
-	}
-	meta, err := s.store.GetReplay(r.Context(), cab.ID, r.PathValue("replayId"))
-	if err != nil || !meta.HasTimelapse || meta.PreviewBlobKey == "" {
-		http.NotFound(w, r)
-		return
-	}
-	s.serveOrRedirectBlob(w, r, meta.PreviewBlobKey, "video/mp4", meta.RecordedAt)
-}
-
-func (s *Server) serveOrRedirectBlob(w http.ResponseWriter, r *http.Request, key, fallbackCT string, modTime time.Time) {
-	if ps, ok := s.blobs.(cloudstore.PresigningBlobStore); ok {
-		signedURL, err := ps.PresignGet(r.Context(), key, presignGetTTL)
-		if err != nil {
-			s.cfg.Logger.Error("Failed to presign GET blob URL", "key", key, "err", err)
-			http.Error(w, "failed to load preview", http.StatusInternalServerError)
+	for _, ch := range tl.Chunks {
+		if ch.ID == chunkID && ch.SpriteBlobKey != "" {
+			s.serveOrRedirectBlob(w, r, ch.SpriteBlobKey, "image/jpeg", ch.EndTime, "")
 			return
 		}
-		w.Header().Set("Cache-Control", "private, no-store")
-		http.Redirect(w, r, signedURL, http.StatusFound)
-		return
 	}
-
-	rc, ct, _, err := s.blobs.Open(r.Context(), key)
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	defer rc.Close()
-
-	if ct == "" {
-		ct = fallbackCT
-	}
-	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Cache-Control", "private, max-age=3600")
-
-	if rs, ok := rc.(io.ReadSeeker); ok {
-		http.ServeContent(w, r, key, modTime, rs)
-		return
-	}
-	buf, err := io.ReadAll(io.LimitReader(rc, maxMultipartBytes))
-	if err != nil {
-		s.cfg.Logger.Error("Failed to read preview blob", "key", key, "err", err)
-		http.Error(w, "failed to read preview", http.StatusInternalServerError)
-		return
-	}
-	http.ServeContent(w, r, key, modTime, bytes.NewReader(buf))
+	http.NotFound(w, r)
 }
 
-func (s *Server) arcadeLocation(a cloudstore.Arcade) *time.Location {
-	if tz := strings.TrimSpace(a.Timezone); tz != "" {
-		if loc, err := time.LoadLocation(tz); err == nil {
-			return loc
-		}
-	}
-	return time.UTC
-}
-
-func (s *Server) arcadeTitlePrefix(a cloudstore.Arcade) string {
-	if p := strings.TrimSpace(a.TitlePrefix); p != "" {
-		return p
-	}
-	return defaultTitlePrefix
-}
-
-func (s *Server) handleUploadReplay(w http.ResponseWriter, r *http.Request) {
-	arcade, u, cab, code, msg := s.authorizeArcadeCab(r, false)
-	if code != http.StatusOK {
-		writeJSON(w, code, map[string]any{"error": msg})
-		return
-	}
-
-	client := s.clientForArcade(&arcade)
-	if !clientConfigured(client) {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Google OAuth is not configured on this server yet."})
+func (s *Server) handleDVRSplit(w http.ResponseWriter, r *http.Request) {
+	authRes := s.authorizeCabAccess(r)
+	if authRes.statusCode != http.StatusOK {
+		writeJSON(w, authRes.statusCode, map[string]any{"error": authRes.errMsg})
 		return
 	}
 
 	now := time.Now().UTC()
-	scopeKey := arcade.OAuthScopeKey()
-	connected, _ := s.youtubeTokenStatus(r.Context(), u.GoogleSub, scopeKey, now)
-	if !connected {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{
-			"error_code": "youtube_not_connected",
-			"error":      "Connect your YouTube account before uploading replays.",
-		})
-		return
-	}
-	if _, err := client.ValidAccessTokenScoped(r.Context(), s.store, u.GoogleSub, scopeKey); err != nil {
-		s.cfg.Logger.Warn("Failed to validate scoped YouTube token for upload", "arcade", arcade.Slug, "cab_id", cab.ID, "user", u.Email, "err", err)
-		if errors.Is(err, auth.ErrReauthRequired) {
-			writeJSON(w, http.StatusUnauthorized, map[string]any{
-				"error_code": "youtube_not_connected",
-				"error":      "Your YouTube authorization expired. Please reconnect YouTube.",
-			})
-			return
-		}
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "Could not refresh Google token: " + err.Error()})
-		return
-	}
-
-	replayID := r.PathValue("replayId")
-	meta, err := s.store.GetReplay(r.Context(), cab.ID, replayID)
-	if err != nil {
-		if !errors.Is(err, cloudstore.ErrNotFound) {
-			s.cfg.Logger.Error("GetReplay failed", "arcade", arcade.Slug, "cab_id", cab.ID, "replay_id", replayID, "user", u.Email, "err", err)
-		}
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Replay not found."})
-		return
-	}
-
-	recordedAt := meta.RecordedAt
-	if recordedAt.IsZero() {
-		recordedAt = now
-	}
-	title := fmt.Sprintf("%s — %s", s.arcadeTitlePrefix(arcade), recordedAt.In(s.arcadeLocation(arcade)).Format("2006-01-02 3:04 PM"))
-
-	job := cloudstore.Job{
-		ID:           uuid.NewString(),
-		ArcadeSlug:   arcade.Slug,
-		CabID:        cab.ID,
-		CabName:      cab.Name,
-		ReplayID:     meta.ID,
-		UserSub:      u.GoogleSub,
-		UserEmail:    u.Email,
-		Title:        title,
-		Status:       cloudstore.JobStatusQueued,
-		StatusDetail: "Waiting for cab daemon to start upload…",
-		BytesTotal:   meta.SizeBytes,
-		DurationSec:  meta.DurationSec,
-		CreatedAt:    now,
-		UpdatedAt:    now,
-	}
-	if err := s.store.CreateJob(r.Context(), job); err != nil {
-		s.cfg.Logger.Error("CreateJob failed", "arcade", arcade.Slug, "cab_id", cab.ID, "job_id", job.ID, "user", u.Email, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to queue upload."})
-		return
-	}
-	if err := s.store.TouchCabActivity(r.Context(), cab.ID, now.Add(s.cfg.ActiveWindow)); err != nil {
-		s.cfg.Logger.Warn("TouchCabActivity failed", "arcade", arcade.Slug, "cab_id", cab.ID, "job_id", job.ID, "user", u.Email, "err", err)
-	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"job": job})
-}
-
-func (s *Server) handleTriggerSave(w http.ResponseWriter, r *http.Request) {
-	arcade, u, cab, code, msg := s.authorizeArcadeCab(r, true)
-	if code != http.StatusOK {
-		writeJSON(w, code, map[string]any{"error": msg})
-		return
-	}
-
-	now := time.Now().UTC()
-	if !cab.Online(now) {
-		s.cfg.Logger.Warn("Trigger save rejected: cab offline", "arcade", arcade.Slug, "cab_id", cab.ID, "user", u.Email)
+	if !authRes.cab.Online(now) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Cab daemon is offline."})
 		return
 	}
-	if !cab.OBSConnected || !cab.ReplayBufferActive {
-		s.cfg.Logger.Warn("Trigger save rejected: OBS replay buffer inactive", "arcade", arcade.Slug, "cab_id", cab.ID, "user", u.Email, "obs_connected", cab.OBSConnected, "replay_buffer_active", cab.ReplayBufferActive)
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "OBS Replay Buffer is not active on this cab."})
+	if !authRes.cab.RecordingActive {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "OBS recording is not active on this cab."})
+		return
+	}
+	if !authRes.cab.LastSplitAt.IsZero() {
+		elapsed := now.Sub(authRes.cab.LastSplitAt)
+		if elapsed < splitCooldown {
+			retryAfter := int((splitCooldown - elapsed + time.Second - 1) / time.Second)
+			if retryAfter < 1 {
+				retryAfter = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{
+				"error": fmt.Sprintf("Please wait %d seconds before splitting again.", retryAfter),
+			})
+			return
+		}
+	}
+
+	if err := s.store.TouchCabSplit(r.Context(), authRes.cab.ID, now); err != nil {
+		s.cfg.Logger.Error("TouchCabSplit failed", "arcade", authRes.arcade.Slug, "cab_id", authRes.cab.ID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to record split cooldown."})
 		return
 	}
 
 	cmd := cloudstore.Command{
-		ID:           uuid.NewString(),
-		ArcadeSlug:   arcade.Slug,
-		CabID:        cab.ID,
-		Type:         "save_replay",
-		RequestedBy:  u.Email,
-		Status:       cloudstore.CommandPending,
-		StatusDetail: "Queued — waiting for cab daemon…",
-		CreatedAt:    now,
-		UpdatedAt:    now,
-		ExpiresAt:    now.Add(60 * time.Second),
+		ID:             uuid.NewString(),
+		ArcadeSlug:     authRes.arcade.Slug,
+		CabID:          authRes.cab.ID,
+		Type:           "split_now",
+		RequestedBySub: authRes.user.GoogleSub,
+		Status:         cloudstore.CommandPending,
+		StatusDetail:   "Queued — waiting for cab daemon…",
+		CreatedAt:      now,
+		UpdatedAt:      now,
+		ExpiresAt:      now.Add(60 * time.Second),
 	}
 	if err := s.store.CreateCommand(r.Context(), cmd); err != nil {
-		s.cfg.Logger.Error("CreateCommand failed", "arcade", arcade.Slug, "cab_id", cab.ID, "cmd_id", cmd.ID, "user", u.Email, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to queue save command."})
+		s.cfg.Logger.Error("CreateCommand failed for split_now", "arcade", authRes.arcade.Slug, "cab_id", authRes.cab.ID, "cmd_id", cmd.ID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to queue split command."})
 		return
 	}
-	if err := s.store.TouchCabActivity(r.Context(), cab.ID, now.Add(s.cfg.ActiveWindow)); err != nil {
-		s.cfg.Logger.Warn("TouchCabActivity failed", "arcade", arcade.Slug, "cab_id", cab.ID, "cmd_id", cmd.ID, "user", u.Email, "err", err)
+	if err := s.store.TouchCabActivity(r.Context(), authRes.cab.ID, now.Add(s.cfg.ActiveWindow)); err != nil {
+		s.cfg.Logger.Warn("TouchCabActivity failed after split_now", "arcade", authRes.arcade.Slug, "cab_id", authRes.cab.ID, "cmd_id", cmd.ID, "err", err)
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"command": cmd})
 }
@@ -1578,7 +1759,7 @@ func (s *Server) handleGetCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		s.cfg.Logger.Error("GetCommand failed", "arcade", arcade.Slug, "cmd_id", cmdID, "user", u.Email, "err", err)
+		s.cfg.Logger.Error("GetCommand failed", "arcade", arcade.Slug, "cmd_id", cmdID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load command."})
 		return
 	}
@@ -1588,16 +1769,291 @@ func (s *Server) handleGetCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		s.cfg.Logger.Error("GetCab failed in handleGetCommand", "arcade", arcade.Slug, "cab_id", cmd.CabID, "cmd_id", cmd.ID, "user", u.Email, "err", err)
+		s.cfg.Logger.Error("GetCab failed in handleGetCommand", "arcade", arcade.Slug, "cab_id", cmd.CabID, "cmd_id", cmd.ID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load cab."})
 		return
 	}
-	if !cab.CanTrigger(u.Email, s.arcadePrivilegedEmails(arcade)) && !strings.EqualFold(cmd.RequestedBy, u.Email) {
-		s.cfg.Logger.Warn("Command status access denied", "arcade", arcade.Slug, "cab_id", cab.ID, "cmd_id", cmd.ID, "user", u.Email, "requested_by", cmd.RequestedBy)
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": fmt.Sprintf("Your signed-in account (%s) does not have trigger access on this cab.", u.Email)})
+	_, _, isApproved, _ := s.cabAccess(r.Context(), arcade, cab, u.GoogleSub)
+	if !isApproved && cmd.RequestedBySub != u.GoogleSub {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "You do not have access to this command."})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"command": cmd})
+}
+
+func (s *Server) serveOrRedirectBlob(w http.ResponseWriter, r *http.Request, key, fallbackCT string, modTime time.Time, contentDisposition string) {
+	if contentDisposition != "" {
+		if mb, ok := s.blobs.(cloudstore.MultipartBlobStore); ok {
+			signedURL, err := mb.PresignGetWithDisposition(r.Context(), key, contentDisposition, presignGetTTL)
+			if err != nil {
+				s.cfg.Logger.Error("Failed to presign GET blob URL with disposition", "key", key, "err", err)
+				http.Error(w, "failed to load media", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Cache-Control", "private, no-store")
+			http.Redirect(w, r, signedURL, http.StatusFound)
+			return
+		}
+	}
+	if ps, ok := s.blobs.(cloudstore.PresigningBlobStore); ok {
+		signedURL, err := ps.PresignGet(r.Context(), key, presignGetTTL)
+		if err != nil {
+			s.cfg.Logger.Error("Failed to presign GET blob URL", "key", key, "err", err)
+			http.Error(w, "failed to load media", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Cache-Control", "private, no-store")
+		http.Redirect(w, r, signedURL, http.StatusFound)
+		return
+	}
+
+	rc, ct, _, err := s.blobs.Open(r.Context(), key)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer rc.Close()
+
+	if ct == "" {
+		ct = fallbackCT
+	}
+	w.Header().Set("Content-Type", ct)
+	if contentDisposition != "" {
+		w.Header().Set("Content-Disposition", contentDisposition)
+		w.Header().Set("Cache-Control", "private, no-store")
+	} else {
+		w.Header().Set("Cache-Control", "private, max-age=3600")
+	}
+
+	if rs, ok := rc.(io.ReadSeeker); ok {
+		http.ServeContent(w, r, key, modTime, rs)
+		return
+	}
+	buf, err := io.ReadAll(io.LimitReader(rc, maxFallbackReadBytes))
+	if err != nil {
+		s.cfg.Logger.Error("Failed to read blob", "key", key, "err", err)
+		http.Error(w, "failed to read media", http.StatusInternalServerError)
+		return
+	}
+	http.ServeContent(w, r, key, modTime, bytes.NewReader(buf))
+}
+
+func (s *Server) arcadeLocation(a cloudstore.Arcade) *time.Location {
+	if tz := strings.TrimSpace(a.Timezone); tz != "" {
+		if loc, err := time.LoadLocation(tz); err == nil {
+			return loc
+		}
+	}
+	return time.UTC
+}
+
+func (s *Server) arcadeTitlePrefix(a cloudstore.Arcade) string {
+	if p := strings.TrimSpace(a.TitlePrefix); p != "" {
+		return p
+	}
+	return defaultTitlePrefix
+}
+
+func parseRFC3339Flexible(raw string) (time.Time, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, errors.New("timestamp is required")
+	}
+	return time.Parse(time.RFC3339Nano, s)
+}
+
+func (s *Server) handleCreateClip(w http.ResponseWriter, r *http.Request) {
+	authRes := s.authorizeCabAccess(r)
+	if authRes.statusCode != http.StatusOK {
+		writeJSON(w, authRes.statusCode, map[string]any{"error": authRes.errMsg})
+		return
+	}
+
+	var req struct {
+		StartTime string `json:"start_time"`
+		EndTime   string `json:"end_time"`
+		Title     string `json:"title"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
+		return
+	}
+	start, err := parseRFC3339Flexible(req.StartTime)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid start_time (expected RFC3339)."})
+		return
+	}
+	end, err := parseRFC3339Flexible(req.EndTime)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid end_time (expected RFC3339)."})
+		return
+	}
+	if end.Sub(start) < time.Second {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Clip range must be at least 1 second long."})
+		return
+	}
+
+	now := time.Now().UTC()
+	if !authRes.cab.Online(now) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Cab daemon is offline."})
+		return
+	}
+
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		title = fmt.Sprintf("%s — %s",
+			s.arcadeTitlePrefix(authRes.arcade),
+			start.In(s.arcadeLocation(authRes.arcade)).Format("2006-01-02 3:04 PM"),
+		)
+	}
+	if len([]rune(title)) > 120 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Clip title must be 120 characters or fewer."})
+		return
+	}
+
+	clip := cloudstore.Clip{
+		ID:           uuid.NewString(),
+		ArcadeSlug:   authRes.arcade.Slug,
+		CabID:        authRes.cab.ID,
+		CabName:      authRes.cab.Name,
+		UserSub:      authRes.user.GoogleSub,
+		Title:        title,
+		StartTime:    start.UTC(),
+		EndTime:      end.UTC(),
+		DurationSec:  end.Sub(start).Seconds(),
+		Status:       cloudstore.ClipStatusQueued,
+		StatusDetail: "Queued — waiting for cab daemon…",
+		CreatedAt:    now,
+		UpdatedAt:    now,
+		ExpiresAt:    now.Add(clipRetention),
+	}
+	if err := s.store.CreateClip(r.Context(), clip); err != nil {
+		s.cfg.Logger.Error("CreateClip failed", "arcade", authRes.arcade.Slug, "cab_id", authRes.cab.ID, "clip_id", clip.ID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to queue clip extraction."})
+		return
+	}
+	if err := s.store.TouchCabActivity(r.Context(), authRes.cab.ID, now.Add(s.cfg.ActiveWindow)); err != nil {
+		s.cfg.Logger.Warn("TouchCabActivity failed after CreateClip", "arcade", authRes.arcade.Slug, "cab_id", authRes.cab.ID, "clip_id", clip.ID, "err", err)
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"clip": clip})
+}
+
+func (s *Server) handleClipVideo(w http.ResponseWriter, r *http.Request) {
+	arcade, ok := s.loadArcade(w, r)
+	if !ok {
+		return
+	}
+	u, authed := s.currentUser(r)
+	if !authed {
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+	clip, err := s.store.GetClip(r.Context(), r.PathValue("clipId"))
+	now := time.Now().UTC()
+	if err != nil || clip.UserSub != u.GoogleSub || clip.ArcadeSlug != arcade.Slug || clip.Status != cloudstore.ClipStatusReady || !now.Before(clip.ExpiresAt) || clip.VideoBlobKey == "" {
+		http.NotFound(w, r)
+		return
+	}
+
+	disposition := ""
+	if r.URL.Query().Get("download") == "1" {
+		disposition = fmt.Sprintf(`attachment; filename="%s.mp4"`, slugifyFilename(clip.Title))
+	}
+	s.serveOrRedirectBlob(w, r, clip.VideoBlobKey, "video/mp4", clip.UpdatedAt, disposition)
+}
+
+func (s *Server) handleUploadClip(w http.ResponseWriter, r *http.Request) {
+	arcade, ok := s.loadArcade(w, r)
+	if !ok {
+		return
+	}
+	u, authed := s.currentUser(r)
+	if !authed {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Please sign in with Google first."})
+		return
+	}
+	clip, err := s.store.GetClip(r.Context(), r.PathValue("clipId"))
+	if err != nil || clip.UserSub != u.GoogleSub || clip.ArcadeSlug != arcade.Slug {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Clip not found."})
+		return
+	}
+	now := time.Now().UTC()
+	if !now.Before(clip.ExpiresAt) {
+		writeJSON(w, http.StatusGone, map[string]any{"error": "This clip has expired."})
+		return
+	}
+	if clip.Status != cloudstore.ClipStatusReady {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Clip is not ready for YouTube upload yet."})
+		return
+	}
+
+	var req struct {
+		Title string `json:"title"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
+			return
+		}
+	}
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		title = clip.Title
+	}
+	if len([]rune(title)) > 120 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Title must be 120 characters or fewer."})
+		return
+	}
+
+	if !s.oauthConfigured() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Google OAuth is not configured on this server yet."})
+		return
+	}
+	connected, _ := s.youtubeTokenStatus(r.Context(), u.GoogleSub, now)
+	if !connected {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"error_code": "youtube_not_connected",
+			"error":      "Connect your YouTube account before uploading clips.",
+		})
+		return
+	}
+	if _, err := s.google.ValidAccessToken(r.Context(), s.store, u.GoogleSub); err != nil {
+		s.cfg.Logger.Warn("Failed to validate YouTube token for clip upload", "arcade", arcade.Slug, "cab_id", clip.CabID, "clip_id", clip.ID, "err", err)
+		if errors.Is(err, auth.ErrReauthRequired) || errors.Is(err, cloudstore.ErrNotFound) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{
+				"error_code": "youtube_not_connected",
+				"error":      "Your YouTube authorization expired. Please reconnect YouTube.",
+			})
+			return
+		}
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "Could not refresh Google token: " + err.Error()})
+		return
+	}
+
+	job := cloudstore.Job{
+		ID:           uuid.NewString(),
+		ArcadeSlug:   arcade.Slug,
+		CabID:        clip.CabID,
+		CabName:      clip.CabName,
+		ClipID:       clip.ID,
+		UserSub:      u.GoogleSub,
+		Title:        title,
+		Status:       cloudstore.JobStatusQueued,
+		StatusDetail: "Waiting for cab daemon to upload to YouTube…",
+		BytesTotal:   clip.SizeBytes,
+		DurationSec:  clip.DurationSec,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	if err := s.store.CreateJob(r.Context(), job); err != nil {
+		s.cfg.Logger.Error("CreateJob failed", "arcade", arcade.Slug, "cab_id", clip.CabID, "job_id", job.ID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to queue YouTube upload."})
+		return
+	}
+	if err := s.store.TouchCabActivity(r.Context(), clip.CabID, now.Add(s.cfg.ActiveWindow)); err != nil {
+		s.cfg.Logger.Warn("TouchCabActivity failed after CreateJob", "arcade", arcade.Slug, "cab_id", clip.CabID, "job_id", job.ID, "err", err)
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"job": job})
 }
 
 func (s *Server) handleRetryJob(w http.ResponseWriter, r *http.Request) {
@@ -1619,14 +2075,13 @@ func (s *Server) handleRetryJob(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Only failed jobs can be retried."})
 		return
 	}
-	client := s.clientForArcade(&arcade)
-	if !clientConfigured(client) {
+	if !s.oauthConfigured() {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Google OAuth is not configured on this server yet."})
 		return
 	}
-	if _, err := client.ValidAccessTokenScoped(r.Context(), s.store, u.GoogleSub, arcade.OAuthScopeKey()); err != nil {
-		s.cfg.Logger.Warn("Failed to validate YouTube token for retry", "arcade", arcade.Slug, "cab_id", job.CabID, "job_id", job.ID, "user", u.Email, "err", err)
-		if errors.Is(err, auth.ErrReauthRequired) {
+	if _, err := s.google.ValidAccessToken(r.Context(), s.store, u.GoogleSub); err != nil {
+		s.cfg.Logger.Warn("Failed to validate YouTube token for retry", "arcade", arcade.Slug, "cab_id", job.CabID, "job_id", job.ID, "err", err)
+		if errors.Is(err, auth.ErrReauthRequired) || errors.Is(err, cloudstore.ErrNotFound) {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{
 				"error_code": "youtube_not_connected",
 				"error":      "Your YouTube authorization expired. Please reconnect YouTube.",
@@ -1644,12 +2099,12 @@ func (s *Server) handleRetryJob(w http.ResponseWriter, r *http.Request) {
 	job.ErrorMessage = ""
 	job.CanRetry = false
 	if err := s.store.UpdateJob(r.Context(), job); err != nil {
-		s.cfg.Logger.Error("UpdateJob failed during retry", "arcade", arcade.Slug, "cab_id", job.CabID, "job_id", job.ID, "user", u.Email, "err", err)
+		s.cfg.Logger.Error("UpdateJob failed during retry", "arcade", arcade.Slug, "cab_id", job.CabID, "job_id", job.ID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to retry job."})
 		return
 	}
 	if err := s.store.TouchCabActivity(r.Context(), job.CabID, time.Now().UTC().Add(s.cfg.ActiveWindow)); err != nil {
-		s.cfg.Logger.Warn("TouchCabActivity failed during retry", "arcade", arcade.Slug, "cab_id", job.CabID, "job_id", job.ID, "user", u.Email, "err", err)
+		s.cfg.Logger.Warn("TouchCabActivity failed during retry", "arcade", arcade.Slug, "cab_id", job.CabID, "job_id", job.ID, "err", err)
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"job": job})
 }
@@ -1657,45 +2112,40 @@ func (s *Server) handleRetryJob(w http.ResponseWriter, r *http.Request) {
 // --- Arcade Admin APIs ---
 
 type adminArcadeView struct {
-	Slug           string   `json:"slug"`
-	Name           string   `json:"name"`
-	OwnerEmails    []string `json:"owner_emails"`
-	AdminEmails    []string `json:"admin_emails"`
-	Timezone       string   `json:"timezone"`
-	TitlePrefix    string   `json:"title_prefix"`
-	HasCustomOAuth bool     `json:"has_custom_oauth"`
-	OAuthClientID  string   `json:"oauth_client_id,omitempty"`
-	CallbackURL    string   `json:"callback_url"`
+	Slug         string `json:"slug"`
+	Name         string `json:"name"`
+	Timezone     string `json:"timezone"`
+	TitlePrefix  string `json:"title_prefix"`
+	CoAdminCount int    `json:"coadmin_count"`
 }
 
 func (s *Server) toAdminArcadeView(a cloudstore.Arcade) adminArcadeView {
 	return adminArcadeView{
-		Slug:           a.Slug,
-		Name:           a.Name,
-		OwnerEmails:    nonNilEmails(a.OwnerEmails),
-		AdminEmails:    nonNilEmails(a.AdminEmails),
-		Timezone:       a.Timezone,
-		TitlePrefix:    a.TitlePrefix,
-		HasCustomOAuth: a.HasCustomOAuth(),
-		OAuthClientID:  a.OAuthClientID,
-		CallbackURL:    s.callbackURL(),
+		Slug:         a.Slug,
+		Name:         a.Name,
+		Timezone:     a.Timezone,
+		TitlePrefix:  a.TitlePrefix,
+		CoAdminCount: len(cloudstore.NormalizeIDs(a.AdminSubs)),
 	}
 }
 
 type adminCabView struct {
-	ID                 string    `json:"id"`
-	Name               string    `json:"name"`
-	AllowedEmails      []string  `json:"allowed_emails"`
-	TriggerEmails      []string  `json:"trigger_emails"`
-	AdminEmails        []string  `json:"admin_emails"`
-	Online             bool      `json:"online"`
-	OBSConnected       bool      `json:"obs_connected"`
-	ReplayBufferActive bool      `json:"replay_buffer_active"`
-	OBSVersion         string    `json:"obs_version,omitempty"`
-	DaemonVersion      string    `json:"daemon_version,omitempty"`
-	LastSeenAt         time.Time `json:"last_seen_at"`
-	RecentReplaysCount int       `json:"recent_replays_count"`
-	CanDelete          bool      `json:"can_delete"`
+	ID                string                 `json:"id"`
+	Name              string                 `json:"name"`
+	Online            bool                   `json:"online"`
+	OBSConnected      bool                   `json:"obs_connected"`
+	RecordingActive   bool                   `json:"recording_active"`
+	SplitSupported    bool                   `json:"split_supported"`
+	RecordingError    string                 `json:"recording_error,omitempty"`
+	DVRChunkCount     int                    `json:"dvr_chunk_count"`
+	DVRRetentionHours int                    `json:"dvr_retention_hours"`
+	DVRSpanSec        float64                `json:"dvr_span_sec"`
+	OBSVersion        string                 `json:"obs_version,omitempty"`
+	DaemonVersion     string                 `json:"daemon_version,omitempty"`
+	LastSeenAt        time.Time              `json:"last_seen_at"`
+	HasJoinPIN        bool                   `json:"has_join_pin"`
+	CanDelete         bool                   `json:"can_delete"`
+	Members           []cloudstore.CabMember `json:"members"`
 }
 
 func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
@@ -1711,57 +2161,50 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 
 	cabs, err := s.store.ListCabsByArcade(r.Context(), arcade.Slug)
 	if err != nil {
-		s.cfg.Logger.Error("ListCabsByArcade failed in admin overview", "arcade", arcade.Slug, "user", u.Email, "err", err)
+		s.cfg.Logger.Error("ListCabsByArcade failed in admin overview", "arcade", arcade.Slug, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load cabs."})
 		return
 	}
 
-	isArcadeAdmin := arcade.CanAdmin(u.Email, s.cfg.SuperAdmins)
-	priv := s.arcadePrivilegedEmails(arcade)
+	isArcadeAdmin := s.isArcadeAdmin(arcade, u.GoogleSub)
+	isArcadeOwner := s.isArcadeOwner(arcade, u.GoogleSub)
 	now := time.Now().UTC()
 	activeUntil := now.Add(s.cfg.ActiveWindow)
 
-	knownEmails := make(map[string]struct{})
-	for _, e := range arcade.EffectiveAdmins() {
-		knownEmails[e] = struct{}{}
-	}
-
 	adminCabs := make([]adminCabView, 0)
 	for _, c := range cabs {
-		if !isArcadeAdmin && !c.CanAdmin(u.Email, priv) {
+		_, _, _, isCabAdmin := s.cabAccess(r.Context(), arcade, c, u.GoogleSub)
+		if !isArcadeAdmin && !isCabAdmin {
 			continue
 		}
-		for _, e := range c.AllowedEmails {
-			knownEmails[strings.ToLower(strings.TrimSpace(e))] = struct{}{}
-		}
-		for _, e := range c.TriggerEmails {
-			knownEmails[strings.ToLower(strings.TrimSpace(e))] = struct{}{}
-		}
-		for _, e := range c.AdminEmails {
-			knownEmails[strings.ToLower(strings.TrimSpace(e))] = struct{}{}
-		}
-
 		if err := s.store.TouchCabActivity(r.Context(), c.ID, activeUntil); err != nil {
-			s.cfg.Logger.Warn("TouchCabActivity failed in admin overview", "arcade", arcade.Slug, "cab_id", c.ID, "user", u.Email, "err", err)
+			s.cfg.Logger.Warn("TouchCabActivity failed in admin overview", "arcade", arcade.Slug, "cab_id", c.ID, "err", err)
 		}
-		replays, err := s.store.ListReplaysByCab(r.Context(), c.ID, s.cfg.ReplayMaxAge, s.cfg.ReplayMaxFiles)
+		members, err := s.store.ListCabMembers(r.Context(), c.ID)
 		if err != nil {
-			s.cfg.Logger.Warn("ListReplaysByCab failed in admin overview", "arcade", arcade.Slug, "cab_id", c.ID, "user", u.Email, "err", err)
+			s.cfg.Logger.Warn("ListCabMembers failed in admin overview", "arcade", arcade.Slug, "cab_id", c.ID, "err", err)
+			members = nil
+		}
+		if members == nil {
+			members = []cloudstore.CabMember{}
 		}
 		adminCabs = append(adminCabs, adminCabView{
-			ID:                 c.ID,
-			Name:               c.Name,
-			AllowedEmails:      nonNilEmails(c.AllowedEmails),
-			TriggerEmails:      nonNilEmails(c.TriggerEmails),
-			AdminEmails:        nonNilEmails(c.AdminEmails),
-			Online:             c.Online(now),
-			OBSConnected:       c.OBSConnected,
-			ReplayBufferActive: c.ReplayBufferActive,
-			OBSVersion:         c.OBSVersion,
-			DaemonVersion:      c.DaemonVersion,
-			LastSeenAt:         c.LastSeenAt,
-			RecentReplaysCount: len(replays),
-			CanDelete:          isArcadeAdmin,
+			ID:                c.ID,
+			Name:              c.Name,
+			Online:            c.Online(now),
+			OBSConnected:      c.OBSConnected,
+			RecordingActive:   c.RecordingActive,
+			SplitSupported:    c.SplitSupported,
+			RecordingError:    c.RecordingError,
+			DVRChunkCount:     c.DVRChunkCount,
+			DVRRetentionHours: c.DVRRetentionHours,
+			DVRSpanSec:        c.DVRSpanSec,
+			OBSVersion:        c.OBSVersion,
+			DaemonVersion:     c.DaemonVersion,
+			LastSeenAt:        c.LastSeenAt,
+			HasJoinPIN:        c.HasJoinPIN(),
+			CanDelete:         isArcadeAdmin,
+			Members:           members,
 		})
 	}
 	if !isArcadeAdmin && len(adminCabs) == 0 {
@@ -1769,69 +2212,27 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Strictly scope recent_users to emails belonging to this arcade so tenants never leak emails across arcades.
-	recentUsers := make([]cloudstore.User, 0)
-	if allRecent, err := s.store.ListRecentUsers(r.Context(), 200); err != nil {
-		s.cfg.Logger.Warn("ListRecentUsers failed in admin overview", "arcade", arcade.Slug, "user", u.Email, "err", err)
-	} else {
-		isSuper := s.isSuperAdmin(u.Email)
-		for _, ru := range allRecent {
-			email := strings.ToLower(strings.TrimSpace(ru.Email))
-			if isSuper {
-				recentUsers = append(recentUsers, ru)
-				continue
-			}
-			if _, ok := knownEmails[email]; ok {
-				recentUsers = append(recentUsers, ru)
-			}
-		}
-		if len(recentUsers) > 50 {
-			recentUsers = recentUsers[:50]
-		}
-	}
-
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"arcade":                 s.toAdminArcadeView(arcade),
 		"is_arcade_admin":        isArcadeAdmin,
+		"is_arcade_owner":        isArcadeOwner,
 		"server_version":         s.cfg.ServerVersion,
 		"desired_daemon_version": s.desiredDaemonVersion(r.Context()),
 		"public_url":             s.cfg.PublicBaseURL,
 		"cabs":                   adminCabs,
-		"recent_users":           recentUsers,
-	})
-}
-
-// ParseOAuthClientJSON extracts client_id and client_secret from Google's downloaded
-// OAuth client JSON (web, installed, or flat format).
-func ParseOAuthClientJSON(raw []byte) (clientID, clientSecret string, err error) {
-	type oauthCreds struct {
-		ClientID     string `json:"client_id"`
-		ClientSecret string `json:"client_secret"`
 	}
-	var doc struct {
-		Web          *oauthCreds `json:"web"`
-		Installed    *oauthCreds `json:"installed"`
-		ClientID     string      `json:"client_id"`
-		ClientSecret string      `json:"client_secret"`
+	if isArcadeAdmin {
+		invites, err := s.store.ListInviteCodes(r.Context(), cloudstore.InviteArcadeCoAdmin, arcade.Slug)
+		if err != nil {
+			s.cfg.Logger.Warn("ListInviteCodes failed in admin overview", "arcade", arcade.Slug, "err", err)
+			invites = nil
+		}
+		if invites == nil {
+			invites = []cloudstore.InviteCode{}
+		}
+		resp["coadmin_invites"] = invites
 	}
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return "", "", fmt.Errorf("invalid OAuth JSON: %w", err)
-	}
-	switch {
-	case doc.Web != nil:
-		clientID = strings.TrimSpace(doc.Web.ClientID)
-		clientSecret = strings.TrimSpace(doc.Web.ClientSecret)
-	case doc.Installed != nil:
-		clientID = strings.TrimSpace(doc.Installed.ClientID)
-		clientSecret = strings.TrimSpace(doc.Installed.ClientSecret)
-	default:
-		clientID = strings.TrimSpace(doc.ClientID)
-		clientSecret = strings.TrimSpace(doc.ClientSecret)
-	}
-	if clientID == "" || clientSecret == "" {
-		return "", "", errors.New("OAuth JSON must contain both client_id and client_secret")
-	}
-	return clientID, clientSecret, nil
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Request) {
@@ -1844,22 +2245,17 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
 		return
 	}
-	if !arcade.CanAdmin(u.Email, s.cfg.SuperAdmins) {
+	if !s.isArcadeAdmin(arcade, u.GoogleSub) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Arcade admin access required."})
 		return
 	}
 
 	var req struct {
-		Name              string    `json:"name"`
-		AdminEmails       *[]string `json:"admin_emails"`
-		Timezone          string    `json:"timezone"`
-		TitlePrefix       *string   `json:"title_prefix"`
-		OAuthClientID     string    `json:"oauth_client_id"`
-		OAuthClientSecret string    `json:"oauth_client_secret"`
-		OAuthJSON         string    `json:"oauth_json"`
-		ClearCustomOAuth  bool      `json:"clear_custom_oauth"`
+		Name        string  `json:"name"`
+		Timezone    string  `json:"timezone"`
+		TitlePrefix *string `json:"title_prefix"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
 		return
 	}
@@ -1870,9 +2266,6 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		arcade.Name = name
-	}
-	if req.AdminEmails != nil {
-		arcade.AdminEmails = cloudstore.NormalizeEmails(*req.AdminEmails)
 	}
 	if tz := strings.TrimSpace(req.Timezone); tz != "" {
 		if _, err := time.LoadLocation(tz); err != nil {
@@ -1893,38 +2286,92 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		arcade.TitlePrefix = prefix
 	}
 
-	switch {
-	case req.ClearCustomOAuth:
-		arcade.OAuthClientID = ""
-		arcade.OAuthClientSecret = ""
-	case strings.TrimSpace(req.OAuthJSON) != "":
-		cid, csec, err := ParseOAuthClientJSON([]byte(req.OAuthJSON))
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
-			return
-		}
-		arcade.OAuthClientID = cid
-		arcade.OAuthClientSecret = csec
-	case strings.TrimSpace(req.OAuthClientID) != "" || strings.TrimSpace(req.OAuthClientSecret) != "":
-		cid := strings.TrimSpace(req.OAuthClientID)
-		csec := strings.TrimSpace(req.OAuthClientSecret)
-		if cid == "" || csec == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Both oauth_client_id and oauth_client_secret are required."})
-			return
-		}
-		arcade.OAuthClientID = cid
-		arcade.OAuthClientSecret = csec
-	}
-
 	arcade.UpdatedAt = time.Now().UTC()
 	if err := s.store.UpsertArcade(r.Context(), arcade); err != nil {
-		s.cfg.Logger.Error("UpsertArcade failed in update settings", "arcade", arcade.Slug, "user", u.Email, "err", err)
+		s.cfg.Logger.Error("UpsertArcade failed in update settings", "arcade", arcade.Slug, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to save arcade settings."})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"arcade": s.toAdminArcadeView(arcade),
 	})
+}
+
+func (s *Server) handleAdminCreateCoAdminInvite(w http.ResponseWriter, r *http.Request) {
+	arcade, ok := s.loadArcade(w, r)
+	if !ok {
+		return
+	}
+	u, authed := s.currentUser(r)
+	if !authed {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
+		return
+	}
+	if !s.isArcadeAdmin(arcade, u.GoogleSub) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Arcade admin access required."})
+		return
+	}
+	var req struct {
+		Label string `json:"label"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
+		return
+	}
+	label := strings.TrimSpace(req.Label)
+	if len([]rune(label)) > 80 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invite label must be 80 characters or fewer."})
+		return
+	}
+	inv, err := s.createUniqueInvite(r.Context(), cloudstore.InviteCode{
+		Kind:         cloudstore.InviteArcadeCoAdmin,
+		ArcadeSlug:   arcade.Slug,
+		Label:        label,
+		CreatedBySub: u.GoogleSub,
+	})
+	if err != nil {
+		s.cfg.Logger.Error("CreateInviteCode failed for co-admin", "arcade", arcade.Slug, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to create co-admin invite."})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"invite": inv})
+}
+
+func (s *Server) handleAdminDeleteCoAdminInvite(w http.ResponseWriter, r *http.Request) {
+	arcade, ok := s.loadArcade(w, r)
+	if !ok {
+		return
+	}
+	u, authed := s.currentUser(r)
+	if !authed {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
+		return
+	}
+	if !s.isArcadeAdmin(arcade, u.GoogleSub) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Arcade admin access required."})
+		return
+	}
+	code := strings.ToUpper(strings.TrimSpace(r.PathValue("code")))
+	inv, err := s.store.GetInviteCode(r.Context(), code)
+	if errors.Is(err, cloudstore.ErrNotFound) || (err == nil && (inv.Kind != cloudstore.InviteArcadeCoAdmin || !strings.EqualFold(inv.ArcadeSlug, arcade.Slug))) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Invite code not found."})
+		return
+	}
+	if err != nil {
+		s.cfg.Logger.Error("GetInviteCode failed on co-admin delete", "arcade", arcade.Slug, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load invite code."})
+		return
+	}
+	if err := s.store.DeleteInviteCode(r.Context(), code); err != nil {
+		if errors.Is(err, cloudstore.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "Invite code not found."})
+			return
+		}
+		s.cfg.Logger.Error("DeleteInviteCode failed for co-admin", "arcade", arcade.Slug, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to revoke co-admin invite."})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleAdminCreateCab(w http.ResponseWriter, r *http.Request) {
@@ -1937,20 +2384,18 @@ func (s *Server) handleAdminCreateCab(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
 		return
 	}
-	if !arcade.CanAdmin(u.Email, s.cfg.SuperAdmins) {
+	if !s.isArcadeAdmin(arcade, u.GoogleSub) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Arcade admin access required."})
 		return
 	}
 
 	var req struct {
-		ID            string   `json:"id"`
-		Name          string   `json:"name"`
-		AllowedEmails []string `json:"allowed_emails"`
-		TriggerEmails []string `json:"trigger_emails"`
-		AdminEmails   []string `json:"admin_emails"`
+		ID      string `json:"id"`
+		Name    string `json:"name"`
+		JoinPIN string `json:"join_pin"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
-		s.cfg.Logger.Warn("Invalid JSON in create cab", "arcade", arcade.Slug, "user", u.Email, "err", err)
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		s.cfg.Logger.Warn("Invalid JSON in create cab", "arcade", arcade.Slug, "err", err)
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
 		return
 	}
@@ -1966,13 +2411,22 @@ func (s *Server) handleAdminCreateCab(w http.ResponseWriter, r *http.Request) {
 	if _, err := s.store.GetCab(r.Context(), req.ID); err == nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "A cab with that ID already exists."})
 		return
+	} else if !errors.Is(err, cloudstore.ErrNotFound) {
+		s.cfg.Logger.Error("GetCab failed on create check", "arcade", arcade.Slug, "cab_id", req.ID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to check cab ID."})
+		return
 	}
 
 	rawToken, err := crypto.RandomToken(32)
 	if err != nil {
-		s.cfg.Logger.Error("Failed to generate cab token", "arcade", arcade.Slug, "cab_id", req.ID, "user", u.Email, "err", err)
+		s.cfg.Logger.Error("Failed to generate cab token", "arcade", arcade.Slug, "cab_id", req.ID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to generate cab token."})
 		return
+	}
+
+	joinPINHash := ""
+	if pin := strings.TrimSpace(req.JoinPIN); pin != "" {
+		joinPINHash = crypto.HashToken(pin)
 	}
 
 	cab := cloudstore.Cab{
@@ -1980,12 +2434,10 @@ func (s *Server) handleAdminCreateCab(w http.ResponseWriter, r *http.Request) {
 		ArcadeSlug:      arcade.Slug,
 		Name:            req.Name,
 		DaemonTokenHash: crypto.HashToken(rawToken),
-		AllowedEmails:   cloudstore.NormalizeEmails(req.AllowedEmails),
-		TriggerEmails:   cloudstore.NormalizeEmails(req.TriggerEmails),
-		AdminEmails:     cloudstore.NormalizeEmails(append(req.AdminEmails, u.Email)),
+		JoinPINHash:     joinPINHash,
 	}
 	if err := s.store.UpsertCab(r.Context(), cab); err != nil {
-		s.cfg.Logger.Error("UpsertCab failed on create", "arcade", arcade.Slug, "cab_id", cab.ID, "user", u.Email, "err", err)
+		s.cfg.Logger.Error("UpsertCab failed on create", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to save cab."})
 		return
 	}
@@ -1995,95 +2447,156 @@ func (s *Server) handleAdminCreateCab(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleAdminUpdateCab(w http.ResponseWriter, r *http.Request) {
+func (s *Server) authorizeCabAdmin(w http.ResponseWriter, r *http.Request) (cloudstore.Arcade, cloudstore.Cab, bool) {
 	arcade, ok := s.loadArcade(w, r)
 	if !ok {
-		return
+		return cloudstore.Arcade{}, cloudstore.Cab{}, false
 	}
 	u, authed := s.currentUser(r)
 	if !authed {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
-		return
+		return arcade, cloudstore.Cab{}, false
 	}
 	cabID := r.PathValue("cabId")
 	cab, err := s.store.GetCab(r.Context(), cabID)
 	if errors.Is(err, cloudstore.ErrNotFound) || (err == nil && cab.ArcadeSlug != arcade.Slug) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Cab not found."})
-		return
+		return arcade, cloudstore.Cab{}, false
 	}
 	if err != nil {
-		s.cfg.Logger.Error("GetCab failed on update", "arcade", arcade.Slug, "cab_id", cabID, "user", u.Email, "err", err)
+		s.cfg.Logger.Error("GetCab failed during cab admin auth", "arcade", arcade.Slug, "cab_id", cabID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load cab."})
-		return
+		return arcade, cloudstore.Cab{}, false
 	}
-	if !cab.CanAdmin(u.Email, s.arcadePrivilegedEmails(arcade)) {
-		s.cfg.Logger.Warn("Unauthorized cab update attempt", "arcade", arcade.Slug, "cab_id", cabID, "user", u.Email)
+	_, _, _, isCabAdmin := s.cabAccess(r.Context(), arcade, cab, u.GoogleSub)
+	if !isCabAdmin {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Admin access required for this cab."})
+		return arcade, cab, false
+	}
+	return arcade, cab, true
+}
+
+func (s *Server) handleAdminUpdateCab(w http.ResponseWriter, r *http.Request) {
+	arcade, cab, ok := s.authorizeCabAdmin(w, r)
+	if !ok {
 		return
 	}
-
 	var req struct {
-		Name          string   `json:"name"`
-		AllowedEmails []string `json:"allowed_emails"`
-		TriggerEmails []string `json:"trigger_emails"`
-		AdminEmails   []string `json:"admin_emails"`
+		Name         string `json:"name"`
+		JoinPIN      string `json:"join_pin"`
+		ClearJoinPIN bool   `json:"clear_join_pin"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
-		s.cfg.Logger.Warn("Invalid JSON in update cab", "arcade", arcade.Slug, "cab_id", cabID, "user", u.Email, "err", err)
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		s.cfg.Logger.Warn("Invalid JSON in update cab", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
 		return
 	}
-	if strings.TrimSpace(req.Name) != "" {
-		cab.Name = strings.TrimSpace(req.Name)
+	if name := strings.TrimSpace(req.Name); name != "" {
+		if len([]rune(name)) > 80 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Cab name must be 80 characters or fewer."})
+			return
+		}
+		cab.Name = name
 	}
-	cab.AllowedEmails = cloudstore.NormalizeEmails(req.AllowedEmails)
-	cab.TriggerEmails = cloudstore.NormalizeEmails(req.TriggerEmails)
-	cab.AdminEmails = cloudstore.NormalizeEmails(req.AdminEmails)
-
+	if req.ClearJoinPIN {
+		cab.JoinPINHash = ""
+	} else if pin := strings.TrimSpace(req.JoinPIN); pin != "" {
+		cab.JoinPINHash = crypto.HashToken(pin)
+	}
 	if err := s.store.UpsertCab(r.Context(), cab); err != nil {
-		s.cfg.Logger.Error("UpsertCab failed on update", "arcade", arcade.Slug, "cab_id", cabID, "user", u.Email, "err", err)
+		s.cfg.Logger.Error("UpsertCab failed on update", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to update cab."})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"cab": cab})
 }
 
-func (s *Server) handleAdminRotateToken(w http.ResponseWriter, r *http.Request) {
-	arcade, ok := s.loadArcade(w, r)
+func (s *Server) handleAdminUpdateCabMember(w http.ResponseWriter, r *http.Request) {
+	arcade, cab, ok := s.authorizeCabAdmin(w, r)
 	if !ok {
 		return
 	}
-	u, authed := s.currentUser(r)
-	if !authed {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
+	targetSub := strings.TrimSpace(r.PathValue("userSub"))
+	if targetSub == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Member user_sub is required."})
 		return
 	}
-	cabID := r.PathValue("cabId")
-	cab, err := s.store.GetCab(r.Context(), cabID)
-	if errors.Is(err, cloudstore.ErrNotFound) || (err == nil && cab.ArcadeSlug != arcade.Slug) {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Cab not found."})
+	var req struct {
+		Status string `json:"status"`
+		Role   string `json:"role"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
 		return
 	}
-	if err != nil {
-		s.cfg.Logger.Error("GetCab failed on rotate token", "arcade", arcade.Slug, "cab_id", cabID, "user", u.Email, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load cab."})
+	status := cloudstore.MemberStatus(strings.ToLower(strings.TrimSpace(req.Status)))
+	if status != cloudstore.MemberApproved && status != cloudstore.MemberBlocked {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Status must be approved or blocked."})
 		return
 	}
-	if !cab.CanAdmin(u.Email, s.arcadePrivilegedEmails(arcade)) {
-		s.cfg.Logger.Warn("Unauthorized cab token rotation attempt", "arcade", arcade.Slug, "cab_id", cabID, "user", u.Email)
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Admin access required."})
+	roleStr := strings.ToLower(strings.TrimSpace(req.Role))
+	if roleStr != "" && roleStr != string(cloudstore.RoleMember) && roleStr != string(cloudstore.RoleAdmin) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Role must be member or admin."})
 		return
 	}
 
+	m, err := s.store.GetCabMember(r.Context(), cab.ID, targetSub)
+	if errors.Is(err, cloudstore.ErrNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Member not found."})
+		return
+	}
+	if err != nil {
+		s.cfg.Logger.Error("GetCabMember failed on update", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load member."})
+		return
+	}
+	m.Status = status
+	if roleStr != "" {
+		m.Role = cloudstore.MemberRole(roleStr)
+	} else if m.Role == "" {
+		m.Role = cloudstore.RoleMember
+	}
+	m.UpdatedAt = time.Now().UTC()
+	if err := s.store.UpsertCabMember(r.Context(), m); err != nil {
+		s.cfg.Logger.Error("UpsertCabMember failed on admin update", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to update member."})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"membership": m})
+}
+
+func (s *Server) handleAdminDeleteCabMember(w http.ResponseWriter, r *http.Request) {
+	arcade, cab, ok := s.authorizeCabAdmin(w, r)
+	if !ok {
+		return
+	}
+	targetSub := strings.TrimSpace(r.PathValue("userSub"))
+	if err := s.store.DeleteCabMember(r.Context(), cab.ID, targetSub); err != nil {
+		if errors.Is(err, cloudstore.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "Member not found."})
+			return
+		}
+		s.cfg.Logger.Error("DeleteCabMember failed", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to remove member."})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleAdminRotateToken(w http.ResponseWriter, r *http.Request) {
+	arcade, cab, ok := s.authorizeCabAdmin(w, r)
+	if !ok {
+		return
+	}
 	rawToken, err := crypto.RandomToken(32)
 	if err != nil {
-		s.cfg.Logger.Error("Failed to generate rotated cab token", "arcade", arcade.Slug, "cab_id", cabID, "user", u.Email, "err", err)
+		s.cfg.Logger.Error("Failed to generate rotated cab token", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to generate token."})
 		return
 	}
 	cab.DaemonTokenHash = crypto.HashToken(rawToken)
 	if err := s.store.UpsertCab(r.Context(), cab); err != nil {
-		s.cfg.Logger.Error("UpsertCab failed on rotate token", "arcade", arcade.Slug, "cab_id", cabID, "user", u.Email, "err", err)
+		s.cfg.Logger.Error("UpsertCab failed on rotate token", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to rotate token."})
 		return
 	}
@@ -2100,8 +2613,7 @@ func (s *Server) handleAdminDeleteCab(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
 		return
 	}
-	if !arcade.CanAdmin(u.Email, s.cfg.SuperAdmins) {
-		s.cfg.Logger.Warn("Unauthorized cab delete attempt", "arcade", arcade.Slug, "cab_id", r.PathValue("cabId"), "user", u.Email)
+	if !s.isArcadeAdmin(arcade, u.GoogleSub) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Arcade admin access required."})
 		return
 	}
@@ -2112,7 +2624,7 @@ func (s *Server) handleAdminDeleteCab(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		s.cfg.Logger.Error("GetCab failed on delete", "arcade", arcade.Slug, "cab_id", cabID, "user", u.Email, "err", err)
+		s.cfg.Logger.Error("GetCab failed on delete", "arcade", arcade.Slug, "cab_id", cabID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load cab."})
 		return
 	}
@@ -2121,11 +2633,11 @@ func (s *Server) handleAdminDeleteCab(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "Cab not found."})
 			return
 		}
-		s.cfg.Logger.Error("DeleteCab failed", "arcade", arcade.Slug, "cab_id", cabID, "user", u.Email, "err", err)
+		s.cfg.Logger.Error("DeleteCab failed", "arcade", arcade.Slug, "cab_id", cabID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to delete cab."})
 		return
 	}
-	s.cfg.Logger.Info("Deleted cab", "arcade", arcade.Slug, "cab_id", cabID, "user", u.Email)
+	s.cfg.Logger.Info("Deleted cab", "arcade", arcade.Slug, "cab_id", cabID)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -2157,34 +2669,43 @@ func (s *Server) handleDaemonHeartbeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var req struct {
-		OBSConnected       bool   `json:"obs_connected"`
-		ReplayBufferActive bool   `json:"replay_buffer_active"`
-		OBSVersion         string `json:"obs_version"`
-		DaemonVersion      string `json:"daemon_version"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+	var hb cloudstore.CabHeartbeat
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&hb); err != nil && !errors.Is(err, io.EOF) {
 		s.cfg.Logger.Warn("Failed to decode daemon heartbeat body", "cab_id", cab.ID, "err", err)
 	}
-
 	now := time.Now().UTC()
-	if err := s.store.UpdateCabHeartbeat(r.Context(), cab.ID, req.OBSConnected, req.ReplayBufferActive, req.OBSVersion, req.DaemonVersion, now); err != nil {
+	hb.SeenAt = now
+	if err := s.store.UpdateCabHeartbeat(r.Context(), cab.ID, hb); err != nil {
 		s.cfg.Logger.Warn("UpdateCabHeartbeat failed", "cab_id", cab.ID, "err", err)
 	}
 
-	pendingJobs, err := s.store.ListPendingJobsByCab(r.Context(), cab.ID, 5)
-	if err != nil {
-		s.cfg.Logger.Warn("ListPendingJobsByCab failed", "cab_id", cab.ID, "err", err)
-		pendingJobs = []cloudstore.Job{}
-	}
 	pendingCmds, err := s.store.ListPendingCommandsByCab(r.Context(), cab.ID, now)
 	if err != nil {
 		s.cfg.Logger.Warn("ListPendingCommandsByCab failed", "cab_id", cab.ID, "err", err)
+		pendingCmds = nil
+	}
+	if pendingCmds == nil {
 		pendingCmds = []cloudstore.Command{}
+	}
+	pendingClips, err := s.store.ListPendingClipsByCab(r.Context(), cab.ID, 5)
+	if err != nil {
+		s.cfg.Logger.Warn("ListPendingClipsByCab failed", "cab_id", cab.ID, "err", err)
+		pendingClips = nil
+	}
+	if pendingClips == nil {
+		pendingClips = []cloudstore.Clip{}
+	}
+	pendingJobs, err := s.store.ListPendingJobsByCab(r.Context(), cab.ID, 5)
+	if err != nil {
+		s.cfg.Logger.Warn("ListPendingJobsByCab failed", "cab_id", cab.ID, "err", err)
+		pendingJobs = nil
+	}
+	if pendingJobs == nil {
+		pendingJobs = []cloudstore.Job{}
 	}
 
 	nextPoll := s.cfg.IdlePollSec
-	if now.Before(cab.ActiveUntil) || len(pendingJobs) > 0 || len(pendingCmds) > 0 {
+	if now.Before(cab.ActiveUntil) || len(pendingCmds) > 0 || len(pendingClips) > 0 || len(pendingJobs) > 0 {
 		nextPoll = s.cfg.ActivePollSec
 	}
 
@@ -2195,185 +2716,516 @@ func (s *Server) handleDaemonHeartbeat(w http.ResponseWriter, r *http.Request) {
 		"server_version":   s.cfg.ServerVersion,
 		"desired_version":  s.desiredDaemonVersion(r.Context()),
 		"release_repo":     s.cfg.ReleaseRepo,
-		"pending_jobs":     pendingJobs,
 		"pending_commands": pendingCmds,
+		"pending_clips":    pendingClips,
+		"pending_jobs":     pendingJobs,
 	})
 }
 
-func (s *Server) handleDaemonPresignReplay(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleDaemonPresignDVRChunk(w http.ResponseWriter, r *http.Request) {
 	cab, ok := s.authenticateDaemon(r)
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token."})
 		return
 	}
-	replayID := strings.TrimSpace(r.PathValue("replayId"))
-	if !isValidReplayID(replayID) {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid replay ID."})
+	chunkID := strings.TrimSpace(r.PathValue("chunkId"))
+	if !isValidSegmentID(chunkID) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid chunk ID."})
 		return
 	}
+	key := fmt.Sprintf("%s/sprites/%s.jpg", cabBlobPrefix(cab), chunkID)
 	ps, ok := s.blobs.(cloudstore.PresigningBlobStore)
 	if !ok {
-		writeJSON(w, http.StatusOK, map[string]any{"direct_upload": false})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"direct_upload":   false,
+			"sprite_blob_key": key,
+		})
+		return
+	}
+	putURL, err := ps.PresignPut(r.Context(), key, "image/jpeg", presignPutTTL)
+	if err != nil {
+		s.cfg.Logger.Error("PresignPut failed for DVR sprite", "cab_id", cab.ID, "chunk_id", chunkID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to presign sprite upload."})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"direct_upload":   true,
+		"sprite_put_url":  putURL,
+		"sprite_blob_key": key,
+	})
+}
+
+func (s *Server) handleDaemonUploadDVRChunkSprite(w http.ResponseWriter, r *http.Request) {
+	cab, ok := s.authenticateDaemon(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token."})
+		return
+	}
+	chunkID := strings.TrimSpace(r.PathValue("chunkId"))
+	if !isValidSegmentID(chunkID) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid chunk ID."})
+		return
+	}
+	data, err := io.ReadAll(io.LimitReader(r.Body, maxSpriteBytes+1))
+	if err != nil {
+		s.cfg.Logger.Warn("Failed to read DVR sprite body", "cab_id", cab.ID, "chunk_id", chunkID, "err", err)
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Failed to read sprite body."})
+		return
+	}
+	if len(data) > maxSpriteBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "Sprite image exceeds 5 MiB limit."})
+		return
+	}
+	key := fmt.Sprintf("%s/sprites/%s.jpg", cabBlobPrefix(cab), chunkID)
+	if err := s.blobs.Put(r.Context(), key, "image/jpeg", bytes.NewReader(data)); err != nil {
+		s.cfg.Logger.Error("Failed to store DVR sprite", "cab_id", cab.ID, "chunk_id", chunkID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to store sprite."})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sprite_blob_key": key})
+}
+
+type daemonChunkInput struct {
+	ID                string    `json:"id"`
+	Filename          string    `json:"filename"`
+	StartTime         time.Time `json:"start_time"`
+	EndTime           time.Time `json:"end_time"`
+	DurationSec       float64   `json:"duration_sec"`
+	SizeBytes         int64     `json:"size_bytes"`
+	SpriteBlobKey     string    `json:"sprite_blob_key"`
+	SpriteCols        int       `json:"sprite_cols"`
+	SpriteRows        int       `json:"sprite_rows"`
+	SpriteTileW       int       `json:"sprite_tile_w"`
+	SpriteTileH       int       `json:"sprite_tile_h"`
+	SpriteIntervalSec int       `json:"sprite_interval_sec"`
+	SpriteFrames      int       `json:"sprite_frames"`
+}
+
+func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Request) {
+	cab, ok := s.authenticateDaemon(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token."})
+		return
+	}
+	var req struct {
+		Chunks []daemonChunkInput `json:"chunks"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
+		return
+	}
+	expectedPrefix := cabBlobPrefix(cab) + "/sprites/"
+	chunks := make([]cloudstore.DVRChunkMeta, 0, len(req.Chunks))
+	for _, in := range req.Chunks {
+		id := strings.TrimSpace(in.ID)
+		if !isValidSegmentID(id) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid chunk ID in timeline."})
+			return
+		}
+		spriteKey := strings.TrimSpace(in.SpriteBlobKey)
+		if !validBlobKeyForPrefix(spriteKey, expectedPrefix) {
+			s.cfg.Logger.Warn("Rejected invalid or cross-tenant sprite blob key from daemon", "cab_id", cab.ID, "arcade", cab.ArcadeSlug)
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid sprite_blob_key prefix."})
+			return
+		}
+		chunks = append(chunks, cloudstore.DVRChunkMeta{
+			ID:                id,
+			Filename:          in.Filename,
+			StartTime:         in.StartTime.UTC(),
+			EndTime:           in.EndTime.UTC(),
+			DurationSec:       in.DurationSec,
+			SizeBytes:         in.SizeBytes,
+			SpriteBlobKey:     spriteKey,
+			SpriteCols:        in.SpriteCols,
+			SpriteRows:        in.SpriteRows,
+			SpriteTileW:       in.SpriteTileW,
+			SpriteTileH:       in.SpriteTileH,
+			SpriteIntervalSec: in.SpriteIntervalSec,
+			SpriteFrames:      in.SpriteFrames,
+		})
+	}
+	tl := cloudstore.CabTimeline{
+		CabID:      cab.ID,
+		ArcadeSlug: cab.ArcadeSlug,
+		Chunks:     chunks,
+		UpdatedAt:  time.Now().UTC(),
+	}
+	if err := s.store.UpsertCabTimeline(r.Context(), tl); err != nil {
+		s.cfg.Logger.Error("UpsertCabTimeline failed", "cab_id", cab.ID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to save DVR timeline."})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": len(chunks)})
+}
+
+func (s *Server) handleDaemonCommandResult(w http.ResponseWriter, r *http.Request) {
+	cab, ok := s.authenticateDaemon(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token."})
+		return
+	}
+	cmdID := r.PathValue("cmdId")
+	cmd, err := s.store.GetCommand(r.Context(), cmdID)
+	if err != nil || cmd.CabID != cab.ID {
+		if err != nil && !errors.Is(err, cloudstore.ErrNotFound) {
+			s.cfg.Logger.Error("GetCommand failed during daemon command result", "cab_id", cab.ID, "cmd_id", cmdID, "err", err)
+		}
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Command not found."})
+		return
+	}
+	var req struct {
+		Status       cloudstore.CommandStatus `json:"status"`
+		StatusDetail string                   `json:"status_detail"`
+		ErrorMessage string                   `json:"error_message"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		s.cfg.Logger.Warn("Invalid JSON in daemon command result", "cab_id", cab.ID, "cmd_id", cmd.ID, "err", err)
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
+		return
+	}
+	cmd.Status = req.Status
+	detail := strings.TrimSpace(req.StatusDetail)
+	if detail == "" {
+		switch req.Status {
+		case cloudstore.CommandRunning:
+			detail = "Splitting active recording chunk…"
+		case cloudstore.CommandDone:
+			detail = "Live chunk flushed to timeline."
+		case cloudstore.CommandFailed:
+			detail = req.ErrorMessage
+		}
+	}
+	cmd.StatusDetail = detail
+	cmd.ErrorMessage = req.ErrorMessage
+	if cmd.Status == cloudstore.CommandFailed {
+		s.cfg.Logger.Warn("Cab command reported failed", "cab_id", cab.ID, "cmd_id", cmd.ID, "error_message", cmd.ErrorMessage)
+	}
+	if err := s.store.UpdateCommand(r.Context(), cmd); err != nil {
+		s.cfg.Logger.Error("UpdateCommand failed during daemon command result", "cab_id", cab.ID, "cmd_id", cmd.ID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to update command."})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleDaemonClaimClip(w http.ResponseWriter, r *http.Request) {
+	cab, ok := s.authenticateDaemon(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token."})
+		return
+	}
+	clipID := r.PathValue("clipId")
+	clip, err := s.store.GetClip(r.Context(), clipID)
+	if err != nil || clip.CabID != cab.ID {
+		if err != nil && !errors.Is(err, cloudstore.ErrNotFound) {
+			s.cfg.Logger.Error("GetClip failed during daemon claim", "cab_id", cab.ID, "clip_id", clipID, "err", err)
+		}
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Clip not found."})
+		return
+	}
+	if clip.Status != cloudstore.ClipStatusQueued {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "Clip is not queued."})
+		return
+	}
+	clip.Status = cloudstore.ClipStatusExtracting
+	clip.StatusDetail = "Claimed by cab daemon · preparing extraction…"
+	if err := s.store.UpdateClip(r.Context(), clip); err != nil {
+		s.cfg.Logger.Error("UpdateClip failed during daemon claim", "cab_id", cab.ID, "clip_id", clip.ID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to claim clip."})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"clip_id":    clip.ID,
+		"start_time": clip.StartTime,
+		"end_time":   clip.EndTime,
+		"title":      clip.Title,
+	})
+}
+
+func (s *Server) handleDaemonPresignClip(w http.ResponseWriter, r *http.Request) {
+	cab, ok := s.authenticateDaemon(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token."})
+		return
+	}
+	clipID := strings.TrimSpace(r.PathValue("clipId"))
+	if !isValidSegmentID(clipID) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid clip ID."})
+		return
+	}
+	clip, err := s.store.GetClip(r.Context(), clipID)
+	if err != nil || clip.CabID != cab.ID {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Clip not found."})
 		return
 	}
 
 	var req struct {
-		HasThumb     bool `json:"has_thumb"`
-		HasTimelapse bool `json:"has_timelapse"`
+		SizeBytes int64 `json:"size_bytes"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
 		return
 	}
+	if req.SizeBytes < 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "size_bytes must be non-negative."})
+		return
+	}
 
-	prefix := replayBlobPrefix(cab)
-	resp := map[string]any{"direct_upload": true}
-	if req.HasThumb {
-		key := fmt.Sprintf("%s/%s/thumb.jpg", prefix, replayID)
-		putURL, err := ps.PresignPut(r.Context(), key, "image/jpeg", presignPutTTL)
-		if err != nil {
-			s.cfg.Logger.Error("PresignPut failed for thumbnail", "cab_id", cab.ID, "replay_id", replayID, "err", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to presign thumbnail upload."})
+	key := fmt.Sprintf("%s/clips/%s.mp4", cabBlobPrefix(cab), clipID)
+	if mb, ok := s.blobs.(cloudstore.MultipartBlobStore); ok {
+		if req.SizeBytes <= directSinglePutLimit {
+			putURL, err := mb.PresignPut(r.Context(), key, "video/mp4", presignPutTTL)
+			if err != nil {
+				s.cfg.Logger.Error("PresignPut failed for clip", "cab_id", cab.ID, "clip_id", clipID, "err", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to presign clip upload."})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"direct_upload": true,
+				"multipart":     false,
+				"put_url":       putURL,
+				"blob_key":      key,
+			})
 			return
 		}
-		resp["thumb_put_url"] = putURL
-		resp["thumb_blob_key"] = key
+
+		partSize := int64(multipartPartSize)
+		for (req.SizeBytes+partSize-1)/partSize > maxMultipartParts {
+			partSize += multipartPartSize
+		}
+		numParts := int((req.SizeBytes + partSize - 1) / partSize)
+		uploadID, err := mb.CreateMultipartUpload(r.Context(), key, "video/mp4")
+		if err != nil {
+			s.cfg.Logger.Error("CreateMultipartUpload failed for clip", "cab_id", cab.ID, "clip_id", clipID, "err", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to initiate multipart clip upload."})
+			return
+		}
+		partURLs := make([]string, numParts)
+		for i := 1; i <= numParts; i++ {
+			u, err := mb.PresignUploadPart(r.Context(), key, uploadID, i, presignMultipartTTL)
+			if err != nil {
+				_ = mb.AbortMultipartUpload(r.Context(), key, uploadID)
+				s.cfg.Logger.Error("PresignUploadPart failed for clip", "cab_id", cab.ID, "clip_id", clipID, "part", i, "err", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to presign multipart upload part."})
+				return
+			}
+			partURLs[i-1] = u
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"direct_upload": true,
+			"multipart":     true,
+			"upload_id":     uploadID,
+			"blob_key":      key,
+			"part_size":     partSize,
+			"part_urls":     partURLs,
+		})
+		return
 	}
-	if req.HasTimelapse {
-		key := fmt.Sprintf("%s/%s/timelapse.mp4", prefix, replayID)
+
+	if ps, ok := s.blobs.(cloudstore.PresigningBlobStore); ok {
 		putURL, err := ps.PresignPut(r.Context(), key, "video/mp4", presignPutTTL)
 		if err != nil {
-			s.cfg.Logger.Error("PresignPut failed for timelapse", "cab_id", cab.ID, "replay_id", replayID, "err", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to presign timelapse upload."})
+			s.cfg.Logger.Error("PresignPut failed for clip", "cab_id", cab.ID, "clip_id", clipID, "err", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to presign clip upload."})
 			return
 		}
-		resp["timelapse_put_url"] = putURL
-		resp["timelapse_blob_key"] = key
+		writeJSON(w, http.StatusOK, map[string]any{
+			"direct_upload": true,
+			"multipart":     false,
+			"put_url":       putURL,
+			"blob_key":      key,
+		})
+		return
 	}
-	writeJSON(w, http.StatusOK, resp)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"direct_upload": false,
+		"blob_key":      key,
+	})
 }
 
-func validBlobKeyForPrefix(key, expectedPrefix string) bool {
-	if key == "" {
-		return true
-	}
-	if strings.Contains(key, "..") || strings.Contains(key, `\`) {
-		return false
-	}
-	return strings.HasPrefix(key, expectedPrefix)
-}
-
-func (s *Server) handleDaemonUploadReplay(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleDaemonCompleteClipMultipart(w http.ResponseWriter, r *http.Request) {
 	cab, ok := s.authenticateDaemon(r)
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token."})
 		return
 	}
-	replayID := strings.TrimSpace(r.PathValue("replayId"))
-	if !isValidReplayID(replayID) {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid replay ID."})
+	clipID := r.PathValue("clipId")
+	clip, err := s.store.GetClip(r.Context(), clipID)
+	if err != nil || clip.CabID != cab.ID {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Clip not found."})
+		return
+	}
+	mb, ok := s.blobs.(cloudstore.MultipartBlobStore)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Multipart uploads are not enabled on this server."})
+		return
+	}
+	var req struct {
+		UploadID string                     `json:"upload_id"`
+		BlobKey  string                     `json:"blob_key"`
+		Parts    []cloudstore.CompletedPart `json:"parts"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
+		return
+	}
+	expectedPrefix := cabBlobPrefix(cab) + "/clips/"
+	blobKey := strings.TrimSpace(req.BlobKey)
+	if blobKey == "" || !validBlobKeyForPrefix(blobKey, expectedPrefix) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid blob_key prefix."})
+		return
+	}
+	if strings.TrimSpace(req.UploadID) == "" || len(req.Parts) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "upload_id and parts are required."})
+		return
+	}
+	if err := mb.CompleteMultipartUpload(r.Context(), blobKey, req.UploadID, req.Parts); err != nil {
+		s.cfg.Logger.Error("CompleteMultipartUpload failed for clip", "cab_id", cab.ID, "clip_id", clipID, "err", err)
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "Failed to complete multipart upload: " + err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleDaemonAbortClipMultipart(w http.ResponseWriter, r *http.Request) {
+	cab, ok := s.authenticateDaemon(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token."})
+		return
+	}
+	clipID := r.PathValue("clipId")
+	clip, err := s.store.GetClip(r.Context(), clipID)
+	if err != nil || clip.CabID != cab.ID {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Clip not found."})
+		return
+	}
+	mb, ok := s.blobs.(cloudstore.MultipartBlobStore)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Multipart uploads are not enabled on this server."})
+		return
+	}
+	var req struct {
+		UploadID string `json:"upload_id"`
+		BlobKey  string `json:"blob_key"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
+		return
+	}
+	expectedPrefix := cabBlobPrefix(cab) + "/clips/"
+	blobKey := strings.TrimSpace(req.BlobKey)
+	if blobKey == "" || !validBlobKeyForPrefix(blobKey, expectedPrefix) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid blob_key prefix."})
+		return
+	}
+	if strings.TrimSpace(req.UploadID) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "upload_id is required."})
+		return
+	}
+	if err := mb.AbortMultipartUpload(r.Context(), blobKey, req.UploadID); err != nil {
+		s.cfg.Logger.Error("AbortMultipartUpload failed for clip", "cab_id", cab.ID, "clip_id", clipID, "err", err)
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "Failed to abort multipart upload: " + err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleDaemonUploadClipBlob(w http.ResponseWriter, r *http.Request) {
+	cab, ok := s.authenticateDaemon(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token."})
+		return
+	}
+	clipID := strings.TrimSpace(r.PathValue("clipId"))
+	if !isValidSegmentID(clipID) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid clip ID."})
+		return
+	}
+	clip, err := s.store.GetClip(r.Context(), clipID)
+	if err != nil || clip.CabID != cab.ID {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Clip not found."})
+		return
+	}
+	key := fmt.Sprintf("%s/clips/%s.mp4", cabBlobPrefix(cab), clipID)
+	if err := s.blobs.Put(r.Context(), key, "video/mp4", r.Body); err != nil {
+		s.cfg.Logger.Error("Failed to store clip blob", "cab_id", cab.ID, "clip_id", clipID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to store clip video."})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"video_blob_key": key})
+}
+
+func (s *Server) handleDaemonClipProgress(w http.ResponseWriter, r *http.Request) {
+	cab, ok := s.authenticateDaemon(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token."})
+		return
+	}
+	clipID := r.PathValue("clipId")
+	clip, err := s.store.GetClip(r.Context(), clipID)
+	if err != nil || clip.CabID != cab.ID {
+		if err != nil && !errors.Is(err, cloudstore.ErrNotFound) {
+			s.cfg.Logger.Error("GetClip failed during daemon progress", "cab_id", cab.ID, "clip_id", clipID, "err", err)
+		}
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Clip not found."})
 		return
 	}
 
-	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
-	if strings.HasPrefix(ct, "application/json") {
-		var req struct {
-			Meta           cloudstore.ReplayMeta `json:"meta"`
-			ThumbBlobKey   string                `json:"thumb_blob_key"`
-			PreviewBlobKey string                `json:"preview_blob_key"`
-		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&req); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
-			return
-		}
-		expectedPrefix := replayBlobPrefix(cab) + "/"
-		thumbKey := strings.TrimSpace(req.ThumbBlobKey)
-		previewKey := strings.TrimSpace(req.PreviewBlobKey)
-		if !validBlobKeyForPrefix(thumbKey, expectedPrefix) || !validBlobKeyForPrefix(previewKey, expectedPrefix) {
-			s.cfg.Logger.Warn("Rejected invalid or cross-tenant blob key from daemon", "cab_id", cab.ID, "arcade", cab.ArcadeSlug, "replay_id", replayID)
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid blob key prefix."})
-			return
-		}
-		meta := req.Meta
-		meta.ID = replayID
-		meta.ArcadeSlug = cab.ArcadeSlug
-		meta.CabID = cab.ID
-		if meta.RecordedAt.IsZero() {
-			meta.RecordedAt = time.Now().UTC()
-		}
-		if thumbKey != "" {
-			meta.HasThumb = true
-			meta.ThumbBlobKey = thumbKey
-		}
-		if previewKey != "" {
-			meta.HasTimelapse = true
-			meta.PreviewBlobKey = previewKey
-		}
-		if err := s.store.UpsertReplay(r.Context(), meta); err != nil {
-			s.cfg.Logger.Error("UpsertReplay failed", "cab_id", cab.ID, "replay_id", replayID, "err", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to save replay metadata."})
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"replay": meta})
+	var req struct {
+		Status        cloudstore.ClipStatus `json:"status"`
+		StatusDetail  string                `json:"status_detail"`
+		BytesUploaded int64                 `json:"bytes_uploaded"`
+		SizeBytes     int64                 `json:"size_bytes"`
+		DurationSec   float64               `json:"duration_sec"`
+		VideoBlobKey  string                `json:"video_blob_key"`
+		ErrorMessage  string                `json:"error_message"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
+		return
+	}
+	expectedPrefix := cabBlobPrefix(cab) + "/clips/"
+	videoKey := strings.TrimSpace(req.VideoBlobKey)
+	if !validBlobKeyForPrefix(videoKey, expectedPrefix) {
+		s.cfg.Logger.Warn("Rejected invalid or cross-tenant clip blob key from daemon", "cab_id", cab.ID, "clip_id", clipID)
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid video_blob_key prefix."})
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, maxMultipartBytes)
-	if err := r.ParseMultipartForm(4 << 20); err != nil {
-		s.cfg.Logger.Warn("Daemon replay upload invalid multipart form", "cab_id", cab.ID, "err", err)
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid multipart form: " + err.Error()})
+	if req.Status != "" {
+		clip.Status = req.Status
+	}
+	if req.StatusDetail != "" {
+		clip.StatusDetail = req.StatusDetail
+	}
+	if req.BytesUploaded > 0 {
+		clip.BytesUploaded = req.BytesUploaded
+	}
+	if req.SizeBytes > 0 {
+		clip.SizeBytes = req.SizeBytes
+	}
+	if req.DurationSec > 0 {
+		clip.DurationSec = req.DurationSec
+	}
+	if videoKey != "" {
+		clip.VideoBlobKey = videoKey
+	}
+	if req.ErrorMessage != "" {
+		clip.ErrorMessage = req.ErrorMessage
+	}
+	if clip.Status == cloudstore.ClipStatusReady && clip.ExpiresAt.IsZero() {
+		clip.ExpiresAt = time.Now().UTC().Add(clipRetention)
+	}
+	if clip.Status == cloudstore.ClipStatusFailed {
+		s.cfg.Logger.Warn("Clip extraction reported failed by cab daemon", "cab_id", cab.ID, "clip_id", clip.ID, "error_message", clip.ErrorMessage)
+	}
+	if err := s.store.UpdateClip(r.Context(), clip); err != nil {
+		s.cfg.Logger.Error("UpdateClip failed during daemon progress", "cab_id", cab.ID, "clip_id", clip.ID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to update clip."})
 		return
 	}
-	defer func() {
-		if r.MultipartForm != nil {
-			_ = r.MultipartForm.RemoveAll()
-		}
-	}()
-
-	var meta cloudstore.ReplayMeta
-	if err := json.Unmarshal([]byte(r.FormValue("meta")), &meta); err != nil {
-		s.cfg.Logger.Warn("Daemon replay upload invalid metadata JSON", "cab_id", cab.ID, "replay_id", replayID, "err", err)
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid replay metadata JSON."})
-		return
-	}
-	meta.ID = replayID
-	meta.ArcadeSlug = cab.ArcadeSlug
-	meta.CabID = cab.ID
-	if meta.RecordedAt.IsZero() {
-		meta.RecordedAt = time.Now().UTC()
-	}
-
-	prefix := replayBlobPrefix(cab)
-	if thumbFile, _, err := r.FormFile("thumb"); err == nil {
-		key := fmt.Sprintf("%s/%s/thumb.jpg", prefix, replayID)
-		putErr := s.blobs.Put(r.Context(), key, "image/jpeg", thumbFile)
-		_ = thumbFile.Close()
-		if putErr != nil {
-			s.cfg.Logger.Warn("Failed to store replay thumbnail", "cab_id", cab.ID, "replay_id", replayID, "err", putErr)
-		} else {
-			meta.HasThumb = true
-			meta.ThumbBlobKey = key
-		}
-	}
-
-	if tlFile, _, err := r.FormFile("timelapse"); err == nil {
-		key := fmt.Sprintf("%s/%s/timelapse.mp4", prefix, replayID)
-		putErr := s.blobs.Put(r.Context(), key, "video/mp4", tlFile)
-		_ = tlFile.Close()
-		if putErr != nil {
-			s.cfg.Logger.Warn("Failed to store replay timelapse", "cab_id", cab.ID, "replay_id", replayID, "err", putErr)
-		} else {
-			meta.HasTimelapse = true
-			meta.PreviewBlobKey = key
-		}
-	}
-
-	if err := s.store.UpsertReplay(r.Context(), meta); err != nil {
-		s.cfg.Logger.Error("UpsertReplay failed", "cab_id", cab.ID, "replay_id", replayID, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to save replay metadata."})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"replay": meta})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleDaemonClaimJob(w http.ResponseWriter, r *http.Request) {
@@ -2396,26 +3248,16 @@ func (s *Server) handleDaemonClaimJob(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "Job is not queued."})
 		return
 	}
-
-	var arcadePtr *cloudstore.Arcade
-	scopeKey := "shared"
-	if cab.ArcadeSlug != "" {
-		if arcade, err := s.store.GetArcade(r.Context(), cab.ArcadeSlug); err == nil {
-			arcadePtr = &arcade
-			scopeKey = arcade.OAuthScopeKey()
-		}
-	}
-	client := s.clientForArcade(arcadePtr)
-	if !clientConfigured(client) {
+	if !s.oauthConfigured() {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Google OAuth is not configured on this server yet."})
 		return
 	}
 
-	accessToken, err := client.ValidAccessTokenScoped(r.Context(), s.store, job.UserSub, scopeKey)
+	accessToken, err := s.google.ValidAccessToken(r.Context(), s.store, job.UserSub)
 	if err != nil {
-		s.cfg.Logger.Warn("Failed to mint YouTube access token for daemon claim", "arcade", cab.ArcadeSlug, "cab_id", cab.ID, "job_id", job.ID, "user", job.UserEmail, "err", err)
+		s.cfg.Logger.Warn("Failed to mint YouTube access token for daemon claim", "arcade", cab.ArcadeSlug, "cab_id", cab.ID, "job_id", job.ID, "err", err)
 		job.Status = cloudstore.JobStatusFailed
-		if errors.Is(err, auth.ErrReauthRequired) {
+		if errors.Is(err, auth.ErrReauthRequired) || errors.Is(err, cloudstore.ErrNotFound) {
 			job.ErrorCode = "youtube_not_connected"
 			job.ErrorMessage = "Your YouTube authorization expired or was revoked. Reconnect YouTube and tap Retry."
 		} else {
@@ -2423,23 +3265,23 @@ func (s *Server) handleDaemonClaimJob(w http.ResponseWriter, r *http.Request) {
 			job.ErrorMessage = "Could not refresh Google access token: " + err.Error()
 		}
 		if updErr := s.store.UpdateJob(r.Context(), job); updErr != nil {
-			s.cfg.Logger.Error("UpdateJob failed after token error", "cab_id", cab.ID, "job_id", job.ID, "user", job.UserEmail, "err", updErr)
+			s.cfg.Logger.Error("UpdateJob failed after token error", "cab_id", cab.ID, "job_id", job.ID, "err", updErr)
 		}
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": job.ErrorMessage})
 		return
 	}
 
-	job.Status = cloudstore.JobStatusTrimming
-	job.StatusDetail = "Claimed by cab daemon · preparing replay…"
+	job.Status = cloudstore.JobStatusUploading
+	job.StatusDetail = "Claimed by cab daemon · uploading to YouTube…"
 	if err := s.store.UpdateJob(r.Context(), job); err != nil {
-		s.cfg.Logger.Error("UpdateJob failed during daemon claim", "cab_id", cab.ID, "job_id", job.ID, "user", job.UserEmail, "err", err)
+		s.cfg.Logger.Error("UpdateJob failed during daemon claim", "cab_id", cab.ID, "job_id", job.ID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to claim job."})
 		return
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"job_id":       job.ID,
-		"replay_id":    job.ReplayID,
+		"clip_id":      job.ClipID,
 		"title":        job.Title,
 		"access_token": accessToken,
 	})
@@ -2478,14 +3320,13 @@ func (s *Server) updateDaemonJob(w http.ResponseWriter, r *http.Request, forcedS
 		StatusDetail   string               `json:"status_detail"`
 		BytesUploaded  int64                `json:"bytes_uploaded"`
 		BytesTotal     int64                `json:"bytes_total"`
-		Trimmed        bool                 `json:"trimmed"`
 		DurationSec    float64              `json:"duration_sec"`
 		YouTubeVideoID string               `json:"youtube_video_id"`
 		ErrorCode      string               `json:"error_code"`
 		ErrorMessage   string               `json:"error_message"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-		s.cfg.Logger.Warn("Invalid JSON in daemon job update", "cab_id", cab.ID, "job_id", job.ID, "user", job.UserEmail, "err", err)
+		s.cfg.Logger.Warn("Invalid JSON in daemon job update", "cab_id", cab.ID, "job_id", job.ID, "err", err)
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
 		return
 	}
@@ -2504,9 +3345,6 @@ func (s *Server) updateDaemonJob(w http.ResponseWriter, r *http.Request, forcedS
 	if req.BytesTotal > 0 {
 		job.BytesTotal = req.BytesTotal
 	}
-	if req.Trimmed {
-		job.Trimmed = true
-	}
 	if req.DurationSec > 0 {
 		job.DurationSec = req.DurationSec
 	}
@@ -2521,64 +3359,12 @@ func (s *Server) updateDaemonJob(w http.ResponseWriter, r *http.Request, forcedS
 	}
 
 	if job.Status == cloudstore.JobStatusFailed {
-		s.cfg.Logger.Warn("Upload job reported failed by cab daemon", "cab_id", cab.ID, "job_id", job.ID, "user", job.UserEmail, "error_code", job.ErrorCode, "error_message", job.ErrorMessage)
+		s.cfg.Logger.Warn("Upload job reported failed by cab daemon", "cab_id", cab.ID, "job_id", job.ID, "error_code", job.ErrorCode, "error_message", job.ErrorMessage)
 	}
 
 	if err := s.store.UpdateJob(r.Context(), job); err != nil {
-		s.cfg.Logger.Error("UpdateJob failed during daemon update", "cab_id", cab.ID, "job_id", job.ID, "user", job.UserEmail, "err", err)
+		s.cfg.Logger.Error("UpdateJob failed during daemon update", "cab_id", cab.ID, "job_id", job.ID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to update job."})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func (s *Server) handleDaemonCommandResult(w http.ResponseWriter, r *http.Request) {
-	cab, ok := s.authenticateDaemon(r)
-	if !ok {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token."})
-		return
-	}
-	cmdID := r.PathValue("cmdId")
-	cmd, err := s.store.GetCommand(r.Context(), cmdID)
-	if err != nil || cmd.CabID != cab.ID {
-		if err != nil && !errors.Is(err, cloudstore.ErrNotFound) {
-			s.cfg.Logger.Error("GetCommand failed during daemon command result", "cab_id", cab.ID, "cmd_id", cmdID, "err", err)
-		}
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Command not found."})
-		return
-	}
-	var req struct {
-		Status         cloudstore.CommandStatus `json:"status"`
-		StatusDetail   string                   `json:"status_detail"`
-		ResultReplayID string                   `json:"result_replay_id"`
-		ErrorMessage   string                   `json:"error_message"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
-		s.cfg.Logger.Warn("Invalid JSON in daemon command result", "cab_id", cab.ID, "cmd_id", cmd.ID, "user", cmd.RequestedBy, "err", err)
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
-		return
-	}
-	cmd.Status = req.Status
-	detail := strings.TrimSpace(req.StatusDetail)
-	if detail == "" {
-		switch req.Status {
-		case cloudstore.CommandRunning:
-			detail = "Cab daemon is saving replay…"
-		case cloudstore.CommandDone:
-			detail = "Replay saved & synced."
-		case cloudstore.CommandFailed:
-			detail = req.ErrorMessage
-		}
-	}
-	cmd.StatusDetail = detail
-	cmd.ResultReplayID = req.ResultReplayID
-	cmd.ErrorMessage = req.ErrorMessage
-	if cmd.Status == cloudstore.CommandFailed {
-		s.cfg.Logger.Warn("Cab command reported failed", "cab_id", cab.ID, "cmd_id", cmd.ID, "user", cmd.RequestedBy, "error_message", cmd.ErrorMessage)
-	}
-	if err := s.store.UpdateCommand(r.Context(), cmd); err != nil {
-		s.cfg.Logger.Error("UpdateCommand failed during daemon command result", "cab_id", cab.ID, "cmd_id", cmd.ID, "user", cmd.RequestedBy, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to update command."})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})

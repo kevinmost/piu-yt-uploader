@@ -60,7 +60,7 @@ function UsersApp() {
     <main className="mx-auto flex min-h-screen w-full max-w-2xl flex-col px-4 py-10 sm:px-6 sm:py-14">
       <BrandHeader
         title="Stream Cab"
-        subtitle="Arcade replay viewer & YouTube uploader"
+        subtitle="Arcade DVR timeline, private clips & optional YouTube uploader"
       />
 
       {error ? (
@@ -75,8 +75,8 @@ function UsersApp() {
       <section className="rounded-2xl border border-border bg-surface p-6 shadow-xl shadow-black/25 sm:p-7">
         <h2 className="text-lg font-semibold tracking-tight text-ink">Open an arcade</h2>
         <p className="mt-1.5 text-sm leading-relaxed text-muted">
-          Enter the unlisted link code shared by your arcade organizer to preview saved replays and
-          upload clips to your YouTube channel.
+          Enter the unlisted link code shared by your arcade organizer to scrub recent cabinet
+          recordings, extract private 24-hour MP4 clips, and optionally upload them to YouTube.
         </p>
 
         <form onSubmit={handleSubmit} className="mt-5 space-y-4">

@@ -9,7 +9,7 @@ function TermsPage() {
       <BrandHeader title="Terms of Service" subtitle="Stream Cab" href="/" />
 
       <article className="space-y-6 rounded-2xl border border-border bg-surface p-6 text-sm leading-relaxed text-muted shadow-xl shadow-black/25 sm:p-8">
-        <p className="text-xs text-subtle">Last updated: December 22, 2026</p>
+        <p className="text-xs text-subtle">Last updated: December 23, 2026</p>
 
         <section className="space-y-2">
           <h2 className="text-base font-semibold text-ink">
@@ -17,17 +17,18 @@ function TermsPage() {
           </h2>
           <p>
             By accessing or using Stream Cab, you agree to these Terms of Service. Stream Cab
-            provides an unlisted web interface that lets allowlisted arcade players preview short
-            silent 5-minute time-lapses of saved OBS replays and upload selected clips directly from
-            participating arcade capture PCs to their own YouTube channels.
+            provides an unlisted web interface that lets approved arcade players scrub 5-second
+            storyboard sprite sheets from a cabinet&apos;s continuous DVR buffer, extract private
+            24-hour MP4 clips to preview or download, and optionally upload selected clips directly
+            from participating arcade capture PCs to their own YouTube channels.
           </p>
         </section>
 
         <section className="space-y-2">
           <h2 className="text-base font-semibold text-ink">2. YouTube API Services</h2>
           <p>
-            Stream Cab uses YouTube API Services. By using Stream Cab to upload replays to YouTube,
-            you agree to be bound by the{" "}
+            Stream Cab optionally uses YouTube API Services. If you choose to connect your YouTube
+            account and upload clips, you agree to be bound by the{" "}
             <a
               href="https://www.youtube.com/t/terms"
               target="_blank"
@@ -56,15 +57,16 @@ function TermsPage() {
           <ul className="list-disc space-y-2 pl-5">
             <li>
               <strong className="font-semibold text-ink">Players:</strong> You are responsible for
-              every video you choose to upload, confirming you have permission to publish footage
-              from the participating arcade, complying with local arcade rules and YouTube Community
-              Guidelines, and keeping your Google account secure.
+              choosing an appropriate per-cabinet display name, for every clip you extract,
+              download, or upload, for confirming you have permission to save or publish footage
+              from the participating arcade, and for complying with local arcade rules and YouTube
+              Community Guidelines.
             </li>
             <li>
               <strong className="font-semibold text-ink">Arcade operators:</strong> You are solely
-              responsible for your cabinet capture hardware and software, camera placement, the
-              allowlists you configure for each cabinet, and any optional custom YouTube OAuth
-              credentials and API quotas you choose to attach.
+              responsible for your cabinet capture hardware and software, continuous recording
+              storage and retention, camera placement, optional cabinet Join PINs, and approving or
+              moderating cabinet membership requests.
             </li>
           </ul>
         </section>
@@ -73,11 +75,12 @@ function TermsPage() {
           <h2 className="text-base font-semibold text-ink">4. Third-party services &amp; storage</h2>
           <p>
             Stream Cab relies on third-party infrastructure providers including Google Cloud
-            Firestore (for account, arcade, allowlist, and encrypted OAuth token storage),
-            Cloudflare R2 (for temporary 48-hour silent preview time-lapses and thumbnails), and
-            YouTube API Services. Full replay videos stream directly from the arcade capture PC to
-            YouTube. Stream Cab does not control the availability, policies, or quotas of those
-            third-party services.
+            Firestore (for opaque account identifiers, invite codes, arcades, per-cabinet
+            memberships, timeline manifests, clip/job metadata, and encrypted optional OAuth refresh
+            tokens), Cloudflare R2 (for temporary 24-hour 5-second sprite sheets and private
+            extracted MP4 clips), and YouTube API Services (optional uploads directly from the
+            arcade capture PC). Stream Cab does not control the availability, policies, or quotas of
+            those third-party services.
           </p>
         </section>
 
@@ -88,9 +91,10 @@ function TermsPage() {
           <p>
             Stream Cab is provided &ldquo;as is&rdquo; and &ldquo;as available&rdquo; without
             warranties of any kind, express or implied. Features may change or be discontinued at
-            any time. Arcade administrators may revoke player access or cabinet connections at any
-            time, and instance administrators may remove abusive or inactive arcades. You may stop
-            using Stream Cab and revoke its access to your Google account at any time via{" "}
+            any time. Arcade administrators may revoke player access, change Join PINs, or disconnect
+            cabinets at any time, and instance administrators may remove abusive or inactive
+            arcades. You may stop using Stream Cab and revoke its access to your Google account at
+            any time via{" "}
             <a
               href="https://myaccount.google.com/permissions"
               target="_blank"

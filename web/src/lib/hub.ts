@@ -102,7 +102,7 @@ export function slugify(input: string): string {
 export function arcadeLoginURL(
   slug: string,
   returnTo: string,
-  scope: "signin" | "youtube" = "youtube",
+  scope: "signin" | "youtube" = "signin",
 ): string {
   const params = new URLSearchParams();
   if (slug) params.set("arcade", slug);
@@ -120,9 +120,23 @@ export function formatBytes(bytes: number): string {
 export function formatDuration(sec: number): string {
   if (!sec || sec <= 0) return "";
   const total = Math.round(sec);
-  const m = Math.floor(total / 60);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
   const s = total % 60;
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  }
   return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+export function formatSpanDuration(sec: number): string {
+  if (!sec || sec <= 0) return "0m";
+  const totalMin = Math.round(sec / 60);
+  if (totalMin < 1) return `${Math.round(sec)}s`;
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  if (h > 0) return m > 0 ? `${h}h ${m}m` : `${h}h`;
+  return `${m}m`;
 }
 
 export function formatRelativeTime(iso: string): string {
@@ -135,14 +149,65 @@ export function formatRelativeTime(iso: string): string {
   return `${Math.floor(diffSec / 86400)}d ago`;
 }
 
+export function formatExpiresIn(iso: string): string {
+  if (!iso || iso.startsWith("0001-")) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const diffSec = Math.floor((d.getTime() - Date.now()) / 1000);
+  if (diffSec <= 0) return "Expired";
+  const totalMin = Math.ceil(diffSec / 60);
+  if (totalMin < 60) return `in ${totalMin}m`;
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  if (h < 24) return m > 0 ? `in ${h}h ${m}m` : `in ${h}h`;
+  const days = Math.floor(h / 24);
+  const remH = h % 24;
+  return remH > 0 ? `in ${days}d ${remH}h` : `in ${days}d`;
+}
+
 export function formatSeenAgo(iso: string): string {
   if (!iso || iso.startsWith("0001-")) return "never";
   return formatRelativeTime(iso);
 }
 
-export function formatRecordedAt(iso: string): string {
+export function formatClockTime(
+  msOrIso: number | string,
+  timeZone?: string,
+  includeSeconds = true,
+): string {
+  const d = typeof msOrIso === "number" ? new Date(msOrIso) : new Date(msOrIso);
+  if (Number.isNaN(d.getTime())) return "--:--";
+  const opts: Intl.DateTimeFormatOptions = {
+    hour: "numeric",
+    minute: "2-digit",
+    ...(includeSeconds ? { second: "2-digit" } : {}),
+  };
+  if (timeZone) {
+    try {
+      return new Intl.DateTimeFormat([], { ...opts, timeZone }).format(d);
+    } catch {
+      // Fallback to browser local timezone if invalid IANA zone.
+    }
+  }
+  return d.toLocaleTimeString([], opts);
+}
+
+export function formatRecordedAt(iso: string, timeZone?: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "Unknown time";
+  const opts: Intl.DateTimeFormatOptions = {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  };
+  if (timeZone) {
+    try {
+      return new Intl.DateTimeFormat([], { ...opts, timeZone }).format(d);
+    } catch {
+      // Fallback below.
+    }
+  }
   const now = new Date();
   const isToday =
     d.getFullYear() === now.getFullYear() &&

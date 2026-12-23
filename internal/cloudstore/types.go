@@ -12,70 +12,95 @@ import (
 var (
 	ErrNotFound      = errors.New("not found")
 	ErrAlreadyExists = errors.New("already exists")
+	ErrInviteInvalid = errors.New("invite code invalid")
 )
 
-// PlatformConfig holds global platform settings managed by super-admins.
-type PlatformConfig struct {
-	ApprovedCreators []string  `json:"approved_creators" firestore:"approved_creators"`
-	UpdatedAt        time.Time `json:"updated_at" firestore:"updated_at"`
-}
-
-// Arcade represents a hosted arcade tenant with its own slug, admins, defaults, and optional OAuth client.
-type Arcade struct {
-	Slug              string    `json:"slug" firestore:"slug"`
-	Name              string    `json:"name" firestore:"name"`
-	OwnerEmails       []string  `json:"owner_emails" firestore:"owner_emails"`
-	AdminEmails       []string  `json:"admin_emails" firestore:"admin_emails"`
-	Timezone          string    `json:"timezone" firestore:"timezone"`
-	TitlePrefix       string    `json:"title_prefix" firestore:"title_prefix"`
-	OAuthClientID     string    `json:"oauth_client_id,omitempty" firestore:"oauth_client_id,omitempty"`
-	OAuthClientSecret string    `json:"-" firestore:"-"`
-	CreatedAt         time.Time `json:"created_at" firestore:"created_at"`
-	UpdatedAt         time.Time `json:"updated_at" firestore:"updated_at"`
-}
-
-// HasCustomOAuth reports whether the arcade has both a custom OAuth client ID and secret configured.
-func (a Arcade) HasCustomOAuth() bool {
-	return strings.TrimSpace(a.OAuthClientID) != "" && strings.TrimSpace(a.OAuthClientSecret) != ""
-}
-
-// OAuthScopeKey returns the token isolation scope key for this arcade.
-func (a Arcade) OAuthScopeKey() string {
-	if a.HasCustomOAuth() {
-		return a.Slug
+// NormalizeIDs trims, skips empties, and deduplicates opaque IDs while preserving order and case.
+func NormalizeIDs(in []string) []string {
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
 	}
-	return "shared"
+	return out
 }
 
-// EffectiveAdmins returns the deduplicated, normalized union of owner and admin emails.
-func (a Arcade) EffectiveAdmins() []string {
-	merged := make([]string, 0, len(a.OwnerEmails)+len(a.AdminEmails))
-	merged = append(merged, a.OwnerEmails...)
-	merged = append(merged, a.AdminEmails...)
-	return NormalizeEmails(merged)
+func containsID(list []string, id string) bool {
+	target := strings.TrimSpace(id)
+	if target == "" {
+		return false
+	}
+	return slices.ContainsFunc(list, func(s string) bool {
+		return strings.TrimSpace(s) == target
+	})
 }
 
-// CanAdmin reports whether email can administer this arcade.
-func (a Arcade) CanAdmin(email string, superAdmins []string) bool {
-	return containsEmail(superAdmins, email) || containsEmail(a.OwnerEmails, email) || containsEmail(a.AdminEmails, email)
+func normalizeInviteCode(code string) string {
+	return strings.ToUpper(strings.TrimSpace(code))
 }
 
-// UserOAuthToken stores a user's encrypted Google OAuth tokens scoped by OAuth client key.
-type UserOAuthToken struct {
-	GoogleSub    string    `json:"google_sub" firestore:"google_sub"`
-	ScopeKey     string    `json:"scope_key" firestore:"scope_key"`
-	RefreshToken string    `json:"-" firestore:"-"`
-	AccessToken  string    `json:"-" firestore:"-"`
-	TokenExpiry  time.Time `json:"-" firestore:"token_expiry"`
-	UpdatedAt    time.Time `json:"updated_at" firestore:"updated_at"`
+// InviteKind enumerates single-use invite code purposes.
+type InviteKind string
+
+const (
+	InviteArcadeCreate  InviteKind = "arcade_create"
+	InviteArcadeCoAdmin InviteKind = "arcade_coadmin"
+)
+
+// InviteCode represents a single-use invite code for creating an arcade or joining as a co-admin.
+type InviteCode struct {
+	Code          string     `json:"code" firestore:"code"`
+	Kind          InviteKind `json:"kind" firestore:"kind"`
+	ArcadeSlug    string     `json:"arcade_slug,omitempty" firestore:"arcade_slug"`
+	Label         string     `json:"label,omitempty" firestore:"label"`
+	CreatedBySub  string     `json:"created_by_sub,omitempty" firestore:"created_by_sub"`
+	RedeemedBySub string     `json:"redeemed_by_sub,omitempty" firestore:"redeemed_by_sub"`
+	RedeemedAt    time.Time  `json:"redeemed_at,omitempty" firestore:"redeemed_at"`
+	CreatedAt     time.Time  `json:"created_at" firestore:"created_at"`
+	ExpiresAt     time.Time  `json:"expires_at" firestore:"expires_at"`
 }
 
-// User represents a Google-authenticated user (OAuth tokens live strictly in the cloud store, never on cab PCs).
+// Arcade represents a hosted arcade tenant keyed by opaque Google sub identifiers.
+type Arcade struct {
+	Slug        string    `json:"slug" firestore:"slug"`
+	Name        string    `json:"name" firestore:"name"`
+	OwnerSub    string    `json:"owner_sub" firestore:"owner_sub"`
+	AdminSubs   []string  `json:"admin_subs" firestore:"admin_subs"`
+	Timezone    string    `json:"timezone" firestore:"timezone"`
+	TitlePrefix string    `json:"title_prefix" firestore:"title_prefix"`
+	CreatedAt   time.Time `json:"created_at" firestore:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at" firestore:"updated_at"`
+}
+
+// IsOwner reports whether sub is the arcade owner or a platform super-admin.
+func (a Arcade) IsOwner(sub string, superAdminSubs []string) bool {
+	target := strings.TrimSpace(sub)
+	if target == "" {
+		return false
+	}
+	return containsID(superAdminSubs, target) || strings.TrimSpace(a.OwnerSub) == target
+}
+
+// CanAdmin reports whether sub can administer this arcade.
+func (a Arcade) CanAdmin(sub string, superAdminSubs []string) bool {
+	target := strings.TrimSpace(sub)
+	if target == "" {
+		return false
+	}
+	return a.IsOwner(target, superAdminSubs) || containsID(a.AdminSubs, target)
+}
+
+// User stores only an opaque Google sub and encrypted OAuth tokens (zero Google PII).
 type User struct {
 	GoogleSub    string    `json:"google_sub" firestore:"google_sub"`
-	Email        string    `json:"email" firestore:"email"`
-	Name         string    `json:"name" firestore:"name"`
-	Picture      string    `json:"picture" firestore:"picture"`
 	RefreshToken string    `json:"-" firestore:"-"`
 	AccessToken  string    `json:"-" firestore:"-"`
 	TokenExpiry  time.Time `json:"-" firestore:"token_expiry"`
@@ -83,24 +108,70 @@ type User struct {
 	UpdatedAt    time.Time `json:"updated_at" firestore:"updated_at"`
 }
 
-// Cab represents one Pump It Up capture PC and its per-cab allowlists.
-// Designed to be cleanly readable and editable both in the in-app Admin UI and directly in Firestore Console.
+// MemberStatus enumerates per-cab membership approval states.
+type MemberStatus string
+
+const (
+	MemberPending  MemberStatus = "pending"
+	MemberApproved MemberStatus = "approved"
+	MemberBlocked  MemberStatus = "blocked"
+)
+
+// MemberRole enumerates per-cab membership roles.
+type MemberRole string
+
+const (
+	RoleMember MemberRole = "member"
+	RoleAdmin  MemberRole = "admin"
+)
+
+// CabMember represents a player's per-cab membership and self-chosen display name.
+type CabMember struct {
+	CabID       string       `json:"cab_id" firestore:"cab_id"`
+	ArcadeSlug  string       `json:"arcade_slug" firestore:"arcade_slug"`
+	UserSub     string       `json:"user_sub" firestore:"user_sub"`
+	DisplayName string       `json:"display_name" firestore:"display_name"`
+	Status      MemberStatus `json:"status" firestore:"status"`
+	Role        MemberRole   `json:"role" firestore:"role"`
+	CreatedAt   time.Time    `json:"created_at" firestore:"created_at"`
+	UpdatedAt   time.Time    `json:"updated_at" firestore:"updated_at"`
+}
+
+// CabHeartbeat reports live daemon, OBS continuous recording, and local DVR status.
+type CabHeartbeat struct {
+	OBSConnected      bool      `json:"obs_connected"`
+	RecordingActive   bool      `json:"recording_active"`
+	SplitSupported    bool      `json:"split_supported"`
+	RecordingError    string    `json:"recording_error,omitempty"`
+	DVRRetentionHours int       `json:"dvr_retention_hours"`
+	DVRChunkCount     int       `json:"dvr_chunk_count"`
+	DVRSpanSec        float64   `json:"dvr_span_sec"`
+	OBSVersion        string    `json:"obs_version,omitempty"`
+	DaemonVersion     string    `json:"daemon_version,omitempty"`
+	SeenAt            time.Time `json:"seen_at"`
+}
+
+// Cab represents one Pump It Up capture PC and its live DVR recording state.
 type Cab struct {
-	ID                 string    `json:"id" firestore:"-"`
-	ArcadeSlug         string    `json:"arcade_slug" firestore:"arcade_slug"`
-	Name               string    `json:"name" firestore:"name"`
-	DaemonTokenHash    string    `json:"-" firestore:"daemon_token_hash"`
-	AllowedEmails      []string  `json:"allowed_emails" firestore:"allowed_emails"`
-	TriggerEmails      []string  `json:"trigger_emails" firestore:"trigger_emails"`
-	AdminEmails        []string  `json:"admin_emails" firestore:"admin_emails"`
-	OBSConnected       bool      `json:"obs_connected" firestore:"obs_connected"`
-	ReplayBufferActive bool      `json:"replay_buffer_active" firestore:"replay_buffer_active"`
-	OBSVersion         string    `json:"obs_version,omitempty" firestore:"obs_version,omitempty"`
-	DaemonVersion      string    `json:"daemon_version,omitempty" firestore:"daemon_version,omitempty"`
-	LastSeenAt         time.Time `json:"last_seen_at" firestore:"last_seen_at"`
-	ActiveUntil        time.Time `json:"-" firestore:"active_until"`
-	CreatedAt          time.Time `json:"created_at" firestore:"created_at"`
-	UpdatedAt          time.Time `json:"updated_at" firestore:"updated_at"`
+	ID                string    `json:"id" firestore:"-"`
+	ArcadeSlug        string    `json:"arcade_slug" firestore:"arcade_slug"`
+	Name              string    `json:"name" firestore:"name"`
+	DaemonTokenHash   string    `json:"-" firestore:"daemon_token_hash"`
+	JoinPINHash       string    `json:"-" firestore:"join_pin_hash"`
+	OBSConnected      bool      `json:"obs_connected" firestore:"obs_connected"`
+	RecordingActive   bool      `json:"recording_active" firestore:"recording_active"`
+	SplitSupported    bool      `json:"split_supported" firestore:"split_supported"`
+	RecordingError    string    `json:"recording_error,omitempty" firestore:"recording_error"`
+	DVRRetentionHours int       `json:"dvr_retention_hours" firestore:"dvr_retention_hours"`
+	DVRChunkCount     int       `json:"dvr_chunk_count" firestore:"dvr_chunk_count"`
+	DVRSpanSec        float64   `json:"dvr_span_sec" firestore:"dvr_span_sec"`
+	OBSVersion        string    `json:"obs_version,omitempty" firestore:"obs_version"`
+	DaemonVersion     string    `json:"daemon_version,omitempty" firestore:"daemon_version"`
+	LastSeenAt        time.Time `json:"last_seen_at" firestore:"last_seen_at"`
+	ActiveUntil       time.Time `json:"-" firestore:"active_until"`
+	LastSplitAt       time.Time `json:"last_split_at" firestore:"last_split_at"`
+	CreatedAt         time.Time `json:"created_at" firestore:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at" firestore:"updated_at"`
 }
 
 // Online reports whether the cab daemon checked in within the last 45 seconds.
@@ -108,91 +179,92 @@ func (c Cab) Online(now time.Time) bool {
 	return !c.LastSeenAt.IsZero() && now.Sub(c.LastSeenAt) < 45*time.Second
 }
 
-// NormalizeEmails trims, lowercases, and deduplicates an email list.
-func NormalizeEmails(in []string) []string {
-	seen := make(map[string]struct{}, len(in))
-	out := make([]string, 0, len(in))
-	for _, raw := range in {
-		e := strings.ToLower(strings.TrimSpace(raw))
-		if e == "" {
-			continue
-		}
-		if _, dup := seen[e]; dup {
-			continue
-		}
-		seen[e] = struct{}{}
-		out = append(out, e)
-	}
-	return out
+// HasJoinPIN reports whether joining this cab requires a PIN.
+func (c Cab) HasJoinPIN() bool {
+	return strings.TrimSpace(c.JoinPINHash) != ""
 }
 
-func containsEmail(list []string, email string) bool {
-	target := strings.ToLower(strings.TrimSpace(email))
-	if target == "" {
-		return false
-	}
-	return slices.ContainsFunc(list, func(s string) bool {
-		return strings.ToLower(strings.TrimSpace(s)) == target
-	})
+// DVRChunkMeta describes one completed local recording chunk and its R2 sprite sheet metadata.
+type DVRChunkMeta struct {
+	ID                string    `json:"id" firestore:"id"`
+	Filename          string    `json:"filename" firestore:"filename"`
+	StartTime         time.Time `json:"start_time" firestore:"start_time"`
+	EndTime           time.Time `json:"end_time" firestore:"end_time"`
+	DurationSec       float64   `json:"duration_sec" firestore:"duration_sec"`
+	SizeBytes         int64     `json:"size_bytes" firestore:"size_bytes"`
+	SpriteBlobKey     string    `json:"-" firestore:"sprite_blob_key"`
+	SpriteCols        int       `json:"sprite_cols" firestore:"sprite_cols"`
+	SpriteRows        int       `json:"sprite_rows" firestore:"sprite_rows"`
+	SpriteTileW       int       `json:"sprite_tile_w" firestore:"sprite_tile_w"`
+	SpriteTileH       int       `json:"sprite_tile_h" firestore:"sprite_tile_h"`
+	SpriteIntervalSec int       `json:"sprite_interval_sec" firestore:"sprite_interval_sec"`
+	SpriteFrames      int       `json:"sprite_frames" firestore:"sprite_frames"`
 }
 
-// CanAdmin reports whether email can edit this cab's allowlists and daemon token.
-func (c Cab) CanAdmin(email string, globalAdmins []string) bool {
-	return containsEmail(globalAdmins, email) || containsEmail(c.AdminEmails, email)
+// CabTimeline holds the latest rolling DVR chunk manifest synced by a cab daemon.
+type CabTimeline struct {
+	CabID      string         `json:"cab_id" firestore:"cab_id"`
+	ArcadeSlug string         `json:"arcade_slug" firestore:"arcade_slug"`
+	Chunks     []DVRChunkMeta `json:"chunks" firestore:"chunks"`
+	UpdatedAt  time.Time      `json:"updated_at" firestore:"updated_at"`
 }
 
-// CanTrigger reports whether email can remotely trigger OBS SaveReplayBuffer on this cab.
-func (c Cab) CanTrigger(email string, globalAdmins []string) bool {
-	return c.CanAdmin(email, globalAdmins) || containsEmail(c.TriggerEmails, email)
+// ClipStatus enumerates private extracted clip lifecycle states.
+type ClipStatus string
+
+const (
+	ClipStatusQueued     ClipStatus = "queued"
+	ClipStatusExtracting ClipStatus = "extracting"
+	ClipStatusUploading  ClipStatus = "uploading"
+	ClipStatusReady      ClipStatus = "ready"
+	ClipStatusFailed     ClipStatus = "failed"
+)
+
+// Clip represents a private, 24-hour player-extracted MP4 clip stored in R2.
+type Clip struct {
+	ID            string     `json:"id" firestore:"id"`
+	ArcadeSlug    string     `json:"arcade_slug" firestore:"arcade_slug"`
+	CabID         string     `json:"cab_id" firestore:"cab_id"`
+	CabName       string     `json:"cab_name,omitempty" firestore:"cab_name"`
+	UserSub       string     `json:"user_sub" firestore:"user_sub"`
+	Title         string     `json:"title" firestore:"title"`
+	StartTime     time.Time  `json:"start_time" firestore:"start_time"`
+	EndTime       time.Time  `json:"end_time" firestore:"end_time"`
+	DurationSec   float64    `json:"duration_sec" firestore:"duration_sec"`
+	SizeBytes     int64      `json:"size_bytes" firestore:"size_bytes"`
+	BytesUploaded int64      `json:"bytes_uploaded" firestore:"bytes_uploaded"`
+	Status        ClipStatus `json:"status" firestore:"status"`
+	StatusDetail  string     `json:"status_detail" firestore:"status_detail"`
+	VideoBlobKey  string     `json:"-" firestore:"video_blob_key"`
+	ErrorMessage  string     `json:"error_message,omitempty" firestore:"error_message"`
+	CreatedAt     time.Time  `json:"created_at" firestore:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at" firestore:"updated_at"`
+	ExpiresAt     time.Time  `json:"expires_at" firestore:"expires_at"`
 }
 
-// CanAccess reports whether email can view replays and upload them from this cab.
-func (c Cab) CanAccess(email string, globalAdmins []string) bool {
-	return c.CanTrigger(email, globalAdmins) || containsEmail(c.AllowedEmails, email)
-}
-
-// ReplayMeta describes a replay saved on a cab PC, along with references to its thumbnail and 5-min time-lapse preview.
-type ReplayMeta struct {
-	ID             string    `json:"id" firestore:"id"`
-	ArcadeSlug     string    `json:"arcade_slug" firestore:"arcade_slug"`
-	CabID          string    `json:"cab_id" firestore:"cab_id"`
-	Filename       string    `json:"filename" firestore:"filename"`
-	SizeBytes      int64     `json:"size_bytes" firestore:"size_bytes"`
-	DurationSec    float64   `json:"duration_sec" firestore:"duration_sec"`
-	RecordedAt     time.Time `json:"recorded_at" firestore:"recorded_at"`
-	HasThumb       bool      `json:"has_thumb" firestore:"has_thumb"`
-	HasTimelapse   bool      `json:"has_timelapse" firestore:"has_timelapse"`
-	ThumbBlobKey   string    `json:"-" firestore:"thumb_blob_key"`
-	PreviewBlobKey string    `json:"-" firestore:"preview_blob_key"`
-	CreatedAt      time.Time `json:"created_at" firestore:"created_at"`
-}
-
-// JobStatus enumerates upload job lifecycle states.
+// JobStatus enumerates YouTube upload job lifecycle states.
 type JobStatus string
 
 const (
 	JobStatusQueued    JobStatus = "queued"
-	JobStatusTrimming  JobStatus = "trimming"
 	JobStatusUploading JobStatus = "uploading"
 	JobStatusDone      JobStatus = "done"
 	JobStatusFailed    JobStatus = "failed"
 )
 
-// Job represents a YouTube upload job queued on the server and executed directly by the Cab Daemon.
+// Job represents a YouTube upload job queued on the server and executed directly by the cab daemon.
 type Job struct {
 	ID             string    `json:"id" firestore:"id"`
 	ArcadeSlug     string    `json:"arcade_slug" firestore:"arcade_slug"`
 	CabID          string    `json:"cab_id" firestore:"cab_id"`
 	CabName        string    `json:"cab_name,omitempty" firestore:"cab_name"`
-	ReplayID       string    `json:"replay_id" firestore:"replay_id"`
+	ClipID         string    `json:"clip_id" firestore:"clip_id"`
 	UserSub        string    `json:"user_sub" firestore:"user_sub"`
-	UserEmail      string    `json:"user_email,omitempty" firestore:"user_email"`
 	Title          string    `json:"title" firestore:"title"`
 	Status         JobStatus `json:"status" firestore:"status"`
 	StatusDetail   string    `json:"status_detail" firestore:"status_detail"`
 	BytesUploaded  int64     `json:"bytes_uploaded" firestore:"bytes_uploaded"`
 	BytesTotal     int64     `json:"bytes_total" firestore:"bytes_total"`
-	Trimmed        bool      `json:"trimmed" firestore:"trimmed"`
 	DurationSec    float64   `json:"duration_sec" firestore:"duration_sec"`
 	YouTubeVideoID string    `json:"youtube_video_id,omitempty" firestore:"youtube_video_id"`
 	ErrorCode      string    `json:"error_code,omitempty" firestore:"error_code"`
@@ -202,7 +274,7 @@ type Job struct {
 	UpdatedAt      time.Time `json:"updated_at" firestore:"updated_at"`
 }
 
-// CommandStatus enumerates remote cab command states (such as gated SaveReplayBuffer triggers).
+// CommandStatus enumerates remote cab command states.
 type CommandStatus string
 
 const (
@@ -212,16 +284,15 @@ const (
 	CommandFailed  CommandStatus = "failed"
 )
 
-// Command represents a short-lived control command from the server to a Cab Daemon.
+// Command represents a short-lived control command from the server to a cab daemon.
 type Command struct {
 	ID             string        `json:"id" firestore:"id"`
 	ArcadeSlug     string        `json:"arcade_slug" firestore:"arcade_slug"`
 	CabID          string        `json:"cab_id" firestore:"cab_id"`
-	Type           string        `json:"type" firestore:"type"` // "save_replay"
-	RequestedBy    string        `json:"requested_by" firestore:"requested_by"`
+	Type           string        `json:"type" firestore:"type"`
+	RequestedBySub string        `json:"requested_by_sub" firestore:"requested_by_sub"`
 	Status         CommandStatus `json:"status" firestore:"status"`
 	StatusDetail   string        `json:"status_detail,omitempty" firestore:"status_detail"`
-	ResultReplayID string        `json:"result_replay_id,omitempty" firestore:"result_replay_id"`
 	ErrorMessage   string        `json:"error_message,omitempty" firestore:"error_message"`
 	CreatedAt      time.Time     `json:"created_at" firestore:"created_at"`
 	UpdatedAt      time.Time     `json:"updated_at" firestore:"updated_at"`
@@ -232,27 +303,26 @@ type Command struct {
 type Store interface {
 	Close() error
 
-	// Platform config
-	GetPlatformConfig(ctx context.Context) (PlatformConfig, error)
-	SetApprovedCreators(ctx context.Context, emails []string) error
+	// Invite codes
+	CreateInviteCode(ctx context.Context, inv InviteCode) error
+	GetInviteCode(ctx context.Context, code string) (InviteCode, error)
+	ListInviteCodes(ctx context.Context, kind InviteKind, arcadeSlug string) ([]InviteCode, error)
+	RedeemInviteCode(ctx context.Context, code, userSub string, expectedKind InviteKind, expectedSlug string) (InviteCode, error)
+	DeleteInviteCode(ctx context.Context, code string) error
 
 	// Arcades
 	CreateArcade(ctx context.Context, a Arcade) error
 	UpsertArcade(ctx context.Context, a Arcade) error
 	GetArcade(ctx context.Context, slug string) (Arcade, error)
 	ListArcades(ctx context.Context) ([]Arcade, error)
-	ListArcadesByAdmin(ctx context.Context, email string) ([]Arcade, error)
+	ListArcadesByAdminSub(ctx context.Context, userSub string) ([]Arcade, error)
 	DeleteArcade(ctx context.Context, slug string) error
 
-	// Users, OAuth tokens & sessions
+	// Users & sessions
 	UpsertUser(ctx context.Context, u User) error
 	GetUser(ctx context.Context, googleSub string) (User, error)
-	ListRecentUsers(ctx context.Context, limit int) ([]User, error)
 	UpdateUserTokens(ctx context.Context, googleSub, accessToken, refreshToken string, expiry time.Time) error
 	ClearUserTokens(ctx context.Context, googleSub string) error
-	GetUserOAuthToken(ctx context.Context, googleSub, scopeKey string) (UserOAuthToken, error)
-	UpsertUserOAuthToken(ctx context.Context, tok UserOAuthToken) error
-	ClearUserOAuthToken(ctx context.Context, googleSub, scopeKey string) error
 	CreateSession(ctx context.Context, userSub string, ttl time.Duration) (string, error)
 	GetUserBySession(ctx context.Context, rawToken string, ttl time.Duration) (User, error)
 	DeleteSession(ctx context.Context, rawToken string) error
@@ -264,31 +334,43 @@ type Store interface {
 	ListCabs(ctx context.Context) ([]Cab, error)
 	ListCabsByArcade(ctx context.Context, arcadeSlug string) ([]Cab, error)
 	DeleteCab(ctx context.Context, cabID string) error
-	UpdateCabHeartbeat(ctx context.Context, cabID string, obsConnected, replayActive bool, obsVersion, daemonVersion string, seenAt time.Time) error
+	UpdateCabHeartbeat(ctx context.Context, cabID string, hb CabHeartbeat) error
 	TouchCabActivity(ctx context.Context, cabID string, activeUntil time.Time) error
+	TouchCabSplit(ctx context.Context, cabID string, splitAt time.Time) error
 
-	// Replays
-	UpsertReplay(ctx context.Context, r ReplayMeta) error
-	GetReplay(ctx context.Context, cabID, replayID string) (ReplayMeta, error)
-	ListReplaysByCab(ctx context.Context, cabID string, maxAge time.Duration, limit int) ([]ReplayMeta, error)
+	// Cab members
+	UpsertCabMember(ctx context.Context, m CabMember) error
+	GetCabMember(ctx context.Context, cabID, userSub string) (CabMember, error)
+	ListCabMembers(ctx context.Context, cabID string) ([]CabMember, error)
+	ListCabMembershipsByUserAndArcade(ctx context.Context, userSub, arcadeSlug string) ([]CabMember, error)
+	DeleteCabMember(ctx context.Context, cabID, userSub string) error
 
-	// Upload Jobs
+	// Cab timelines
+	UpsertCabTimeline(ctx context.Context, tl CabTimeline) error
+	GetCabTimeline(ctx context.Context, cabID string) (CabTimeline, error)
+
+	// Private clips
+	CreateClip(ctx context.Context, c Clip) error
+	UpdateClip(ctx context.Context, c Clip) error
+	GetClip(ctx context.Context, clipID string) (Clip, error)
+	ListClipsByUserAndArcade(ctx context.Context, userSub, arcadeSlug string, limit int) ([]Clip, error)
+	ListPendingClipsByCab(ctx context.Context, cabID string, limit int) ([]Clip, error)
+
+	// YouTube upload jobs
 	CreateJob(ctx context.Context, j Job) error
 	UpdateJob(ctx context.Context, j Job) error
 	GetJob(ctx context.Context, jobID string) (Job, error)
-	ListJobsByUser(ctx context.Context, userSub string, limit int) ([]Job, error)
 	ListJobsByUserAndArcade(ctx context.Context, userSub, arcadeSlug string, limit int) ([]Job, error)
 	ListPendingJobsByCab(ctx context.Context, cabID string, limit int) ([]Job, error)
 
-	// Remote Cab Commands (gated by trigger_emails)
+	// Remote cab commands
 	CreateCommand(ctx context.Context, cmd Command) error
 	GetCommand(ctx context.Context, cmdID string) (Command, error)
 	UpdateCommand(ctx context.Context, cmd Command) error
 	ListPendingCommandsByCab(ctx context.Context, cabID string, now time.Time) ([]Command, error)
 }
 
-// BlobStore stores small preview artifacts (JPEG thumbnails & ~1 MB 5-minute time-lapse MP4s)
-// in object storage (R2 in production) or local disk (dev/tests).
+// BlobStore stores sprite sheets and private MP4 clips in object storage (R2 in production) or local disk (dev/tests).
 type BlobStore interface {
 	Put(ctx context.Context, key, contentType string, r io.Reader) error
 	Open(ctx context.Context, key string) (io.ReadCloser, string, int64, error)
@@ -301,4 +383,20 @@ type PresigningBlobStore interface {
 	PresignGet(ctx context.Context, key string, expiry time.Duration) (string, error)
 	PresignPut(ctx context.Context, key, contentType string, expiry time.Duration) (string, error)
 	PublicHost() string
+}
+
+// CompletedPart identifies an uploaded S3/R2 multipart upload chunk.
+type CompletedPart struct {
+	PartNumber int    `json:"part_number"`
+	ETag       string `json:"etag"`
+}
+
+// MultipartBlobStore extends PresigningBlobStore with download dispositions and S3 multipart uploads.
+type MultipartBlobStore interface {
+	PresigningBlobStore
+	PresignGetWithDisposition(ctx context.Context, key, contentDisposition string, expiry time.Duration) (string, error)
+	CreateMultipartUpload(ctx context.Context, key, contentType string) (string, error)
+	PresignUploadPart(ctx context.Context, key, uploadID string, partNumber int, expiry time.Duration) (string, error)
+	CompleteMultipartUpload(ctx context.Context, key, uploadID string, parts []CompletedPart) error
+	AbortMultipartUpload(ctx context.Context, key, uploadID string) error
 }

@@ -20,9 +20,9 @@ const (
 	googleTokenURL    = "https://oauth2.googleapis.com/token"
 	googleUserInfoURL = "https://openidconnect.googleapis.com/v1/userinfo"
 
-	// Minimal scope sets: basic identity (non-sensitive) and optional youtube.upload (single sensitive scope).
-	ScopeSignIn        = "openid email profile"
-	ScopeYouTubeUpload = "openid email profile https://www.googleapis.com/auth/youtube.upload"
+	// Minimal scope sets: opaque identity only (zero PII) and optional youtube.upload (single sensitive scope).
+	ScopeSignIn        = "openid"
+	ScopeYouTubeUpload = "openid https://www.googleapis.com/auth/youtube.upload"
 )
 
 // ErrReauthRequired indicates the user's OAuth grant is missing or revoked and they must sign in again.
@@ -65,12 +65,9 @@ type TokenResponse struct {
 	ErrorDesc    string `json:"error_description"`
 }
 
-// UserInfo represents Google's OpenID Connect userinfo response.
+// UserInfo represents Google's OpenID Connect userinfo response with only the opaque subject identifier.
 type UserInfo struct {
-	Sub     string `json:"sub"`
-	Email   string `json:"email"`
-	Name    string `json:"name"`
-	Picture string `json:"picture"`
+	Sub string `json:"sub"`
 }
 
 // AuthCodeURL builds the Google OAuth consent URL with PKCE (S256), CSRF state, offline access, and YouTube upload scope.
@@ -162,7 +159,7 @@ func (g *GoogleClient) postToken(ctx context.Context, form url.Values) (TokenRes
 	return tr, nil
 }
 
-// FetchUserInfo retrieves the signed-in user's Google profile using an access token.
+// FetchUserInfo retrieves the signed-in user's opaque Google sub identifier using an access token.
 func (g *GoogleClient) FetchUserInfo(ctx context.Context, accessToken string) (UserInfo, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, g.UserInfoURL, nil)
 	if err != nil {
@@ -194,9 +191,9 @@ func (g *GoogleClient) FetchUserInfo(ctx context.Context, accessToken string) (U
 	return info, nil
 }
 
-// ValidAccessTokenCloud returns a valid short-lived Google access token for googleSub using cloudstore.Store.
-func (g *GoogleClient) ValidAccessTokenCloud(ctx context.Context, st cloudstore.Store, googleSub string) (string, error) {
-	u, err := st.GetUser(ctx, googleSub)
+// ValidAccessToken returns a valid short-lived Google access token for userSub using cloudstore.Store.
+func (g *GoogleClient) ValidAccessToken(ctx context.Context, st cloudstore.Store, userSub string) (string, error) {
+	u, err := st.GetUser(ctx, userSub)
 	if err != nil {
 		return "", err
 	}
@@ -210,51 +207,14 @@ func (g *GoogleClient) ValidAccessTokenCloud(ctx context.Context, st cloudstore.
 	tr, err := g.Refresh(ctx, u.RefreshToken)
 	if err != nil {
 		if errors.Is(err, ErrReauthRequired) {
-			_ = st.ClearUserTokens(ctx, googleSub)
+			_ = st.ClearUserTokens(ctx, userSub)
 		}
 		return "", err
 	}
 
 	expiry := time.Now().UTC().Add(time.Duration(tr.ExpiresIn) * time.Second)
-	if err := st.UpdateUserTokens(ctx, googleSub, tr.AccessToken, tr.RefreshToken, expiry); err != nil {
+	if err := st.UpdateUserTokens(ctx, userSub, tr.AccessToken, tr.RefreshToken, expiry); err != nil {
 		return "", fmt.Errorf("persist refreshed token: %w", err)
-	}
-	return tr.AccessToken, nil
-}
-
-// ValidAccessTokenScoped returns a valid short-lived Google access token for (googleSub, scopeKey)
-// using cloudstore.Store's scoped OAuth token storage.
-func (g *GoogleClient) ValidAccessTokenScoped(ctx context.Context, st cloudstore.Store, googleSub, scopeKey string) (string, error) {
-	tok, err := st.GetUserOAuthToken(ctx, googleSub, scopeKey)
-	if err != nil {
-		if errors.Is(err, cloudstore.ErrNotFound) {
-			return "", ErrReauthRequired
-		}
-		return "", err
-	}
-	if tok.AccessToken != "" && time.Now().UTC().Add(2*time.Minute).Before(tok.TokenExpiry) {
-		return tok.AccessToken, nil
-	}
-	if tok.RefreshToken == "" {
-		return "", ErrReauthRequired
-	}
-
-	tr, err := g.Refresh(ctx, tok.RefreshToken)
-	if err != nil {
-		if errors.Is(err, ErrReauthRequired) {
-			_ = st.ClearUserOAuthToken(ctx, googleSub, scopeKey)
-		}
-		return "", err
-	}
-
-	expiry := time.Now().UTC().Add(time.Duration(tr.ExpiresIn) * time.Second)
-	tok.GoogleSub = googleSub
-	tok.ScopeKey = scopeKey
-	tok.AccessToken = tr.AccessToken
-	tok.RefreshToken = tr.RefreshToken
-	tok.TokenExpiry = expiry
-	if err := st.UpsertUserOAuthToken(ctx, tok); err != nil {
-		return "", fmt.Errorf("persist refreshed scoped token: %w", err)
 	}
 	return tr.AccessToken, nil
 }

@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -31,34 +32,43 @@ import (
 var version = "dev"
 
 type daemonConfig struct {
-	ServerURL         string `json:"server_url"`
-	DataDir           string `json:"data_dir"`
-	OBSWsURL          string `json:"obs_ws_url"`
-	ReplayDir         string `json:"replay_dir,omitempty"`
-	ReplayMaxAgeHours int    `json:"replay_max_age_hours"`
-	ReplayMaxFiles    int    `json:"replay_max_files"`
-	MaxDurationSec    int    `json:"max_duration_sec"`
-	FFmpegPath        string `json:"ffmpeg_path"`
-	FFprobePath       string `json:"ffprobe_path"`
-	UploadWorkers     int    `json:"upload_workers"`
-	GitHubRepo        string `json:"github_repo,omitempty"`
+	ServerURL          string `json:"server_url"`
+	DataDir            string `json:"data_dir"`
+	OBSWsURL           string `json:"obs_ws_url"`
+	DVRDir             string `json:"dvr_dir,omitempty"`
+	DVRRetentionHours  int    `json:"dvr_retention_hours"`
+	DVRChunkMinutes    int    `json:"dvr_chunk_minutes"`
+	AutoStartRecording *bool  `json:"auto_start_recording,omitempty"`
+	FFmpegPath         string `json:"ffmpeg_path"`
+	FFprobePath        string `json:"ffprobe_path"`
+	UploadWorkers      int    `json:"upload_workers"`
+	GitHubRepo         string `json:"github_repo,omitempty"`
 
 	// Only populated from DPAPI vault or env vars (never written to daemon.json on Windows).
 	CabToken      string `json:"cab_token,omitempty"`
 	OBSWsPassword string `json:"obs_ws_password,omitempty"`
 }
 
+func boolPtr(v bool) *bool { return &v }
+
+func autoStartEnabled(cfg daemonConfig) bool {
+	if cfg.AutoStartRecording == nil {
+		return true
+	}
+	return *cfg.AutoStartRecording
+}
+
 func defaultDaemonConfig() daemonConfig {
 	return daemonConfig{
-		DataDir:           "./data-daemon",
-		OBSWsURL:          "ws://127.0.0.1:4455",
-		ReplayMaxAgeHours: 48,
-		ReplayMaxFiles:    20,
-		MaxDurationSec:    895,
-		FFmpegPath:        "ffmpeg",
-		FFprobePath:       "ffprobe",
-		UploadWorkers:     2,
-		GitHubRepo:        "kevinmost/stream-cab",
+		DataDir:            "./data-daemon",
+		OBSWsURL:           "ws://127.0.0.1:4455",
+		DVRRetentionHours:  6,
+		DVRChunkMinutes:    5,
+		AutoStartRecording: boolPtr(true),
+		FFmpegPath:         "ffmpeg",
+		FFprobePath:        "ffprobe",
+		UploadWorkers:      2,
+		GitHubRepo:         "kevinmost/stream-cab",
 	}
 }
 
@@ -106,8 +116,29 @@ func loadDaemonConfig(path string) (daemonConfig, error) {
 	if v := envOr("STREAM_CAB_OBS_PASSWORD", "OBS_WS_PASSWORD"); v != "" {
 		cfg.OBSWsPassword = v
 	}
-	if v := envOr("STREAM_CAB_REPLAY_DIR", "REPLAY_DIR"); v != "" {
-		cfg.ReplayDir = v
+	if v := envOr("STREAM_CAB_DVR_DIR"); v != "" {
+		cfg.DVRDir = v
+	}
+	if v := envOr("STREAM_CAB_DVR_RETENTION_HOURS"); v != "" {
+		hours, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return cfg, fmt.Errorf("invalid STREAM_CAB_DVR_RETENTION_HOURS %q: %w", v, err)
+		}
+		cfg.DVRRetentionHours = hours
+	}
+	if v := envOr("STREAM_CAB_DVR_CHUNK_MINUTES"); v != "" {
+		mins, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return cfg, fmt.Errorf("invalid STREAM_CAB_DVR_CHUNK_MINUTES %q: %w", v, err)
+		}
+		cfg.DVRChunkMinutes = mins
+	}
+	if v := envOr("STREAM_CAB_AUTO_START_RECORDING"); v != "" {
+		autoStart, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return cfg, fmt.Errorf("invalid STREAM_CAB_AUTO_START_RECORDING %q: %w", v, err)
+		}
+		cfg.AutoStartRecording = boolPtr(autoStart)
 	}
 	if v := envOr("STREAM_CAB_FFMPEG_PATH", "FFMPEG_PATH"); v != "" {
 		cfg.FFmpegPath = v
@@ -123,11 +154,14 @@ func loadDaemonConfig(path string) (daemonConfig, error) {
 	if cfg.CabToken == "" {
 		return cfg, errors.New("cab_token is required (run `stream-cab-daemon.exe setup` or set STREAM_CAB_TOKEN)")
 	}
-	if cfg.ReplayMaxAgeHours <= 0 {
-		cfg.ReplayMaxAgeHours = 48
+	if cfg.DVRRetentionHours <= 0 {
+		cfg.DVRRetentionHours = 6
 	}
-	if cfg.ReplayMaxFiles <= 0 {
-		cfg.ReplayMaxFiles = 20
+	if cfg.DVRChunkMinutes <= 0 {
+		cfg.DVRChunkMinutes = 5
+	}
+	if cfg.AutoStartRecording == nil {
+		cfg.AutoStartRecording = boolPtr(true)
 	}
 	if cfg.UploadWorkers < 1 {
 		cfg.UploadWorkers = 2
@@ -204,13 +238,17 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	autoStart := autoStartEnabled(cfg)
 	obsClient := obs.NewClient(cfg.OBSWsURL, cfg.OBSWsPassword, logger)
-	lib := media.NewLibrary(
-		cfg.ReplayDir,
-		time.Duration(cfg.ReplayMaxAgeHours)*time.Hour,
-		cfg.ReplayMaxFiles,
-		filepath.Join(cfg.DataDir, "thumbs"),
-		filepath.Join(cfg.DataDir, "preview"),
+	obsClient.SetAutoStartRecording(autoStart)
+
+	dvr := media.NewDVRManager(
+		cfg.DVRDir,
+		time.Duration(cfg.DVRRetentionHours)*time.Hour,
+		filepath.Join(cfg.DataDir, "clips"),
+		filepath.Join(cfg.DataDir, "sprites"),
+		filepath.Join(cfg.DataDir, "tmp"),
+		filepath.Join(cfg.DataDir, "tracked-dvr-chunks.json"),
 		cfg.FFmpegPath,
 		cfg.FFprobePath,
 		logger,
@@ -219,25 +257,19 @@ func main() {
 	// Restore last detected OBS directory if stored locally.
 	cachedDirPath := filepath.Join(cfg.DataDir, "obs-record-dir.txt")
 	if raw, err := os.ReadFile(cachedDirPath); err == nil {
-		lib.SetDetectedDir(strings.TrimSpace(string(raw)))
+		dvr.SetDetectedDir(strings.TrimSpace(string(raw)))
 	}
 
-	trimmer := &media.Trimmer{
-		FFmpegPath:     cfg.FFmpegPath,
-		FFprobePath:    cfg.FFprobePath,
-		MaxDurationSec: cfg.MaxDurationSec,
-		TempDir:        filepath.Join(cfg.DataDir, "tmp"),
-		Logger:         logger,
-	}
 	ytUploader := youtube.NewUploader()
 
 	daemonCfg := daemon.Config{
-		ServerURL:     cfg.ServerURL,
-		CabToken:      cfg.CabToken,
-		DaemonVersion: version,
-		ReleaseRepo:   cfg.GitHubRepo,
-		UploadWorkers: cfg.UploadWorkers,
-		Logger:        logger,
+		ServerURL:        cfg.ServerURL,
+		CabToken:         cfg.CabToken,
+		DaemonVersion:    version,
+		ReleaseRepo:      cfg.GitHubRepo,
+		UploadWorkers:    cfg.UploadWorkers,
+		DVRChunkInterval: time.Duration(cfg.DVRChunkMinutes) * time.Minute,
+		Logger:           logger,
 	}
 	if !*disableAutoSync {
 		taskName := strings.TrimSpace(*taskNameFlag)
@@ -263,19 +295,20 @@ func main() {
 		}
 	}
 
-	dm := daemon.New(daemonCfg, obsClient, lib, trimmer, ytUploader)
+	dm := daemon.New(daemonCfg, obsClient, dvr, ytUploader)
 
 	obsClient.OnRecordDirectory(func(dir string) {
-		lib.SetDetectedDir(dir)
+		dvr.SetDetectedDir(dir)
 		if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
 			logger.Warn("Failed to create daemon data directory", "dir", cfg.DataDir, "err", err)
 		} else if err := os.WriteFile(cachedDirPath, []byte(dir+"\n"), 0o644); err != nil {
 			logger.Warn("Failed to cache OBS record directory", "path", cachedDirPath, "err", err)
 		}
-		dm.NotifyLocalReplayChanged()
+		dm.NotifyDVRChanged()
 	})
-	obsClient.OnReplaySaved(func(path string) {
-		dm.NotifyLocalReplayChanged()
+	obsClient.OnRecordChunkClosed(func(path string) {
+		dvr.TrackChunk(path)
+		dm.NotifyDVRChanged()
 	})
 
 	go obsClient.Run(ctx)
@@ -284,7 +317,10 @@ func main() {
 		"version", version,
 		"server_url", cfg.ServerURL,
 		"obs_ws_url", cfg.OBSWsURL,
-		"replay_dir", lib.Dir(),
+		"dvr_dir", dvr.Dir(),
+		"dvr_retention_hours", cfg.DVRRetentionHours,
+		"dvr_chunk_minutes", cfg.DVRChunkMinutes,
+		"auto_start_recording", autoStart,
 		"log_file", logPath,
 		"log_level", logLevel.String(),
 		"auto_sync", !*disableAutoSync,
@@ -311,6 +347,12 @@ func runDaemonSetup(args []string) error {
 	if raw, err := os.ReadFile(*configPath); err == nil {
 		_ = json.Unmarshal(raw, &cfg)
 	}
+	if cfg.DVRRetentionHours <= 0 {
+		cfg.DVRRetentionHours = 6
+	}
+	if cfg.DVRChunkMinutes <= 0 {
+		cfg.DVRChunkMinutes = 5
+	}
 
 	vaultPath := filepath.Join(cfg.DataDir, "daemon-secrets.dpapi")
 	vault := secrets.DefaultVault(vaultPath)
@@ -335,6 +377,9 @@ func runDaemonSetup(args []string) error {
 	bundle := existing
 	bundle.CabToken = promptSecret(r, "Cab Daemon Token (from Admin UI)", existing.CabToken, true)
 	bundle.OBSWsPassword = promptSecret(r, "OBS WebSocket Password (blank if disabled)", existing.OBSWsPassword, false)
+
+	cfg.DVRRetentionHours = promptInt(r, "DVR local retention in hours", cfg.DVRRetentionHours, 1)
+	cfg.AutoStartRecording = boolPtr(promptYesNo(r, "Auto-start OBS Recording when connected?", autoStartEnabled(cfg)))
 
 	if secrets.NativeSupported() {
 		if err := vault.Save(bundle); err != nil {
@@ -361,14 +406,19 @@ func runDaemonSetup(args []string) error {
 	if !*noRestart && restartTaskIfExists(*taskName) {
 		fmt.Printf("Restarted Windows Scheduled Task %q with updated settings.\n", *taskName)
 	}
-	fmt.Println("Daemon setup complete!")
+	fmt.Println("\nOBS Studio setup checklist:")
+	fmt.Println("  1. Tools → WebSocket Server Settings → Enable WebSocket server")
+	fmt.Println("  2. Settings → Output → Output Mode: Advanced → Recording Format: Matroska Video (.mkv)")
+	fmt.Println("     (set Recording Encoder to (Use stream encoder) if already streaming!)")
+	fmt.Println("  3. Check Automatic File Splitting (Split by Time: 5 min — or let the daemon split automatically)")
+	fmt.Println("\nDaemon setup complete!")
 	return nil
 }
 
 func runDaemonSelfUpdate(args []string) error {
 	fs := flag.NewFlagSet("self-update", flag.ContinueOnError)
 	repo := fs.String("repo", "kevinmost/stream-cab", "GitHub owner/repo")
-	tag := fs.String("tag", "", "Exact GitHub release tag to install (e.g. v0.3.0; defaults to latest)")
+	tag := fs.String("tag", "", "Exact GitHub release tag to install (e.g. v0.6.0; defaults to latest)")
 	restartTask := fs.String("restart-task", "", "Windows Scheduled Task name to restart after updating")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -425,6 +475,44 @@ func promptText(r *bufio.Reader, label, def string) string {
 		}
 		if val != "" {
 			return val
+		}
+	}
+}
+
+func promptInt(r *bufio.Reader, label string, def, minVal int) int {
+	for {
+		fmt.Printf("%s [%d]: ", label, def)
+		line, _ := r.ReadString('\n')
+		val := strings.TrimSpace(line)
+		if val == "" {
+			return def
+		}
+		n, err := strconv.Atoi(val)
+		if err != nil || n < minVal {
+			fmt.Printf("  Please enter a whole number >= %d.\n", minVal)
+			continue
+		}
+		return n
+	}
+}
+
+func promptYesNo(r *bufio.Reader, label string, def bool) bool {
+	hint := "Y/n"
+	if !def {
+		hint = "y/N"
+	}
+	for {
+		fmt.Printf("%s [%s]: ", label, hint)
+		line, _ := r.ReadString('\n')
+		switch strings.ToLower(strings.TrimSpace(line)) {
+		case "":
+			return def
+		case "y", "yes":
+			return true
+		case "n", "no":
+			return false
+		default:
+			fmt.Println("  Please enter y or n.")
 		}
 	}
 }

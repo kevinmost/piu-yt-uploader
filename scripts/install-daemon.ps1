@@ -13,7 +13,7 @@
 
 .EXAMPLE
   # Optional: pin initial install to a specific GitHub release tag
-  $env:STREAM_CAB_VERSION = "v0.3.0"
+  $env:STREAM_CAB_VERSION = "v0.6.0"
   irm https://raw.githubusercontent.com/kevinmost/stream-cab/main/scripts/install-daemon.ps1 | iex
 #>
 
@@ -87,10 +87,10 @@ Stop-Process -Name "stream-cab-daemon" -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 800
 Move-Item -Force -Path $TmpExe -Destination $ExePath
 
-# 3. Best-effort install ffmpeg via winget (used for 5-min time-lapses, thumbs, and 14:55 start-trimming)
+# 3. Best-effort install ffmpeg via winget (used for 5-second sprite sheets and lossless clip extraction)
 if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
     if (Get-Command winget -ErrorAction SilentlyContinue) {
-        Write-Host "Installing ffmpeg via winget (for 5-min time-lapses, thumbnails, and 14:55 start-trimming)..."
+        Write-Host "Installing ffmpeg via winget (for 5-second sprite sheets and lossless clip extraction)..."
         $prevEAP = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
         try {
@@ -99,7 +99,7 @@ if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
             $ErrorActionPreference = $prevEAP
         }
     } else {
-        Write-Host "Note: ffmpeg not found and winget unavailable; install ffmpeg later for time-lapses and trimming." -ForegroundColor Yellow
+        Write-Host "Note: ffmpeg not found and winget unavailable; install ffmpeg later for sprite sheets and clip extraction." -ForegroundColor Yellow
     }
 }
 
@@ -142,7 +142,7 @@ Register-ScheduledTask `
     -Trigger $RunTrigger `
     -Principal $Principal `
     -Settings $RunSettings `
-    -Description "Stream Cab Daemon (outbound OBS replay sync + direct YouTube uploader)" `
+    -Description "Stream Cab Daemon (outbound OBS MKV DVR sync, 5s sprite sheets, R2 clips + direct YouTube uploader)" `
     -Force | Out-Null
 
 Stop-Process -Name "stream-cab-daemon" -Force -ErrorAction SilentlyContinue

@@ -120,13 +120,10 @@ func main() {
 	}
 	defer blobs.Close()
 
-	rawSuperAdmins := strings.TrimSpace(os.Getenv("SUPER_ADMIN_EMAILS"))
-	if rawSuperAdmins == "" {
-		rawSuperAdmins = os.Getenv("ADMIN_EMAILS")
-	}
-	var superAdmins []string
-	if rawSuperAdmins != "" {
-		superAdmins = strings.Split(rawSuperAdmins, ",")
+	rawSuperAdminSubs := strings.TrimSpace(os.Getenv("SUPER_ADMIN_SUBS"))
+	var superAdminSubs []string
+	if rawSuperAdminSubs != "" {
+		superAdminSubs = cloudstore.NormalizeIDs(strings.Split(rawSuperAdminSubs, ","))
 	}
 
 	secureCookies := strings.HasPrefix(strings.ToLower(publicBaseURL), "https://")
@@ -141,13 +138,11 @@ func main() {
 
 	googleClient := auth.NewGoogleClient(googleClientID, googleClientSecret, publicBaseURL+"/auth/google/callback")
 	srv := cloudserver.New(st, blobs, googleClient, cloudserver.Config{
-		SuperAdmins:    superAdmins,
+		SuperAdminSubs: superAdminSubs,
 		PublicBaseURL:  publicBaseURL,
 		SigningSecret:  signingSum[:],
 		SessionTTL:     90 * 24 * time.Hour,
 		SecureCookies:  secureCookies,
-		ReplayMaxAge:   time.Duration(envInt("REPLAY_MAX_AGE_HOURS", 48)) * time.Hour,
-		ReplayMaxFiles: envInt("REPLAY_MAX_FILES", 20),
 		IdlePollSec:    envInt("DAEMON_IDLE_POLL_SEC", 15),
 		ActivePollSec:  envInt("DAEMON_ACTIVE_POLL_SEC", 2),
 		Logger:         logger,
@@ -174,7 +169,7 @@ func main() {
 		"backend", backend,
 		"r2_configured", r2Configured,
 		"public_url", publicBaseURL,
-		"super_admins", len(cloudstore.NormalizeEmails(superAdmins)),
+		"super_admin_subs", len(superAdminSubs),
 		"log_level", logLevel.String(),
 	)
 

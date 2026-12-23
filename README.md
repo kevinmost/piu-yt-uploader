@@ -1,42 +1,44 @@
 # Stream Cab
 
-A multi-tenant arcade replay uploader for rhythm-game and arcade communities. Players open their arcade's link on their phone, sign in with Google, preview recent OBS replays as short 30× time-lapses, and send their own run directly to their personal YouTube account as an unlisted video—with zero Google Cloud setup for arcade owners and zero OAuth credentials on the arcade PC.
+A privacy-first, multi-tenant arcade DVR and clip uploader for rhythm-game and arcade communities. Arcade PCs record continuously to local `.mkv` chunks, players scrub a 6-hour timeline of 5-second sprite sheets from their phone, extract any range into a private 24-hour MP4 clip, and optionally send it straight to their personal YouTube channel as an unlisted video—with **zero Google PII** collected (`openid` only; no email, name, or profile photo requested) and zero OAuth secrets on the arcade PC.
 
-See [DESIGN.md](DESIGN.md) for architecture notes and [docs/self-hosting.md](docs/self-hosting.md) to run your own instance.
+See [DESIGN.md](DESIGN.md) for architecture details and [docs/self-hosting.md](docs/self-hosting.md) to run your own instance.
 
+- [How It Works](#how-it-works)
 - [For Players](#for-players)
-- [For Arcade Owners](#for-arcade-owners)
-- [Self-Hosting Your Own Multi-Tenant Instance](#self-hosting-your-own-multi-tenant-instance)
+- [For Arcade Operators](#for-arcade-operators)
+- [Self-Hosting Your Own Instance](#self-hosting-your-own-instance)
 - [Local Development](#local-development)
 
 ## How It Works
 
 ```text
-Player's Phone ──HTTPS──▶ Stream Cab (https://stream.cab/<slug>)
-                            │  • Single multi-tenant Cloud Run service
-                            │  • Unlisted-only arcades, cabs, users & jobs in Firestore
-                            │  • Shared Google OAuth client (optional BYO OAuth per arcade)
-                            │  • 48-hour preview thumbnails & time-lapses in Cloudflare R2
+Player's Phone ──HTTPS──▶ Stream Cab Cloud Run (https://stream.cab/<slug>)
+                            │  • openid + optional youtube.upload (zero Google PII)
+                            │  • Firestore: opaque sub, invites, memberships,
+                            │    timelines, clips & upload jobs
+                            │  • Cloudflare R2 (24h auto-expire): 5s sprite sheets
+                            │    and private extracted MP4 clips
                             ▲
-                            │ outbound HTTPS only (adaptive 15s idle / 2s active poll; no port forwarding)
+                            │ outbound HTTPS only (adaptive polling; no port forwarding)
                             │
 Windows OBS PC (stream-cab-daemon.exe)
-   ├─ DPAPI-sealed cab_token + obs_ws_password (no OAuth secrets on disk)
-   ├─ Syncs end-of-clip JPEG thumbnail + 10-sec 30× time-lapse of the last 5 minutes
-   ├─ Executes authorized SaveReplayBuffer commands from trigger_emails users
-   └─ Locally trims >14:55 from the start via ffmpeg & uploads directly to YouTube
+   ├─ Windows DPAPI vault: cab_token + obs_ws_password (no OAuth secrets on disk)
+   ├─ Continuous .mkv recording + automatic file splitting + 6h SSD retention
+   ├─ -skip_frame nokey 5-second JPEG sprite sheets uploaded to R2
+   ├─ Lossless multi-chunk ffmpeg concat for requested Start/End clip ranges
+   └─ Multipart R2 clip upload + optional direct resumable YouTube upload
 ```
 
 ## Features
 
-- **Zero GCP setup for arcades:** Arcade owners get clean player (`https://stream.cab/<slug>`) and staff (`https://stream.cab/admin`) links without creating a Google Cloud project, provisioning servers, or configuring DNS.
-- **Unlisted-only arcades:** Players open their arcade directly by slug—there is no public browse or arcade directory listing.
-- **Multi-cab with granular allowlists:** Manage `allowed_emails`, `trigger_emails`, and `admin_emails` per cabinet right in the browser.
-- **Live cab health dashboard:** View daemon online status, version, OBS WebSocket state, Replay Buffer state, and 48-hour replay counts in real time—plus trigger a live **Test Trigger OBS Save** check from each cab card.
-- **Fast mobile previews on Cloudflare R2:** Each saved replay uploads an end-of-clip JPEG thumbnail and a ~1 MB silent 480p 30× time-lapse of the last 5 minutes to Cloudflare R2 with zero egress fees and an automatic 48-hour lifecycle delete rule.
-- **Direct OBS PC → YouTube uploads:** The backend mints a short-lived upload access token per job; the Windows daemon trims any excess over 14:55 from the **beginning** (`ffmpeg -c copy`, keeping the end of the run intact and avoiding YouTube's 15-minute limit on unverified channels) and streams the clip straight to YouTube as `unlisted` without touching the original OBS file.
-- **Optional BYO YouTube OAuth client:** High-volume arcades can plug in their own Google OAuth Web Client ID & Secret (encrypted at rest in Firestore) to isolate their YouTube Data API upload quota.
-- **Minimal arcade PC footprint:** The Windows PC stores only a revocable `cab_token` and local OBS WebSocket password, sealed with Windows DPAPI (`CryptProtectData`). No Google OAuth client secrets or player tokens ever touch the machine.
+- **Zero Google PII:** Sign-in requests `openid` only (not `email` or `profile`). Accounts are keyed by opaque Google `sub` identifiers, and players pick a display name per cabinet.
+- **Continuous 6-hour DVR timeline:** Scrub across auto-split `.mkv` chunks using fast, low-bandwidth 5-second JPEG sprite sheets. Tap **Flush Live Now** to split and index a set that just ended.
+- **Private 24-hour MP4 clips:** Drag Start/End handles (or tap **Last 2m / 5m / 15m / 30m** presets) to extract a lossless MP4 clip stored privately in Cloudflare R2 with automatic 24-hour expiration.
+- **No length cap:** Extract and download clips of any length inside your cab's retention window; the UI shows an amber warning above `14:55` because unverified YouTube accounts cap uploads at 15 minutes.
+- **Optional direct YouTube upload:** Connect `youtube.upload` only when you want to send a clip directly to your channel as `unlisted`. Raw video streams directly from the arcade PC to YouTube using a short-lived upload token minted per job.
+- **One-time invite codes & Join PINs:** Operators create arcades and invite co-admins with single-use invite codes, and protect cabinets with an optional Join PIN plus manual display-name approval.
+- **Minimal arcade PC footprint:** Only a revocable `cab_token` and local OBS WebSocket password live on the Windows PC, encrypted with Windows DPAPI (`CryptProtectData`).
 
 ---
 
@@ -44,57 +46,67 @@ Windows OBS PC (stream-cab-daemon.exe)
 
 No app install or arcade PC login is required—everything runs in your phone's browser.
 
-1. **Open your arcade's link:** Visit `https://stream.cab/<slug>` (shared by your arcade or club organizer), or enter the arcade slug at `https://stream.cab`. Your browser remembers recently visited arcades locally for quick access next time.
-2. **Sign in with Google:** Tap **Sign in with Google** and approve YouTube upload access (`openid`, `email`, `profile`, and `youtube.upload`) so Stream Cab can upload videos to your own channel.
-3. **Get allowlisted (if needed):** Access is controlled per cabinet so only approved players can pull footage. If you don't see your cabinet—or see an access-denied message—send your arcade organizer the **exact Google email address** you signed in with and ask them to add you to that cab's `allowed_emails` list. *(Staff who should remotely trigger replay saves can also be added to `trigger_emails`.)*
-4. **Pick your cabinet & find your run:** Choose your cabinet and browse replays saved in the last 48 hours. Each clip includes an end-of-clip JPEG thumbnail (usually the results screen) and a short ~1 MB 30× time-lapse of the last 5 minutes.
-5. **Upload to YouTube:** Tap **Upload to YouTube**. The arcade PC trims any excess over 14:55 from the **beginning** and uploads directly to your channel as an **unlisted** video.
-6. **Edit & share:** Open **YouTube Studio** to trim further, rename, or publish when ready.
+1. **Open your arcade's link:** Visit `https://stream.cab/<slug>` (shared by your arcade or club organizer), or enter the slug at `https://stream.cab`. Your browser remembers recently visited arcades locally for quick access next time.
+2. **Sign in with Google:** Tap **Sign in with Google**. Stream Cab requests `openid` **only**—zero email address, display name, or profile photo is shared with Stream Cab or your arcade.
+3. **Select a cabinet & request access:** Pick the cabinet you are playing on, enter a **per-cab display name** (what the cab admin will recognize), and enter the **Cab Join PIN** if one is posted on the machine.
+4. **Wait for cab admin approval:** A cab admin approves your display name once for that cabinet.
+5. **Scrub the timeline:** Browse the **6-hour** timeline of **5-second** sprite sheets. If your set just finished and hasn't rolled over yet, tap **Flush Live Now** to split the live `.mkv` chunk and index it right away.
+6. **Extract a private MP4 clip:** Drag the **Start** and **End** handles (or tap the **Last 2m**, **Last 5m**, **Last 15m**, or **Last 30m** presets) and extract your clip. There is **no length cap**—clips longer than **14:55** show an amber warning in case your YouTube account isn't verified for uploads over 15 minutes.
+7. **Preview, download, or upload to YouTube:** Preview and download your private MP4 from R2 (automatically deleted after 24 hours). Optionally connect **`youtube.upload`** to send the clip straight from the arcade PC to your personal YouTube channel as an **unlisted** video.
 
-**Privacy:** Your Google credentials never live on the arcade PC—the server mints a short-lived upload token per job—and preview thumbnails/time-lapses automatically delete after 48 hours. See `/privacy` and `/terms` on your instance for full details.
+**Privacy:** Your Google email, name, and profile picture are never requested or stored. YouTube upload tokens are encrypted at rest and never touch the arcade PC. Both 5-second sprite sheets and private extracted MP4 clips expire automatically after 24 hours. See `/privacy` and `/terms` on your instance for full details.
 
 ---
 
-## For Arcade Owners
+## For Arcade Operators
 
-A single arcade supports **multiple cabinets** out of the box, each with its own display name, `allowed_emails` / `trigger_emails` / `admin_emails` lists, revocable daemon token, and live health dashboard.
+A single arcade supports **multiple cabinets**, each with its own display name, optional Join PIN, per-cab member approvals, revocable daemon token, and live health dashboard.
 
-### 1. Create Your Arcade (Zero GCP Setup)
+### 1. Create Your Arcade & Invite Co-Admins
 
-1. Open **[`https://stream.cab/admin`](https://stream.cab/admin)** and sign in with Google.
-2. **Request creator approval** (first time only): send your exact Google email to the instance operator so they can approve your account as an arcade creator.
-3. Click **Create Arcade**, enter your **Arcade Name** and **URL Slug**, and save.
-   - Players use `https://stream.cab/<slug>`
-   - Staff manage cabs and allowlists at `https://stream.cab/admin`
+1. Open **[`https://stream.cab/admin`](https://stream.cab/admin)** and sign in with Google (`openid` only).
+2. Redeem a **one-time invite code** from the instance operator to create your arcade (name, slug, timezone, and clip title prefix).
+   - Players visit `https://stream.cab/<slug>`
+   - Operators manage cabs, members, and invites at `https://stream.cab/admin`
+3. Optionally generate one-time **Co-Admin invite codes** inside your arcade settings to grant trusted staff admin access without collecting email addresses.
 
-### 2. Add a Cabinet & Install the Windows Daemon
+### 2. Configure OBS for Continuous `.mkv` Recording
 
-Repeat these steps for each cabinet's Windows OBS PC:
+On each cabinet's Windows OBS PC, configure recording once:
 
-1. In **`https://stream.cab/admin`**, select your arcade and click **Create Cab & Generate Token**.
-2. Configure the cabinet's fields (editable anytime with no restart required):
-   - **Display Name:** Shown in the player cab picker
-   - **`allowed_emails`:** Players who can preview time-lapses and upload replays from this cab
-   - **`trigger_emails`:** Trusted staff who can remotely trigger OBS `SaveReplayBuffer`
-   - **`admin_emails`:** Cab-level admins who can monitor health, edit allowlists, and rotate its token
-3. Copy the one-time **Cab Daemon Token** (you can rotate it anytime).
-4. On that cabinet's Windows OBS PC (with OBS WebSocket enabled and Replay Buffer configured), run this one-liner in PowerShell:
+1. Open **Settings → Output**:
+   - **Output Mode:** `Advanced`
+   - Select the **Recording** tab
+   - **Recording Format:** `Matroska Video (.mkv)`
+   - **Video Encoder:** Select `(Use stream encoder)` if the PC is already streaming so recording adds **zero extra encoding overhead**.
+   - **Automatic File Splitting:** Enable splitting by time (e.g., every 5–15 minutes) so chunks close cleanly and index promptly.
+     > **Important:** Do **not** use Hybrid MP4 for automatic splitting—OBS has a known time-split bug with Hybrid MP4. Always use Matroska Video (`.mkv`).
+2. Open **Tools → WebSocket Server Settings** and enable the OBS WebSocket v5 server (default `ws://127.0.0.1:4455`).
+
+### 3. Create a Cabinet & Install the Windows Daemon
+
+Repeat these steps for each cabinet:
+
+1. In **`https://stream.cab/admin`**, create a cabinet and optionally set a **Join PIN** (post it on or near the machine so only players in the room request access).
+2. Copy the one-time **Cab Daemon Token** (you can rotate it anytime).
+3. On that cabinet's Windows OBS PC, run the installer one-liner in PowerShell:
 
 ```powershell
 irm https://raw.githubusercontent.com/kevinmost/stream-cab/main/scripts/install-daemon.ps1 | iex
 ```
 
-The installer downloads and SHA-256-verifies `stream-cab-daemon.exe` from GitHub Releases (or pins to `$env:STREAM_CAB_VERSION` if set), installs `ffmpeg` via `winget` if missing, seals your `cab_token` and `obs_ws_password` with Windows DPAPI, and registers a silent `conhost.exe --headless` startup Scheduled Task (`StreamCab-Daemon`).
+The installer downloads and SHA-256-verifies `stream-cab-daemon.exe` from GitHub Releases (or pins to `$env:STREAM_CAB_VERSION` if set), installs `ffmpeg` via `winget` if missing, runs the interactive DPAPI setup wizard (sealing `cab_token` and `obs_ws_password`), and registers a silent `conhost.exe --headless` startup Scheduled Task (`StreamCab-Daemon`).
 
-5. Back in **`https://stream.cab/admin`**, verify the cab shows green **Daemon Online**, **OBS Connected**, and **Replay Buffer Active** badges, and click **Test Trigger OBS Save** to confirm end-to-end replay saving.
+**Daemon defaults:**
+- **Local SSD retention:** `6` hours (configurable; older chunks are pruned safely)
+- **Auto-start recording:** `ON` (starts OBS recording automatically if stopped when OBS connects)
+- **Auto-updates:** Locked to match the Stream Cab server's exact GitHub release tag
 
-### 3. Optional: BYO YouTube OAuth Client (High-Volume Arcades)
+4. Back in **`https://stream.cab/admin`**, confirm the cabinet reports healthy daemon connectivity, active OBS recording, and split support.
 
-By default, every arcade shares the instance's Google OAuth client and YouTube Data API quota. If your arcade runs heavy daily traffic and wants its own isolated YouTube upload quota:
+### 4. Approve Players by Display Name
 
-1. Create a Google Cloud project with `youtube.googleapis.com` enabled and configure an **External** OAuth consent screen with scopes `openid`, `email`, `profile`, and `https://www.googleapis.com/auth/youtube.upload`.
-2. Publish the app on the **Audience** screen and create an **OAuth 2.0 Web application** client with Authorized redirect URI `https://stream.cab/auth/google/callback`.
-3. Paste your Client ID and Client Secret into your arcade's optional OAuth settings in **`https://stream.cab/admin`**. They are encrypted at rest with AES-256-GCM before being stored in Firestore.
+When players submit a join request from `https://stream.cab/<slug>`, they appear in the cabinet's **Members** list under their chosen **display name** (no email addresses are ever collected). Approve regulars, block bad actors, or promote trusted players to cab admin in one click.
 
 ### Logs & Troubleshooting
 
@@ -106,28 +118,30 @@ By default, every arcade shares the instance's Google OAuth client and YouTube D
 
 ---
 
-## Self-Hosting Your Own Multi-Tenant Instance
+## Self-Hosting Your Own Instance
 
-**Most arcades do not need to self-host.** Using `https://stream.cab/admin` handles hosting, previews, and TLS for you.
-
-To run your own multi-tenant Stream Cab instance on Cloud Run + Firestore + Cloudflare R2 (for example at `https://example.com`, or directly on `*.run.app`), **`mise` is the only tool prerequisite**—it manages pinned `go`, `node`, `pnpm`, `fnox`, `age`, `jq`, `python`, and hermetic `gcloud` (under `.gcloud/`), while secrets stay `age`-encrypted in [`fnox.toml`](fnox.toml):
+To deploy your own multi-tenant Stream Cab instance on Cloud Run + Firestore + Cloudflare R2, **`mise` is the only local tool prerequisite**—it manages pinned `go`, `node`, `pnpm`, `fnox`, `age`, `jq`, `python`, and hermetic `gcloud` (under `.gcloud/`), while secrets stay `age`-encrypted in [`fnox.toml`](fnox.toml):
 
 ```bash
 mise install
-mise run secrets:keygen                  # save ~/.config/fnox/stream-cab-age.txt in your password manager & GitHub secret FNOX_AGE_KEY
+mise run secrets:keygen                   # save ~/.config/fnox/stream-cab-age.txt in your password manager & GitHub secret FNOX_AGE_KEY
 fnox set HUB_GCP_PROJECT_ID
-fnox set HUB_ADMIN_EMAILS                # comma-separated super-admin Google emails
 # Optional custom domain (omit to use *.run.app):
-# fnox set HUB_BASE_URL                  # e.g. https://example.com
+# fnox set HUB_BASE_URL                   # e.g. https://example.com
 mise run gcloud:auth
-mise run hub:bootstrap-sa                # enables APIs, ensures Firestore, creates deployer SA & keyless GitHub OIDC WIF
-mise run fnox:store-cloudflare-token     # optional: auto-manage Cloudflare DNS records (DNS Only / Gray Cloud)
-mise run fnox:store-r2-credentials       # Cloudflare R2 bucket + 2-day lifecycle rule + scoped API token
-mise run fnox:store-gcloud-api-credentials # shared YouTube OAuth client (openid, email, profile, youtube.upload)
-mise run deploy                          # builds Dockerfile, syncs Secret Manager secrets, deploys Cloud Run & checks DNS/IAM
+mise run hub:bootstrap-sa                 # enables APIs, ensures Firestore, creates deployer SA & keyless GitHub OIDC WIF
+mise run fnox:store-cloudflare-token      # optional: auto-manage Cloudflare DNS records (DNS Only / Gray Cloud)
+mise run fnox:store-r2-credentials        # Cloudflare R2 bucket + 1-day (24h) lifecycle rule + scoped API token
+mise run fnox:store-gcloud-api-credentials # Google OAuth client (openid + youtube.upload ONLY)
+mise run deploy                           # builds Dockerfile, syncs Secret Manager secrets, deploys Cloud Run
+
+# Bootstrap your first super-admin (zero PII):
+# Visit <BASE_URL>/admin, sign in, copy your opaque Account ID (sub), then:
+fnox set HUB_SUPER_ADMIN_SUBS
+mise run deploy
 ```
 
-See **[docs/self-hosting.md](docs/self-hosting.md)** for the full walkthrough, custom domain DNS notes, GitHub Actions auto-deploy setup (`FNOX_AGE_KEY`), Google OAuth verification checklist, and environment variable reference.
+See **[docs/self-hosting.md](docs/self-hosting.md)** for the full walkthrough, custom domain DNS setup, GitHub Actions auto-deploy (`FNOX_AGE_KEY`), Google OAuth verification checklist, and environment variable reference.
 
 ---
 
@@ -142,7 +156,7 @@ mise install
 mise run web:install
 ```
 
-Run the server locally (uses SQLite + local disk preview blobs with zero GCP setup, reading optional OAuth, super-admin, and R2 settings from `fnox`):
+Run the server locally (SQLite + local disk blobs, reading optional OAuth, super-admin, and R2 settings from `fnox`):
 
 ```bash
 mise run dev
@@ -153,17 +167,17 @@ Or run the bare server without `fnox`:
 ```bash
 export GOOGLE_CLIENT_ID="..."
 export GOOGLE_CLIENT_SECRET="..."
-export SUPER_ADMIN_EMAILS="you@gmail.com"
+export SUPER_ADMIN_SUBS="..."   # copy your opaque Account ID (sub) from /admin after first sign-in
 mise run server:dev
 ```
 
-Run the Vite HMR dev server alongside the backend (proxies API calls to `http://localhost:8080`):
+Run the Vite HMR dev server alongside the backend:
 
 ```bash
 mise run web:dev
 ```
 
-Verify static checks, tests, and static builds:
+Verify checks, tests, and static builds:
 
 ```bash
 mise run lint

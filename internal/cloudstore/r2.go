@@ -6,12 +6,14 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -26,7 +28,7 @@ const (
 	emptyPayloadHash  = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 )
 
-var _ PresigningBlobStore = (*R2BlobStore)(nil)
+var _ MultipartBlobStore = (*R2BlobStore)(nil)
 
 // R2Config configures a Cloudflare R2 S3-compatible object store using AWS Signature V4.
 type R2Config struct {
@@ -197,16 +199,226 @@ func (r *R2BlobStore) Open(ctx context.Context, key string) (io.ReadCloser, stri
 
 // PresignGet returns a SigV4 query-string presigned GET URL using UNSIGNED-PAYLOAD.
 func (r *R2BlobStore) PresignGet(ctx context.Context, key string, expiry time.Duration) (string, error) {
-	return r.presign(http.MethodGet, key, expiry)
+	return r.presignWithParams(http.MethodGet, key, nil, expiry)
+}
+
+// PresignGetWithDisposition returns a SigV4 presigned GET URL overriding Content-Disposition when non-empty.
+func (r *R2BlobStore) PresignGetWithDisposition(ctx context.Context, key, contentDisposition string, expiry time.Duration) (string, error) {
+	var extra [][2]string
+	if strings.TrimSpace(contentDisposition) != "" {
+		extra = append(extra, [2]string{"response-content-disposition", contentDisposition})
+	}
+	return r.presignWithParams(http.MethodGet, key, extra, expiry)
 }
 
 // PresignPut returns a SigV4 query-string presigned PUT URL using UNSIGNED-PAYLOAD.
 // Only the host header is signed so uploaders never fail signature verification on minor Content-Type differences.
 func (r *R2BlobStore) PresignPut(ctx context.Context, key, contentType string, expiry time.Duration) (string, error) {
-	return r.presign(http.MethodPut, key, expiry)
+	return r.presignWithParams(http.MethodPut, key, nil, expiry)
 }
 
-func (r *R2BlobStore) presign(method, key string, expiry time.Duration) (string, error) {
+// CreateMultipartUpload initiates an S3/R2 multipart upload and returns its upload ID.
+func (r *R2BlobStore) CreateMultipartUpload(ctx context.Context, key, contentType string) (string, error) {
+	clean := cleanBlobKey(key)
+	if clean == "" {
+		return "", errors.New("blob key is required")
+	}
+	if strings.TrimSpace(contentType) == "" {
+		contentType = "application/octet-stream"
+	}
+	canonURI := r.canonicalURI(clean)
+	canonQuery := canonicalQueryString([][2]string{{"uploads", ""}})
+	targetURL := r.scheme + "://" + r.host + canonURI + "?" + canonQuery
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Host = r.host
+	req.Header.Set("Content-Type", contentType)
+	req.Header.Set("x-amz-content-sha256", emptyPayloadHash)
+
+	ts := r.now().UTC()
+	r.signRequest(req, canonURI, canonQuery, emptyPayloadHash, ts, []string{
+		"content-type",
+		"host",
+		"x-amz-content-sha256",
+		"x-amz-date",
+	})
+
+	resp, err := r.httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("R2 CreateMultipartUpload %q: %w", clean, err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", fmt.Errorf("R2 CreateMultipartUpload %q read body: %w", clean, err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("R2 CreateMultipartUpload %q HTTP %d: %s", clean, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var out struct {
+		UploadID string `xml:"UploadId"`
+	}
+	if err := xml.Unmarshal(body, &out); err != nil {
+		return "", fmt.Errorf("R2 CreateMultipartUpload %q decode XML: %w", clean, err)
+	}
+	if strings.TrimSpace(out.UploadID) == "" {
+		return "", fmt.Errorf("R2 CreateMultipartUpload %q missing UploadId", clean)
+	}
+	return out.UploadID, nil
+}
+
+// PresignUploadPart returns a SigV4 presigned PUT URL for one multipart upload part (1-based).
+func (r *R2BlobStore) PresignUploadPart(ctx context.Context, key, uploadID string, partNumber int, expiry time.Duration) (string, error) {
+	uploadID = strings.TrimSpace(uploadID)
+	if uploadID == "" {
+		return "", errors.New("upload ID is required")
+	}
+	if partNumber < 1 || partNumber > 10000 {
+		return "", fmt.Errorf("part number %d out of range [1, 10000]", partNumber)
+	}
+	extra := [][2]string{
+		{"partNumber", strconv.Itoa(partNumber)},
+		{"uploadId", uploadID},
+	}
+	return r.presignWithParams(http.MethodPut, key, extra, expiry)
+}
+
+// CompleteMultipartUpload finalizes an S3/R2 multipart upload from its uploaded part ETags.
+func (r *R2BlobStore) CompleteMultipartUpload(ctx context.Context, key, uploadID string, parts []CompletedPart) error {
+	clean := cleanBlobKey(key)
+	if clean == "" {
+		return errors.New("blob key is required")
+	}
+	uploadID = strings.TrimSpace(uploadID)
+	if uploadID == "" {
+		return errors.New("upload ID is required")
+	}
+	if len(parts) == 0 {
+		return errors.New("at least one completed part is required")
+	}
+
+	sortedParts := make([]CompletedPart, len(parts))
+	copy(sortedParts, parts)
+	sort.Slice(sortedParts, func(i, j int) bool {
+		return sortedParts[i].PartNumber < sortedParts[j].PartNumber
+	})
+
+	type xmlPart struct {
+		PartNumber int    `xml:"PartNumber"`
+		ETag       string `xml:"ETag"`
+	}
+	type xmlComplete struct {
+		XMLName xml.Name  `xml:"CompleteMultipartUpload"`
+		Parts   []xmlPart `xml:"Part"`
+	}
+	reqXML := xmlComplete{Parts: make([]xmlPart, len(sortedParts))}
+	for i, p := range sortedParts {
+		if p.PartNumber < 1 || p.PartNumber > 10000 {
+			return fmt.Errorf("part number %d out of range [1, 10000]", p.PartNumber)
+		}
+		etag := strings.TrimSpace(p.ETag)
+		if etag == "" {
+			return fmt.Errorf("part %d missing ETag", p.PartNumber)
+		}
+		reqXML.Parts[i] = xmlPart{PartNumber: p.PartNumber, ETag: etag}
+	}
+	payload, err := xml.Marshal(reqXML)
+	if err != nil {
+		return fmt.Errorf("marshal CompleteMultipartUpload XML: %w", err)
+	}
+	sum := sha256.Sum256(payload)
+	payloadHash := hex.EncodeToString(sum[:])
+
+	canonURI := r.canonicalURI(clean)
+	canonQuery := canonicalQueryString([][2]string{{"uploadId", uploadID}})
+	targetURL := r.scheme + "://" + r.host + canonURI + "?" + canonQuery
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.ContentLength = int64(len(payload))
+	req.Host = r.host
+	req.Header.Set("Content-Type", "application/xml")
+	req.Header.Set("x-amz-content-sha256", payloadHash)
+
+	ts := r.now().UTC()
+	r.signRequest(req, canonURI, canonQuery, payloadHash, ts, []string{
+		"content-type",
+		"host",
+		"x-amz-content-sha256",
+		"x-amz-date",
+	})
+
+	resp, err := r.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("R2 CompleteMultipartUpload %q: %w", clean, err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return fmt.Errorf("R2 CompleteMultipartUpload %q read body: %w", clean, err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("R2 CompleteMultipartUpload %q HTTP %d: %s", clean, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	if bytes.Contains(body, []byte("<Error>")) {
+		var xmlErr struct {
+			Code    string `xml:"Code"`
+			Message string `xml:"Message"`
+		}
+		if err := xml.Unmarshal(body, &xmlErr); err == nil && (xmlErr.Code != "" || xmlErr.Message != "") {
+			return fmt.Errorf("R2 CompleteMultipartUpload %q error (%s): %s", clean, xmlErr.Code, xmlErr.Message)
+		}
+		return fmt.Errorf("R2 CompleteMultipartUpload %q returned error body: %s", clean, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
+// AbortMultipartUpload cancels an in-progress S3/R2 multipart upload (treating 404 as already gone).
+func (r *R2BlobStore) AbortMultipartUpload(ctx context.Context, key, uploadID string) error {
+	clean := cleanBlobKey(key)
+	if clean == "" {
+		return errors.New("blob key is required")
+	}
+	uploadID = strings.TrimSpace(uploadID)
+	if uploadID == "" {
+		return errors.New("upload ID is required")
+	}
+	canonURI := r.canonicalURI(clean)
+	canonQuery := canonicalQueryString([][2]string{{"uploadId", uploadID}})
+	targetURL := r.scheme + "://" + r.host + canonURI + "?" + canonQuery
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, targetURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Host = r.host
+	req.Header.Set("x-amz-content-sha256", emptyPayloadHash)
+
+	ts := r.now().UTC()
+	r.signRequest(req, canonURI, canonQuery, emptyPayloadHash, ts, []string{
+		"host",
+		"x-amz-content-sha256",
+		"x-amz-date",
+	})
+
+	resp, err := r.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("R2 AbortMultipartUpload %q: %w", clean, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	return fmt.Errorf("R2 AbortMultipartUpload %q HTTP %d: %s", clean, resp.StatusCode, strings.TrimSpace(string(snippet)))
+}
+
+func (r *R2BlobStore) presignWithParams(method, key string, extraParams [][2]string, expiry time.Duration) (string, error) {
 	clean := cleanBlobKey(key)
 	if clean == "" {
 		return "", errors.New("blob key is required")
@@ -228,13 +440,15 @@ func (r *R2BlobStore) presign(method, key string, expiry time.Duration) (string,
 	scope := credentialScope(dateStamp)
 	canonURI := r.canonicalURI(clean)
 
-	params := [][2]string{
-		{"X-Amz-Algorithm", r2Algorithm},
-		{"X-Amz-Credential", r.accessKeyID + "/" + scope},
-		{"X-Amz-Date", amzDate},
-		{"X-Amz-Expires", fmt.Sprintf("%d", expiresSec)},
-		{"X-Amz-SignedHeaders", "host"},
-	}
+	params := make([][2]string, 0, 5+len(extraParams))
+	params = append(params,
+		[2]string{"X-Amz-Algorithm", r2Algorithm},
+		[2]string{"X-Amz-Credential", r.accessKeyID + "/" + scope},
+		[2]string{"X-Amz-Date", amzDate},
+		[2]string{"X-Amz-Expires", fmt.Sprintf("%d", expiresSec)},
+		[2]string{"X-Amz-SignedHeaders", "host"},
+	)
+	params = append(params, extraParams...)
 	canonQuery := canonicalQueryString(params)
 	canonHeaders := "host:" + r.host + "\n"
 	canonReq := strings.Join([]string{

@@ -5,9 +5,15 @@ import { createRoot } from "react-dom/client";
 
 import { BrandHeader } from "../components/BrandHeader";
 import { APIError, platformAPI } from "../lib/api";
-import { copyToClipboard, parseHubPageConfig, slugify } from "../lib/hub";
+import {
+  copyToClipboard,
+  formatExpiresIn,
+  formatRelativeTime,
+  parseHubPageConfig,
+  slugify,
+} from "../lib/hub";
 import { detectTimezone, ensureTimezoneOption, getSortedTimezones } from "../lib/timezones";
-import type { PlatformArcadeSummary, PlatformMeResponse } from "../types";
+import type { InviteCodeItem, PlatformArcadeSummary, PlatformMeResponse } from "../types";
 
 const AUTH_ERROR_MESSAGES: Record<string, string> = {
   access_denied: "Google sign-in was canceled.",
@@ -15,18 +21,6 @@ const AUTH_ERROR_MESSAGES: Record<string, string> = {
   invalid_state: "Login verification failed — please try signing in again.",
   exchange_failed: "Could not complete Google sign-in. Please check server OAuth configuration.",
 };
-
-function parseEmailList(raw: string): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const part of raw.split(/[\r\n,]+/)) {
-    const email = part.trim().toLowerCase();
-    if (!email || seen.has(email)) continue;
-    seen.add(email);
-    out.push(email);
-  }
-  return out;
-}
 
 function GoogleIcon() {
   return (
@@ -57,6 +51,32 @@ type SlugStatus =
   | { state: "available"; slug: string }
   | { state: "unavailable"; slug: string; message: string };
 
+type RedeemTab = "create" | "coadmin";
+
+function inviteStatus(inv: InviteCodeItem): { label: string; className: string; active: boolean } {
+  if (inv.redeemed_at && !inv.redeemed_at.startsWith("0001-")) {
+    return {
+      label: `Redeemed ${formatRelativeTime(inv.redeemed_at)}`,
+      className: "border-border-strong bg-elevated text-muted",
+      active: false,
+    };
+  }
+  const exp = new Date(inv.expires_at).getTime();
+  if (!Number.isNaN(exp) && exp < Date.now()) {
+    return {
+      label: "Expired",
+      className: "border-danger/30 bg-danger/10 text-red-200",
+      active: false,
+    };
+  }
+  const inLabel = formatExpiresIn(inv.expires_at);
+  return {
+    label: inLabel ? `Active · expires ${inLabel}` : "Active",
+    className: "border-ok/35 bg-ok/12 text-emerald-200",
+    active: true,
+  };
+}
+
 function ArcadeCard({
   arcade,
   host,
@@ -73,16 +93,7 @@ function ArcadeCard({
   return (
     <li className="flex flex-col gap-3 py-3.5 first:pt-0 last:pb-0 sm:flex-row sm:items-center sm:justify-between">
       <div className="min-w-0">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="truncate text-sm font-semibold text-ink">
-            {arcade.name || arcade.slug}
-          </span>
-          {arcade.has_custom_oauth ? (
-            <span className="rounded-full border border-indigo-400/35 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-medium text-indigo-200">
-              Custom OAuth
-            </span>
-          ) : null}
-        </div>
+        <div className="truncate text-sm font-semibold text-ink">{arcade.name || arcade.slug}</div>
         <div className="mt-0.5 truncate font-mono text-xs text-subtle">
           {host}/{arcade.slug}
           {arcade.timezone ? ` · ${arcade.timezone}` : ""}
@@ -129,42 +140,39 @@ function AdminHomeApp() {
   const [me, setMe] = useState<PlatformMeResponse | null>(null);
   const [error, setError] = useState("");
   const [status, setStatus] = useState("");
-  const [avatarFailed, setAvatarFailed] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
-  const [emailCopied, setEmailCopied] = useState(false);
+  const [subCopied, setSubCopied] = useState(false);
+
+  // Redeem Invite Code panel
+  const [redeemTab, setRedeemTab] = useState<RedeemTab>("create");
 
   // Create arcade form state
+  const [createInviteCode, setCreateInviteCode] = useState("");
   const [name, setName] = useState("");
   const [slug, setSlug] = useState("");
   const [slugEditedManually, setSlugEditedManually] = useState(false);
   const [slugStatus, setSlugStatus] = useState<SlugStatus>({ state: "idle" });
   const [timezone, setTimezone] = useState(detectedTZ);
   const [titlePrefix, setTitlePrefix] = useState("Cab Replay");
-  const [adminEmailsText, setAdminEmailsText] = useState("");
   const [creating, setCreating] = useState(false);
 
-  // Super-admin state
-  const [creatorsText, setCreatorsText] = useState("");
-  const [savingCreators, setSavingCreators] = useState(false);
-  const [creatorsStatus, setCreatorsStatus] = useState<{ kind: "ok" | "err"; text: string } | null>(
-    null,
-  );
+  // Co-Admin redeem state
+  const [coAdminCode, setCoAdminCode] = useState("");
+  const [redeemingCoAdmin, setRedeemingCoAdmin] = useState(false);
+
+  // Super-Admin invite codes state
+  const [newInviteLabel, setNewInviteLabel] = useState("");
+  const [generatingInvite, setGeneratingInvite] = useState(false);
+  const [freshInviteCode, setFreshInviteCode] = useState("");
+  const [copiedCode, setCopiedCode] = useState("");
+  const [revokingCodes, setRevokingCodes] = useState<Record<string, boolean>>({});
   const [deletingSlugs, setDeletingSlugs] = useState<Record<string, boolean>>({});
 
   const slugCheckSeqRef = useRef(0);
-  const adminPrefilledRef = useRef(false);
 
   const loadMe = useCallback(async () => {
     const data = await platformAPI.getMe();
     setMe(data);
-    setAvatarFailed(false);
-    if (data.authenticated && data.user?.email && !adminPrefilledRef.current) {
-      adminPrefilledRef.current = true;
-      setAdminEmailsText(data.user.email);
-    }
-    if (data.is_super_admin) {
-      setCreatorsText((data.approved_creators || []).join("\n"));
-    }
   }, []);
 
   useEffect(() => {
@@ -192,7 +200,7 @@ function AdminHomeApp() {
 
   // Debounced live slug availability check
   useEffect(() => {
-    if (!me?.authenticated || !me.can_create_arcade) {
+    if (!me?.authenticated || redeemTab !== "create") {
       setSlugStatus({ state: "idle" });
       return;
     }
@@ -230,7 +238,7 @@ function AdminHomeApp() {
     }, 280);
 
     return () => window.clearTimeout(timer);
-  }, [me?.authenticated, me?.can_create_arcade, slug]);
+  }, [me?.authenticated, redeemTab, slug]);
 
   function handleNameChange(value: string) {
     setName(value);
@@ -244,12 +252,20 @@ function AdminHomeApp() {
     setSlug(value.toLowerCase().replace(/[^a-z0-9-]/g, ""));
   }
 
-  async function handleCopyEmail() {
-    const email = me?.user?.email || "";
-    if (!email) return;
-    if (await copyToClipboard(email)) {
-      setEmailCopied(true);
-      window.setTimeout(() => setEmailCopied(false), 1500);
+  async function handleCopySub() {
+    const sub = me?.user?.sub || "";
+    if (!sub) return;
+    if (await copyToClipboard(sub)) {
+      setSubCopied(true);
+      window.setTimeout(() => setSubCopied(false), 1500);
+    }
+  }
+
+  async function handleCopyCode(code: string) {
+    if (!code) return;
+    if (await copyToClipboard(code)) {
+      setCopiedCode(code);
+      window.setTimeout(() => setCopiedCode((curr) => (curr === code ? "" : curr)), 1500);
     }
   }
 
@@ -267,11 +283,15 @@ function AdminHomeApp() {
     setError("");
     setStatus("");
 
+    const cleanCode = createInviteCode.trim().toUpperCase();
     const cleanName = name.trim();
     const cleanSlug = slug.trim().toLowerCase();
     const cleanPrefix = titlePrefix.trim() || "Cab Replay";
-    const adminEmails = parseEmailList(adminEmailsText);
 
+    if (!me?.is_super_admin && !cleanCode) {
+      setError("Enter a one-time arcade creation invite code.");
+      return;
+    }
     if (!cleanName) {
       setError("Enter an arcade name.");
       return;
@@ -288,11 +308,11 @@ function AdminHomeApp() {
     setCreating(true);
     try {
       const res = await platformAPI.createArcade({
+        invite_code: cleanCode,
         name: cleanName,
         slug: cleanSlug,
         timezone,
         title_prefix: cleanPrefix,
-        admin_emails: adminEmails,
       });
       window.location.href = `/admin/${encodeURIComponent(res.arcade.slug)}`;
     } catch (err) {
@@ -305,27 +325,67 @@ function AdminHomeApp() {
     }
   }
 
-  async function handleSaveApprovedCreators(e: FormEvent<HTMLFormElement>) {
+  async function handleRedeemCoAdmin(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    setCreatorsStatus(null);
-    setSavingCreators(true);
+    setError("");
+    setStatus("");
+    const cleanCode = coAdminCode.trim().toUpperCase();
+    if (!cleanCode) {
+      setError("Enter an arcade Co-Admin invite code.");
+      return;
+    }
+    setRedeemingCoAdmin(true);
     try {
-      const emails = parseEmailList(creatorsText);
-      const res = await platformAPI.setApprovedCreators(emails);
-      const normalized = res.approved_creators || [];
-      setCreatorsText(normalized.join("\n"));
-      setMe((prev) => (prev ? { ...prev, approved_creators: normalized } : prev));
-      setCreatorsStatus({
-        kind: "ok",
-        text: `Saved ${normalized.length} approved creator ${normalized.length === 1 ? "email" : "emails"}.`,
-      });
+      const res = await platformAPI.redeemCoAdmin(cleanCode);
+      window.location.href = `/admin/${encodeURIComponent(res.arcade.slug)}`;
     } catch (err) {
-      setCreatorsStatus({
-        kind: "err",
-        text: err instanceof Error ? err.message : "Failed to save approved creators.",
-      });
+      setError(err instanceof Error ? err.message : "Could not redeem Co-Admin invite code.");
+      setRedeemingCoAdmin(false);
+    }
+  }
+
+  async function handleGenerateInvite(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    setError("");
+    setStatus("");
+    setGeneratingInvite(true);
+    try {
+      const { invite } = await platformAPI.createInvite(newInviteLabel.trim());
+      setNewInviteLabel("");
+      setFreshInviteCode(invite.code);
+      setMe((prev) =>
+        prev ? { ...prev, invite_codes: [invite, ...(prev.invite_codes || [])] } : prev,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to generate invite code.");
     } finally {
-      setSavingCreators(false);
+      setGeneratingInvite(false);
+    }
+  }
+
+  async function handleRevokeInvite(code: string) {
+    setError("");
+    setStatus("");
+    setRevokingCodes((prev) => ({ ...prev, [code]: true }));
+    try {
+      await platformAPI.deleteInvite(code);
+      setMe((prev) =>
+        prev
+          ? {
+              ...prev,
+              invite_codes: (prev.invite_codes || []).filter((inv) => inv.code !== code),
+            }
+          : prev,
+      );
+      if (freshInviteCode === code) setFreshInviteCode("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to revoke invite code.");
+    } finally {
+      setRevokingCodes((prev) => {
+        const next = { ...prev };
+        delete next[code];
+        return next;
+      });
     }
   }
 
@@ -358,13 +418,14 @@ function AdminHomeApp() {
   const user = me?.user;
   const myArcades = me?.my_arcades || [];
   const allArcades = me?.all_arcades || [];
+  const inviteCodes = me?.invite_codes || [];
   const signInHref = "/auth/google/login?return_to=/admin&scope=signin";
 
   return (
     <main className="mx-auto flex min-h-screen w-full max-w-3xl flex-col px-4 py-10 sm:px-6 sm:py-12">
       <BrandHeader
         title="Stream Cab Admin"
-        subtitle="Create and manage arcades, cabinets, and player allowlists"
+        subtitle="Create and manage arcades, cabinets, and member requests"
       />
 
       {error ? (
@@ -407,11 +468,10 @@ function AdminHomeApp() {
         <section className="rounded-2xl border border-border bg-surface p-6 shadow-xl shadow-black/25 sm:p-8">
           <h2 className="text-xl font-bold tracking-tight text-ink">Sign in to manage arcades</h2>
           <p className="mt-2 max-w-2xl text-sm leading-relaxed text-muted">
-            Sign in with your Google account to view arcades you manage or create a new one. Only
-            basic profile information (<code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">openid</code>,{" "}
-            <code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">email</code>,{" "}
-            <code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">profile</code>) is
-            requested here — YouTube upload permission is only asked when a player uploads a replay.
+            Sign in with Google to view arcades you manage, redeem an invite code, or join as a
+            Co-Admin. Only{" "}
+            <code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">openid</code> is
+            requested — Stream Cab never asks for your email, name, or profile photo.
           </p>
 
           {me && !me.oauth_configured ? (
@@ -439,45 +499,57 @@ function AdminHomeApp() {
         </section>
       ) : (
         <div className="space-y-5">
-          {/* Signed-in user bar */}
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border bg-surface px-4 py-3 shadow-md shadow-black/20">
-            <div className="flex min-w-0 items-center gap-3">
-              {user.picture && !avatarFailed ? (
-                <img
-                  src={user.picture}
-                  alt=""
-                  referrerPolicy="no-referrer"
-                  onError={() => setAvatarFailed(true)}
-                  className="h-9 w-9 shrink-0 rounded-full border border-border object-cover"
-                />
-              ) : (
-                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-border bg-elevated text-xs font-bold text-ink">
-                  {(user.name || user.email || "?").charAt(0).toUpperCase()}
+          {/* Zero-PII signed-in session bar with copyable Account ID (sub) */}
+          <div className="space-y-3 rounded-2xl border border-border bg-surface px-4 py-3.5 shadow-md shadow-black/20">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex min-w-0 items-center gap-3">
+                <div
+                  aria-hidden="true"
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-indigo-400/35 bg-indigo-500/15 text-xs font-bold text-indigo-200"
+                >
+                  ID
                 </div>
-              )}
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="truncate text-sm font-semibold text-ink">
-                    {user.name || user.email}
-                  </span>
-                  {me.is_super_admin ? (
-                    <span className="rounded-full border border-indigo-400/40 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-semibold text-indigo-200">
-                      Super-Admin
-                    </span>
-                  ) : null}
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-semibold text-ink">Signed in</span>
+                    {me.is_super_admin ? (
+                      <span className="rounded-full border border-indigo-400/40 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-semibold text-indigo-200">
+                        Super-Admin
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="text-xs text-muted">
+                    Zero Google profile data stored (opaque{" "}
+                    <code className="font-mono text-ink">openid</code> session)
+                  </div>
                 </div>
-                <div className="truncate text-xs text-muted">{user.email}</div>
               </div>
+
+              <button
+                type="button"
+                disabled={signingOut}
+                onClick={() => void handleSignOut()}
+                className="rounded-xl border border-border bg-bg px-3 py-1.5 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {signingOut ? "Signing out…" : "Sign out"}
+              </button>
             </div>
 
-            <button
-              type="button"
-              disabled={signingOut}
-              onClick={() => void handleSignOut()}
-              className="rounded-xl border border-border bg-bg px-3 py-1.5 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {signingOut ? "Signing out…" : "Sign out"}
-            </button>
+            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border bg-bg px-3 py-2">
+              <span className="shrink-0 text-[11px] font-medium text-subtle">
+                Account ID (<code className="font-mono text-muted">sub</code>):
+              </span>
+              <code className="min-w-0 flex-1 break-all font-mono text-xs text-ink">
+                {user.sub}
+              </code>
+              <button
+                type="button"
+                onClick={() => void handleCopySub()}
+                className="shrink-0 rounded-lg border border-border-strong bg-elevated px-2.5 py-1 text-[11px] font-medium text-ink transition hover:bg-border"
+              >
+                {subCopied ? "Copied ✓" : "Copy"}
+              </button>
+            </div>
           </div>
 
           {/* Your Arcades */}
@@ -491,7 +563,8 @@ function AdminHomeApp() {
 
             {myArcades.length === 0 ? (
               <p className="mt-3 text-sm text-muted">
-                You aren&apos;t listed as an admin or owner on any arcades yet.
+                You aren&apos;t an owner or Co-Admin on any arcades yet. Redeem an invite code below
+                to get started.
               </p>
             ) : (
               <ul className="mt-4 divide-y divide-border">
@@ -502,16 +575,71 @@ function AdminHomeApp() {
             )}
           </section>
 
-          {/* Create New Arcade OR allowlist notice */}
-          {me.can_create_arcade ? (
-            <section className="rounded-2xl border border-indigo-400/30 bg-gradient-to-br from-indigo-500/10 via-surface to-surface p-5 shadow-lg shadow-black/20 sm:p-6">
-              <h2 className="text-base font-semibold text-ink">Create New Arcade</h2>
-              <p className="mt-1 text-xs text-muted">
-                Launch a new unlisted arcade immediately on this instance. Your arcade uses the
-                shared YouTube OAuth client by default — no Google Cloud setup required.
-              </p>
+          {/* Redeem Invite Code panel */}
+          <section className="rounded-2xl border border-indigo-400/30 bg-gradient-to-br from-indigo-500/10 via-surface to-surface p-5 shadow-lg shadow-black/20 sm:p-6">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold text-ink">Redeem Invite Code</h2>
+                <p className="mt-0.5 text-xs text-muted">
+                  Use a one-time code to launch a new arcade or join an existing one as Co-Admin.
+                </p>
+              </div>
+            </div>
 
-              <form onSubmit={(e) => void handleCreateArcade(e)} className="mt-4 space-y-4">
+            {/* Segmented mode toggle */}
+            <div className="mt-4 inline-flex rounded-xl border border-border bg-bg p-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setRedeemTab("create");
+                  setError("");
+                }}
+                className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                  redeemTab === "create"
+                    ? "bg-accent text-white shadow-sm"
+                    : "text-muted hover:text-ink"
+                }`}
+              >
+                Create a New Arcade
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setRedeemTab("coadmin");
+                  setError("");
+                }}
+                className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                  redeemTab === "coadmin"
+                    ? "bg-accent text-white shadow-sm"
+                    : "text-muted hover:text-ink"
+                }`}
+              >
+                Join as Arcade Co-Admin
+              </button>
+            </div>
+
+            {redeemTab === "create" ? (
+              <form onSubmit={(e) => void handleCreateArcade(e)} className="mt-5 space-y-4">
+                <label className="block space-y-1.5">
+                  <span className="text-xs font-medium text-muted">
+                    Invite Code{" "}
+                    {me.is_super_admin ? (
+                      <span className="text-indigo-300">(Optional for Super-Admin)</span>
+                    ) : null}
+                  </span>
+                  <input
+                    type="text"
+                    required={!me.is_super_admin}
+                    value={createInviteCode}
+                    onChange={(e) => setCreateInviteCode(e.target.value.toUpperCase())}
+                    placeholder={me.is_super_admin ? "Optional — leave blank to skip" : "SC-XXXX-XXXX"}
+                    autoComplete="off"
+                    autoCapitalize="characters"
+                    spellCheck={false}
+                    className="w-full rounded-xl border border-border-strong bg-elevated px-3.5 py-2.5 font-mono text-sm tracking-wider text-ink placeholder:tracking-normal placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
+                  />
+                </label>
+
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                   <label className="block space-y-1.5">
                     <span className="text-xs font-medium text-muted">Arcade Name</span>
@@ -559,7 +687,7 @@ function AdminHomeApp() {
 
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                   <label className="block space-y-1.5">
-                    <span className="text-xs font-medium text-muted">Timezone</span>
+                    <span className="text-xs font-medium text-muted">IANA Timezone</span>
                     <select
                       value={timezone}
                       onChange={(e) => setTimezone(e.target.value)}
@@ -574,7 +702,7 @@ function AdminHomeApp() {
                   </label>
 
                   <label className="block space-y-1.5">
-                    <span className="text-xs font-medium text-muted">Replay Title Prefix</span>
+                    <span className="text-xs font-medium text-muted">Default Title Prefix</span>
                     <input
                       type="text"
                       maxLength={60}
@@ -585,19 +713,6 @@ function AdminHomeApp() {
                     />
                   </label>
                 </div>
-
-                <label className="block space-y-1.5">
-                  <span className="text-xs font-medium text-muted">
-                    Admin Google Emails (one per line or comma-separated)
-                  </span>
-                  <textarea
-                    rows={2}
-                    value={adminEmailsText}
-                    onChange={(e) => setAdminEmailsText(e.target.value)}
-                    placeholder="you@example.com"
-                    className="w-full rounded-xl border border-border-strong bg-elevated px-3.5 py-2 font-mono text-xs text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
-                  />
-                </label>
 
                 <button
                   type="submit"
@@ -611,28 +726,37 @@ function AdminHomeApp() {
                   {creating ? "Creating Arcade…" : "Create Arcade"}
                 </button>
               </form>
-            </section>
-          ) : (
-            <section className="rounded-2xl border border-border bg-surface p-5 shadow-lg shadow-black/20 sm:p-6">
-              <h2 className="text-base font-semibold text-ink">Arcade Creation Is Allowlist-Only</h2>
-              <p className="mt-1.5 text-sm leading-relaxed text-muted">
-                Creating new arcades on this instance is currently restricted to approved creators.
-                Send your Google email below to the instance administrator to request access.
-              </p>
-              <div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-border bg-bg px-3.5 py-2.5">
-                <code className="min-w-0 flex-1 break-all font-mono text-xs text-ink">
-                  {user.email}
-                </code>
+            ) : (
+              <form onSubmit={(e) => void handleRedeemCoAdmin(e)} className="mt-5 space-y-4">
+                <label className="block max-w-md space-y-1.5">
+                  <span className="text-xs font-medium text-muted">Co-Admin Invite Code</span>
+                  <input
+                    type="text"
+                    required
+                    value={coAdminCode}
+                    onChange={(e) => setCoAdminCode(e.target.value.toUpperCase())}
+                    placeholder="SC-XXXX-XXXX"
+                    autoComplete="off"
+                    autoCapitalize="characters"
+                    spellCheck={false}
+                    className="w-full rounded-xl border border-border-strong bg-elevated px-3.5 py-2.5 font-mono text-sm tracking-wider text-ink placeholder:tracking-normal placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
+                  />
+                  <span className="block text-[11px] text-subtle">
+                    Ask the arcade owner to generate a one-time Co-Admin invite code from their
+                    arcade admin page.
+                  </span>
+                </label>
+
                 <button
-                  type="button"
-                  onClick={() => void handleCopyEmail()}
-                  className="shrink-0 rounded-lg border border-border-strong bg-elevated px-3 py-1 text-xs font-medium text-ink transition hover:bg-border"
+                  type="submit"
+                  disabled={redeemingCoAdmin}
+                  className="inline-flex items-center justify-center rounded-xl bg-accent px-5 py-2.5 text-sm font-semibold text-white shadow-sm shadow-accent/25 transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-55"
                 >
-                  {emailCopied ? "Copied ✓" : "Copy Email"}
+                  {redeemingCoAdmin ? "Joining Arcade…" : "Join as Co-Admin"}
                 </button>
-              </div>
-            </section>
-          )}
+              </form>
+            )}
+          </section>
 
           {/* Super-Admin controls */}
           {me.is_super_admin ? (
@@ -640,45 +764,105 @@ function AdminHomeApp() {
               <div>
                 <h2 className="text-base font-semibold text-ink">Super-Admin</h2>
                 <p className="mt-0.5 text-xs text-muted">
-                  Manage who can create new arcades and oversee every arcade on this instance.
+                  Issue one-time arcade creation invite codes and oversee every arcade on this
+                  instance.
                 </p>
               </div>
 
-              <form onSubmit={(e) => void handleSaveApprovedCreators(e)} className="space-y-3">
-                <label className="block space-y-1.5">
-                  <span className="text-xs font-medium text-muted">
-                    Approved Creators (Google emails, comma or newline-separated)
-                  </span>
-                  <textarea
-                    rows={4}
-                    value={creatorsText}
-                    onChange={(e) => setCreatorsText(e.target.value)}
-                    placeholder="owner@example.com"
-                    className="w-full rounded-xl border border-border-strong bg-bg px-3.5 py-2.5 font-mono text-xs text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
+              {/* Generate arcade_create invites */}
+              <div className="space-y-3">
+                <h3 className="text-sm font-semibold text-ink">Arcade Creation Invite Codes</h3>
+                <form
+                  onSubmit={(e) => void handleGenerateInvite(e)}
+                  className="flex flex-col gap-2 sm:flex-row"
+                >
+                  <input
+                    type="text"
+                    maxLength={60}
+                    value={newInviteLabel}
+                    onChange={(e) => setNewInviteLabel(e.target.value)}
+                    placeholder="Optional label (e.g. Round1 Downtown)"
+                    className="min-w-0 flex-1 rounded-xl border border-border-strong bg-bg px-3.5 py-2 text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
                   />
-                </label>
-
-                <div className="flex flex-wrap items-center gap-3">
                   <button
                     type="submit"
-                    disabled={savingCreators}
-                    className="rounded-xl bg-accent px-4 py-2 text-xs font-semibold text-white transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-55"
+                    disabled={generatingInvite}
+                    className="shrink-0 rounded-xl bg-accent px-4 py-2 text-xs font-semibold text-white transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-55"
                   >
-                    {savingCreators ? "Saving…" : "Save Approved Creators"}
+                    {generatingInvite ? "Generating…" : "Generate Invite Code"}
                   </button>
-                  {creatorsStatus ? (
-                    <span
-                      role="status"
-                      className={`text-xs ${
-                        creatorsStatus.kind === "ok" ? "text-emerald-300" : "text-red-300"
-                      }`}
-                    >
-                      {creatorsStatus.text}
-                    </span>
-                  ) : null}
-                </div>
-              </form>
+                </form>
 
+                {freshInviteCode ? (
+                  <div className="flex flex-wrap items-center gap-2 rounded-xl border border-ok/35 bg-ok/10 px-3.5 py-2.5">
+                    <span className="text-xs text-emerald-200">New code:</span>
+                    <code className="flex-1 font-mono text-sm font-semibold tracking-wider text-white">
+                      {freshInviteCode}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyCode(freshInviteCode)}
+                      className="rounded-lg border border-ok/40 bg-elevated px-3 py-1 text-xs font-medium text-ink transition hover:bg-border"
+                    >
+                      {copiedCode === freshInviteCode ? "Copied ✓" : "Copy Code"}
+                    </button>
+                  </div>
+                ) : null}
+
+                {inviteCodes.length === 0 ? (
+                  <p className="text-xs text-subtle">No invite codes issued yet.</p>
+                ) : (
+                  <ul className="divide-y divide-border rounded-xl border border-border bg-bg/50">
+                    {inviteCodes.map((inv) => {
+                      const st = inviteStatus(inv);
+                      const revoking = Boolean(revokingCodes[inv.code]);
+                      return (
+                        <li
+                          key={inv.code}
+                          className="flex flex-wrap items-center justify-between gap-2.5 px-3 py-2.5"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <code className="font-mono text-xs font-semibold text-ink">
+                                {inv.code}
+                              </code>
+                              <span
+                                className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${st.className}`}
+                              >
+                                {st.label}
+                              </span>
+                            </div>
+                            {inv.label ? (
+                              <div className="mt-0.5 truncate text-xs text-subtle">{inv.label}</div>
+                            ) : null}
+                          </div>
+                          {st.active ? (
+                            <div className="flex shrink-0 items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => void handleCopyCode(inv.code)}
+                                className="rounded-lg border border-border-strong bg-elevated px-2.5 py-1 text-[11px] font-medium text-ink transition hover:bg-border"
+                              >
+                                {copiedCode === inv.code ? "Copied ✓" : "Copy"}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={revoking}
+                                onClick={() => void handleRevokeInvite(inv.code)}
+                                className="rounded-lg border border-danger/40 bg-danger/15 px-2.5 py-1 text-[11px] font-semibold text-red-200 transition hover:bg-danger/25 disabled:cursor-not-allowed disabled:opacity-50"
+                              >
+                                {revoking ? "Revoking…" : "Revoke"}
+                              </button>
+                            </div>
+                          ) : null}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </div>
+
+              {/* All Arcades */}
               <div className="border-t border-border pt-5">
                 <div className="flex items-baseline justify-between gap-2">
                   <h3 className="text-sm font-semibold text-ink">All Arcades</h3>

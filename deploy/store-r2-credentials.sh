@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Guided setup for Cloudflare R2 S3-compatible credentials used to store
-# 48-hour replay thumbnails and time-lapse previews.
+# 24-hour 5-second timeline sprite sheets and private extracted MP4 clips.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -11,20 +11,20 @@ cd "${REPO_ROOT}"
 DEFAULT_BUCKET="${R2_BUCKET:-stream-cab-previews}"
 
 cat <<EOF
-=== Stream Cab — Cloudflare R2 Preview Storage Setup ===
+=== Stream Cab — Cloudflare R2 Media Storage Setup ===
 
-Cloudflare R2 stores 48-hour replay thumbnails and short 30x time-lapse previews
-with zero egress fees.
+Cloudflare R2 stores 24-hour 5-second timeline sprite sheets and private
+extracted MP4 clips with zero egress fees.
 
 1. Create an R2 bucket:
    - Open Cloudflare Dashboard -> R2 Object Storage -> "Create bucket"
    - Suggested name: ${DEFAULT_BUCKET}
    - Keep default location (Automatic) and Standard storage class.
 
-2. Add a 2-day Object Lifecycle Rule (auto-deletes old previews):
+2. Add a 1-day Object Lifecycle Rule (auto-deletes old sprite sheets & clips):
    - Open your bucket -> "Settings" -> "Object lifecycle rules" -> "Add rule"
-   - Name: expire-previews-48h
-   - Action: Delete uploaded objects after 2 days (48 hours)
+   - Name: expire-media-24h
+   - Action: Delete uploaded objects after 1 day (24 hours)
    - Save the rule.
 
 3. Create a scoped R2 API Token:

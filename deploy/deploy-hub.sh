@@ -42,7 +42,7 @@ PROJECT_ID="${HUB_GCP_PROJECT_ID:?Set HUB_GCP_PROJECT_ID in fnox.toml}"
 REGION="${HUB_GCP_REGION:-us-central1}"
 SERVICE_NAME="${HUB_SERVICE_NAME:-stream-cab-hub}"
 GITHUB_REPO="${GITHUB_REPO:-kevinmost/stream-cab}"
-HUB_ADMIN_EMAILS="${HUB_ADMIN_EMAILS:-}"
+HUB_SUPER_ADMIN_SUBS="${HUB_SUPER_ADMIN_SUBS:-}"
 R2_BUCKET="${R2_BUCKET:-stream-cab-previews}"
 AR_REPO="cloud-run-source-deploy"
 IMAGE_URI="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/${SERVICE_NAME}:latest"
@@ -208,7 +208,7 @@ ENV_PAIRS=(
   "STORE_BACKEND=firestore"
   "GCP_PROJECT_ID=${PROJECT_ID}"
   "GITHUB_REPO=${GITHUB_REPO}"
-  "SUPER_ADMIN_EMAILS=${HUB_ADMIN_EMAILS}"
+  "SUPER_ADMIN_SUBS=${HUB_SUPER_ADMIN_SUBS}"
 )
 if [ -n "${BASE_URL}" ]; then
   ENV_PAIRS+=("PUBLIC_BASE_URL=${BASE_URL}")
@@ -228,12 +228,12 @@ if [ -n "${R2_ACCOUNT_ID:-}" ] && [ -n "${R2_ACCESS_KEY_ID:-}" ] && [ -n "${R2_S
   )
 else
   echo "WARN: R2_ACCOUNT_ID / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY are not all set." >&2
-  echo "      Previews will fall back to ephemeral /tmp/data-server/blobs until you run:" >&2
+  echo "      Sprite sheets and clips will fall back to ephemeral /tmp/data-server/blobs until you run:" >&2
   echo "        mise run fnox:store-r2-credentials" >&2
 fi
 
 # Join with '|' using gcloud's custom delimiter syntax (^|^) so commas in
-# SUPER_ADMIN_EMAILS are preserved verbatim.
+# SUPER_ADMIN_SUBS are preserved verbatim.
 ENV_JOINED="^|^$(IFS='|'; echo "${ENV_PAIRS[*]}")"
 SECRET_ARGS=()
 if [ "${#SECRET_PAIRS[@]}" -gt 0 ]; then
@@ -590,6 +590,16 @@ if [ -n "${BASE_URL}" ]; then
   echo ""
   echo "OAuth Authorized redirect URI for ${SERVICE_NAME}:"
   echo "  ${BASE_URL}/auth/google/callback"
+fi
+
+if [ -z "${HUB_SUPER_ADMIN_SUBS}" ]; then
+  ADMIN_URL="${BASE_URL:-${RUN_URL:-<BASE_URL>}}/admin"
+  echo ""
+  echo "Next step — bootstrap your first super-admin (zero Google PII):"
+  echo "  1. Visit ${ADMIN_URL} and sign in with Google."
+  echo "  2. Copy your opaque Account ID (sub)."
+  echo "  3. Run: fnox set HUB_SUPER_ADMIN_SUBS"
+  echo "  4. Re-run: mise run deploy"
 fi
 
 if [ "${PUBLIC_ACCESS_BLOCKED}" = "true" ]; then

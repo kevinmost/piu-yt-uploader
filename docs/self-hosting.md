@@ -2,15 +2,13 @@
 
 This guide walks through deploying your own multi-tenant Stream Cab instance on **Google Cloud Run + Firestore + Cloudflare R2** (for example at `https://example.com`, or directly on the default `*.run.app` URL).
 
-Most arcades do **not** need to self-host—an operator can run a single instance serving many arcades, each with isolated slugs, cabs, allowlists, and optional BYO YouTube OAuth clients.
-
 ## 1. Prerequisites
 
 **`mise` is the only local tool prerequisite.** All other tooling (`go`, `node`, `pnpm`, `fnox`, `age`, `jq`, `python`, and a hermetic `gcloud` isolated under `.gcloud/`) is pinned in [`mise.toml`](../mise.toml).
 
 You will need:
 - A Google Cloud project with billing enabled
-- A Cloudflare account (free tier) for R2 preview storage (optional locally; recommended in production so previews persist across Cloud Run restarts with zero egress fees)
+- A Cloudflare account (free tier) for R2 storage (optional locally; recommended in production so sprite sheets and extracted clips persist across Cloud Run restarts with zero egress fees)
 - Optional: a custom domain (e.g., `https://example.com`). If managed on Cloudflare DNS, `mise run deploy` can configure records automatically.
 
 Install the pinned toolchain and web dependencies:
@@ -37,12 +35,10 @@ Project configuration and encrypted secrets live in [`fnox.toml`](../fnox.toml) 
 2. Set your core deployment values:
    ```bash
    fnox set HUB_GCP_PROJECT_ID     # your GCP project ID
-   fnox set HUB_ADMIN_EMAILS       # comma-separated super-admin Google emails
    # Optional custom domain (omit to run on the Cloud Run *.run.app URL):
    fnox set HUB_BASE_URL           # e.g. https://example.com
    ```
-
-   `HUB_ADMIN_EMAILS` is passed to Cloud Run as `SUPER_ADMIN_EMAILS`. Super-admins can approve arcade creators and manage any arcade.
+   *(You will populate `HUB_SUPER_ADMIN_SUBS` right after your first deploy by signing in once and copying your opaque Google `sub` ID—see [Section 6](#bootstrapping-hub_super_admin_subs).)*
 
 3. Check that your `fnox` configuration parses cleanly:
    ```bash
@@ -63,9 +59,9 @@ The guided script prompts for a **Zone → DNS → Edit** token scoped to your s
 
 ---
 
-## 4. Cloudflare R2 Preview Storage (48-Hour Auto-Expiring)
+## 4. Cloudflare R2 Media Storage (1-Day / 24-Hour Auto-Expiring)
 
-Cloudflare R2 stores end-of-clip JPEG thumbnails and short 30× time-lapse previews with zero egress fees. Run:
+Cloudflare R2 stores 5-second timeline sprite sheets and private extracted MP4 clips with zero egress fees. Run:
 
 ```bash
 mise run fnox:store-r2-credentials
@@ -73,17 +69,17 @@ mise run fnox:store-r2-credentials
 
 The script guides you through:
 1. Creating an R2 bucket (default: `stream-cab-previews`).
-2. Adding an **Object Lifecycle Rule** that **deletes uploaded objects after 2 days (48 hours)**.
+2. Adding an **Object Lifecycle Rule** (`expire-media-24h`) that **deletes uploaded objects after 1 day (24 hours)**.
 3. Creating a scoped **R2 API Token** with **Object Read & Write** permissions restricted to that bucket.
 4. Encrypting `R2_ACCOUNT_ID`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, and `R2_SECRET_ACCESS_KEY` into `fnox.toml`.
 
-If you skip this step, Cloud Run still deploys, but previews fall back to ephemeral `/tmp/data-server/blobs` storage (cleared whenever a container scales down or restarts).
+If you skip this step, Cloud Run still deploys, but sprite sheets and clips fall back to ephemeral `/tmp/data-server/blobs` storage (cleared whenever a container scales down or restarts).
 
 ---
 
-## 5. Shared Google OAuth 2.0 Web Client
+## 5. Google OAuth 2.0 Web Client (`openid` + `youtube.upload` Only)
 
-Stream Cab uses a single shared Google OAuth client for sign-in and unlisted YouTube uploads (high-volume arcades can optionally configure a BYO OAuth client inside `/admin`).
+Stream Cab requests **zero Google PII**—only `openid` for sign-in and `https://www.googleapis.com/auth/youtube.upload` when a player opts to upload directly to YouTube. **`email` and `profile` are NOT requested.**
 
 If you are using a custom domain, set `HUB_BASE_URL` first. If you are using `*.run.app`, run `mise run deploy` once first so the Cloud Run URL exists, then come back to this step.
 
@@ -98,10 +94,8 @@ Configure the Google Auth Platform consent screen and Web Client using the exact
   - Home page: `https://example.com`
   - Privacy policy: `https://example.com/privacy`
   - Terms of service: `https://example.com/terms`
-- **Data Access scopes (ONLY these four):**
+- **Data Access scopes (add ONLY these two — do NOT add `email` or `profile`):**
   - `openid`
-  - `email`
-  - `profile`
   - `https://www.googleapis.com/auth/youtube.upload`
 - **Audience:** Click **Publish App** and confirm so the app is **In production**. Leaving it in **Testing** blocks everyone with `Error 403: access_denied` unless manually listed as a Test User.
 - **OAuth 2.0 Web application client:**
@@ -132,13 +126,13 @@ This script:
 - Creates a deployer service account and grants deployer + runtime IAM roles (`roles/datastore.user`, Cloud Build, Artifact Registry, Secret Manager, Cloud Run)
 - Sets up keyless GitHub Actions **Workload Identity Federation** (no static service account JSON keys) and encrypts `HUB_WIF_PROVIDER` and `HUB_DEPLOYER_SA` into `fnox.toml`
 
-Now deploy Stream Cab to Cloud Run:
+Deploy Stream Cab to Cloud Run:
 
 ```bash
 mise run deploy
 ```
 
-(`mise run hub:deploy` is kept as an alias for `mise run deploy`.)
+(`mise run hub:deploy` is an alias for `mise run deploy`.)
 
 On every deploy, `deploy/deploy-hub.sh`:
 1. Enables required APIs, including `youtube.googleapis.com` and `firestore.googleapis.com`.
@@ -147,10 +141,25 @@ On every deploy, `deploy/deploy-hub.sh`:
 4. Auto-ensures a persistent 32-byte hex AES-GCM encryption key secret (`stream-cab-encryption-key`) in Secret Manager—created **once** if missing and **never overwritten**—and binds `ENCRYPTION_KEY_HEX` to Cloud Run.
 5. Syncs `HUB_GOOGLE_CLIENT_ID` / `HUB_GOOGLE_CLIENT_SECRET` to Secret Manager (`GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`).
 6. If R2 secrets are configured, syncs `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` to Secret Manager and sets `R2_ACCOUNT_ID` and `R2_BUCKET`.
-7. Deploys Cloud Run with `STORE_BACKEND=firestore`, `GCP_PROJECT_ID`, `PUBLIC_BASE_URL`, `SUPER_ADMIN_EMAILS`, and `GITHUB_REPO`.
+7. Deploys Cloud Run with `STORE_BACKEND=firestore`, `GCP_PROJECT_ID`, `PUBLIC_BASE_URL`, `SUPER_ADMIN_SUBS`, and `GITHUB_REPO`.
 8. Verifies public invoker access (`allUsers` → `roles/run.invoker`), alerting if a Google Workspace org policy blocks it.
 9. Checks/creates the Cloud Run domain mapping (when `HUB_BASE_URL` is a custom domain) and auto-syncs Cloudflare DNS records in **DNS Only** mode if `HUB_CLOUDFLARE_API_TOKEN` is set.
-10. Prints the exact OAuth Authorized redirect URI (`<PUBLIC_BASE_URL>/auth/google/callback`).
+10. Prints the exact OAuth Authorized redirect URI (`<PUBLIC_BASE_URL>/auth/google/callback`) and a bootstrap reminder if `HUB_SUPER_ADMIN_SUBS` is empty.
+
+### Bootstrapping `HUB_SUPER_ADMIN_SUBS`
+
+Because Stream Cab does not collect Google email addresses, super-admins are identified by their opaque Google `sub` Account ID:
+
+1. After your first deploy, visit `https://example.com/admin` (or your `*.run.app/admin` URL).
+2. Sign in with Google (`openid` only).
+3. Copy your opaque **Account ID (`sub`)** displayed on `/admin`.
+4. Encrypt it into `fnox.toml` (comma-separate multiple `sub` IDs if needed) and redeploy:
+   ```bash
+   fnox set HUB_SUPER_ADMIN_SUBS
+   mise run deploy
+   ```
+
+Super-admins can generate one-time `arcade_create` invite codes and manage all arcades on the instance.
 
 ### Automatic Deploys via GitHub Actions
 
@@ -160,8 +169,8 @@ Pushes to `main` touching `cmd/server/**`, `internal/**`, `web/**`, `Dockerfile`
 
 ### Custom Domain & TLS Notes
 
-- **Apex vs subdomain:** Apex domains (e.g., `example.com`) map to Cloud Run `A`/`AAAA` records (`@`); subdomains (e.g., `replays.example.com`) map to a `CNAME` record (`ghs.googlehosted.com`).
-- **Cloudflare Proxy Status:** Keep records set to **DNS Only (Gray Cloud)** during Google-managed TLS certificate provisioning (typically 5–15 minutes).
+- **Apex vs subdomain:** Apex domains (e.g., `example.com`) map to Cloud Run `A`/`AAAA` records (`@`); subdomains (e.g., `dvr.example.com`) map to a `CNAME` record (`ghs.googlehosted.com`).
+- **Cloudflare Proxy Status:** Keep records set to **DNS Only (Gray Cloud)** during Google-managed TLS certificate provisioning (typically 5–15 minutes). If you enable Orange Cloud later, set Cloudflare SSL/TLS mode to **Full (strict)**.
 - **Domain verification with a service account:** Creating a brand-new Cloud Run domain mapping requires Google Search Console ownership verification, which a CI service account cannot perform. Run the one-time `gcloud beta run domain-mappings create` command printed by `mise run deploy` using your personal Google account.
 
 ---
@@ -173,17 +182,17 @@ Publishing your app on the **Audience** screen immediately enables production si
 To remove the 100-user cap, hide the warning screen, and support YouTube Brand Accounts, complete Google's free **Sensitive Scope verification** for `https://www.googleapis.com/auth/youtube.upload`:
 
 - [ ] **Homepage live** at `https://example.com` clearly describing what Stream Cab does and linking to the Privacy Policy and Terms of Service.
-- [ ] **Privacy Policy live** at `https://example.com/privacy` explaining Google Sign-In scopes, unlisted YouTube uploads, encrypted token storage, 48-hour preview deletion, and user data deletion/revocation steps.
+- [ ] **Privacy Policy live** at `https://example.com/privacy` explaining `openid` + optional `youtube.upload` (no `email` or `profile` collected), encrypted token storage, 24-hour R2 deletion of sprite sheets and clips, and user data deletion/revocation steps.
 - [ ] **Terms of Service live** at `https://example.com/terms`.
 - [ ] **Domain verified** in Google Search Console under the same Google account that owns the GCP project.
 - [ ] **Branding matches** the exact app name, logo (optional), support email, and links (`https://example.com`, `/privacy`, `/terms`).
-- [ ] **Scopes minimized** to ONLY `openid`, `email`, `profile`, and `https://www.googleapis.com/auth/youtube.upload` (do not request unused sensitive/restricted scopes).
+- [ ] **Scopes minimized** to ONLY `openid` and `https://www.googleapis.com/auth/youtube.upload` (do **not** request `email`, `profile`, or unused sensitive/restricted scopes).
 - [ ] **Demo video recorded** (unlisted YouTube video) showing:
-  1. Navigating to your homepage and clicking **Sign in with Google**.
-  2. The Google OAuth consent screen clearly showing the URL bar, app name, and `youtube.upload` scope (in English).
-  3. Selecting a saved replay preview and triggering an unlisted YouTube upload.
-  4. The uploaded unlisted video appearing on the user's YouTube channel.
-- [ ] **Scope justification written** concisely explaining why `youtube.upload` is needed (uploading the player's own selected arcade replay as an unlisted video directly to their personal YouTube channel).
+  1. Navigating to your homepage and clicking **Sign in with Google** (`openid`).
+  2. Scrubbing a cabinet's 5-second sprite-sheet timeline and extracting a private MP4 clip.
+  3. Connecting `youtube.upload` on the Google OAuth consent screen (clearly showing the URL bar, app name, and `youtube.upload` scope in English).
+  4. Uploading the clip as an unlisted video and confirming it appears on the user's YouTube channel.
+- [ ] **Scope justification written** concisely explaining why `youtube.upload` is needed (uploading the player's own extracted arcade clip as an unlisted video directly to their personal YouTube channel).
 
 ---
 
@@ -193,18 +202,23 @@ To remove the 100-user cap, hide the warning screen, and support YouTube Brand A
 | --- | --- | --- | --- |
 | `STORE_BACKEND` | No | `firestore` if `GCP_PROJECT_ID` is set, else `sqlite` | Persistence backend (`firestore` or `sqlite`). |
 | `GCP_PROJECT_ID` | Firestore only | — | GCP project hosting Firestore. |
+| `FIRESTORE_DATABASE_ID` | No | `(default)` | Optional Firestore database ID. |
 | `PUBLIC_BASE_URL` | Production | `http://localhost:<PORT>` | Public origin used for OAuth callbacks and links (e.g., `https://example.com`). |
-| `SUPER_ADMIN_EMAILS` | Recommended | — | Comma-separated Google emails allowed to approve arcade creators and manage all arcades. |
-| `GOOGLE_CLIENT_ID` | Yes (for OAuth) | — | Shared Google OAuth 2.0 Web Client ID (Secret Manager in prod). |
-| `GOOGLE_CLIENT_SECRET` | Yes (for OAuth) | — | Shared Google OAuth 2.0 Web Client Secret (Secret Manager in prod). |
-| `ENCRYPTION_KEY_HEX` | Production | auto-generated file in `DATA_DIR` | 32-byte (64 hex chars) AES-256-GCM key for encrypting tokens and BYO OAuth secrets (`stream-cab-encryption-key` in Secret Manager). |
-| `R2_ACCOUNT_ID` | Recommended in prod | — | Cloudflare Account ID for R2 S3-compatible preview storage. |
-| `R2_BUCKET` | No | `stream-cab-previews` | Cloudflare R2 bucket name for 48-hour thumbnails & time-lapses. |
+| `SUPER_ADMIN_SUBS` | Recommended | — | Comma-separated opaque Google `sub` IDs allowed to mint `arcade_create` invite codes and manage all arcades. |
+| `GOOGLE_CLIENT_ID` | Yes (for OAuth) | — | Google OAuth 2.0 Web Client ID (Secret Manager in prod). |
+| `GOOGLE_CLIENT_SECRET` | Yes (for OAuth) | — | Google OAuth 2.0 Web Client Secret (Secret Manager in prod). |
+| `ENCRYPTION_KEY_HEX` | Production | auto-generated file in `DATA_DIR` | 32-byte (64 hex chars) AES-256-GCM key for encrypting YouTube refresh tokens (`stream-cab-encryption-key` in Secret Manager). |
+| `R2_ACCOUNT_ID` | Recommended in prod | — | Cloudflare Account ID for R2 S3-compatible media storage. |
+| `R2_BUCKET` | No | `stream-cab-previews` | Cloudflare R2 bucket name for 24-hour sprite sheets and private MP4 clips. |
 | `R2_ACCESS_KEY_ID` | Recommended in prod | — | Cloudflare R2 Access Key ID (Secret Manager in prod). |
 | `R2_SECRET_ACCESS_KEY` | Recommended in prod | — | Cloudflare R2 Secret Access Key (Secret Manager in prod). |
-| `GITHUB_REPO` | No | `kevinmost/stream-cab` | GitHub repository (`owner/repo`) used for daemon installer links and release metadata. |
-| `DATA_DIR` | Local / fallback | `./data-server` (`/tmp/data-server` in container) | Directory for SQLite DB and ephemeral fallback preview blobs. |
+| `R2_ENDPOINT` | No | derived from `R2_ACCOUNT_ID` | Optional custom S3-compatible endpoint URL for R2 testing/overrides. |
+| `GITHUB_REPO` | No | `kevinmost/stream-cab` | GitHub repository (`owner/repo`) used for daemon installer links and release tag lookup. |
+| `DATA_DIR` | Local / fallback | `./data-server` (`/tmp/data-server` in container) | Directory for SQLite DB and ephemeral fallback blob storage. |
 | `PORT` | No | `8080` | HTTP listen port. |
+| `COOKIE_SECURE` | No | `true` when `PUBLIC_BASE_URL` is `https://` | Override `Secure` attribute on session/OAuth cookies. |
+| `DAEMON_IDLE_POLL_SEC` | No | `15` | Daemon heartbeat interval when no viewer or active work is queued. |
+| `DAEMON_ACTIVE_POLL_SEC` | No | `2` | Daemon heartbeat interval when a timeline, clip, or command is active. |
 | `LOG_LEVEL` | No | `info` | Structured JSON log verbosity (`debug`, `info`, `warn`, `error`). |
 
 ### Useful Operations

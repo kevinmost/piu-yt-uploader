@@ -3,11 +3,11 @@ package cloudserver
 import (
 	"bytes"
 	"encoding/json"
-	"mime/multipart"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -41,9 +41,9 @@ func newAdminTestHarness(t *testing.T, extraCfg func(*Config)) *adminTestHarness
 			})
 		case "/userinfo":
 			users := map[string]map[string]any{
-				"Bearer tok-super":    {"sub": "sub-super", "email": "super@example.com", "name": "Super Admin"},
-				"Bearer tok-creator":  {"sub": "sub-creator", "email": "creator@example.com", "name": "Creator"},
-				"Bearer tok-admin-a":  {"sub": "sub-admin-a", "email": "admina@example.com", "name": "Admin A"},
+				"Bearer tok-super":    {"sub": "sub-super", "email": "super@example.com", "name": "Super"},
+				"Bearer tok-operator": {"sub": "sub-operator", "email": "operator@example.com", "name": "Operator"},
+				"Bearer tok-coadmin":  {"sub": "sub-coadmin", "email": "coadmin@example.com", "name": "CoAdmin"},
 				"Bearer tok-admin-b":  {"sub": "sub-admin-b", "email": "adminb@example.com", "name": "Admin B"},
 				"Bearer tok-cabadmin": {"sub": "sub-cabadmin", "email": "cabadmin@example.com", "name": "Cab Admin"},
 				"Bearer tok-player-a": {"sub": "sub-player-a", "email": "playera@example.com", "name": "Player A"},
@@ -93,13 +93,12 @@ func newAdminTestHarness(t *testing.T, extraCfg func(*Config)) *adminTestHarness
 	}
 
 	cfg := Config{
-		SuperAdmins:   []string{"super@example.com"},
-		PublicBaseURL: "http://cloud.local",
-		SessionTTL:    24 * time.Hour,
-		ReplayMaxAge:  48 * time.Hour,
-		IdlePollSec:   15,
-		ActivePollSec: 2,
-		ActiveWindow:  5 * time.Minute,
+		SuperAdminSubs: []string{"sub-super"},
+		PublicBaseURL:  "http://cloud.local",
+		SessionTTL:     24 * time.Hour,
+		IdlePollSec:    15,
+		ActivePollSec:  2,
+		ActiveWindow:   5 * time.Minute,
 	}
 	if extraCfg != nil {
 		extraCfg(&cfg)
@@ -162,99 +161,90 @@ func (h *adminTestHarness) daemonHeartbeat(token string, body map[string]any) (*
 	return resp, parsed
 }
 
-func (h *adminTestHarness) daemonUploadReplay(token, replayID string, recordedAt time.Time) {
-	h.t.Helper()
-	var buf bytes.Buffer
-	mw := multipart.NewWriter(&buf)
-	metaJSON, _ := json.Marshal(cloudstore.ReplayMeta{
-		Filename:    replayID + ".mp4",
-		SizeBytes:   123456,
-		DurationSec: 120,
-		RecordedAt:  recordedAt,
-	})
-	_ = mw.WriteField("meta", string(metaJSON))
-	_ = mw.Close()
-
-	req, _ := http.NewRequest(http.MethodPost, h.server.URL+"/daemon/v1/replays/"+replayID, &buf)
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", mw.FormDataContentType())
-	resp, err := h.server.Client().Do(req)
-	if err != nil {
-		h.t.Fatalf("upload replay %s: %v", replayID, err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		h.t.Fatalf("upload replay %s status = %d, want 200", replayID, resp.StatusCode)
-	}
-}
-
 type overviewPayload struct {
-	Arcade        adminArcadeView   `json:"arcade"`
-	IsArcadeAdmin bool              `json:"is_arcade_admin"`
-	Cabs          []adminCabView    `json:"cabs"`
-	RecentUsers   []cloudstore.User `json:"recent_users"`
+	Arcade         adminArcadeView         `json:"arcade"`
+	IsArcadeAdmin  bool                    `json:"is_arcade_admin"`
+	IsArcadeOwner  bool                    `json:"is_arcade_owner"`
+	CoAdminInvites []cloudstore.InviteCode `json:"coadmin_invites"`
+	Cabs           []adminCabView          `json:"cabs"`
 }
 
-func (h *adminTestHarness) getOverview(cl *http.Client, slug string) (int, overviewPayload) {
+func (h *adminTestHarness) getOverview(cl *http.Client, slug string) (int, overviewPayload, string) {
 	h.t.Helper()
 	resp, err := cl.Get(h.server.URL + "/api/arcades/" + slug + "/admin/overview")
 	if err != nil {
 		h.t.Fatalf("GET overview: %v", err)
 	}
 	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
 	var out overviewPayload
-	_ = json.NewDecoder(resp.Body).Decode(&out)
-	return resp.StatusCode, out
+	_ = json.Unmarshal(raw, &out)
+	return resp.StatusCode, out, string(raw)
 }
 
-func TestApprovedCreatorsAndArcadeLifecycle(t *testing.T) {
+func TestInviteCodesCoAdminRedemptionAndArcadeLifecycle(t *testing.T) {
 	h := newAdminTestHarness(t, nil)
 	superCl := h.loginAs("super")
-	creatorCl := h.loginAs("creator")
+	opCl := h.loginAs("operator")
+	coAdminCl := h.loginAs("coadmin")
 	playerCl := h.loginAs("player-a")
 
-	// Unapproved creator cannot create arcades and does not see super-admin fields.
-	meResp, _ := creatorCl.Get(h.server.URL + "/api/platform/me")
+	// Non-super does not see invite_codes or all_arcades and cannot mint/revoke platform invites.
+	meResp, _ := opCl.Get(h.server.URL + "/api/platform/me")
 	var meBefore map[string]any
 	_ = json.NewDecoder(meResp.Body).Decode(&meBefore)
 	_ = meResp.Body.Close()
-	if meBefore["can_create_arcade"] != false || meBefore["is_super_admin"] != false {
-		t.Fatalf("unexpected creator platform/me: %+v", meBefore)
+	if meBefore["is_super_admin"] != false {
+		t.Fatalf("expected is_super_admin=false, got %+v", meBefore)
 	}
-	if _, hasApproved := meBefore["approved_creators"]; hasApproved {
-		t.Fatal("non-super must not receive approved_creators")
+	if _, has := meBefore["invite_codes"]; has {
+		t.Fatal("non-super must not see invite_codes")
 	}
-	if code := h.createArcade(creatorCl, `{"name":"Blocked Arc","slug":"blocked-arc"}`); code != http.StatusForbidden {
-		t.Fatalf("unapproved create arcade status = %d, want 403", code)
+	if _, has := meBefore["all_arcades"]; has {
+		t.Fatal("non-super must not see all_arcades")
 	}
-
-	// Non-super cannot update approved creators list.
-	badApprove, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/platform/approved-creators",
-		bytes.NewBufferString(`{"emails":["creator@example.com"]}`))
-	badApproveResp, _ := creatorCl.Do(badApprove)
-	_ = badApproveResp.Body.Close()
-	if badApproveResp.StatusCode != http.StatusForbidden {
-		t.Fatalf("non-super PUT approved-creators = %d, want 403", badApproveResp.StatusCode)
+	badMint, _ := opCl.Post(h.server.URL+"/api/platform/invites", "application/json", bytes.NewBufferString(`{"label":"Nope"}`))
+	_ = badMint.Body.Close()
+	if badMint.StatusCode != http.StatusForbidden {
+		t.Fatalf("non-super create invite = %d, want 403", badMint.StatusCode)
 	}
 
-	// Super-admin approves creator@example.com.
-	appReq, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/platform/approved-creators",
-		bytes.NewBufferString(`{"emails":[" Creator@Example.com "]}`))
-	appResp, err := superCl.Do(appReq)
-	if err != nil || appResp.StatusCode != http.StatusOK {
-		t.Fatalf("approve creator failed: status=%v err=%v", appResp.StatusCode, err)
+	// Super creates and revokes an invite.
+	revResp, _ := superCl.Post(h.server.URL+"/api/platform/invites", "application/json", bytes.NewBufferString(`{"label":"Revoke Me"}`))
+	var revOut struct {
+		Invite cloudstore.InviteCode `json:"invite"`
 	}
-	_ = appResp.Body.Close()
+	_ = json.NewDecoder(revResp.Body).Decode(&revOut)
+	_ = revResp.Body.Close()
+	if revResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create revoke invite = %d, want 201", revResp.StatusCode)
+	}
+	delInvReq, _ := http.NewRequest(http.MethodDelete, h.server.URL+"/api/platform/invites/"+revOut.Invite.Code, nil)
+	delInvResp, _ := superCl.Do(delInvReq)
+	_ = delInvResp.Body.Close()
+	if delInvResp.StatusCode != http.StatusOK {
+		t.Fatalf("delete invite = %d, want 200", delInvResp.StatusCode)
+	}
+	if code := h.createArcade(opCl, `{"invite_code":"`+revOut.Invite.Code+`","name":"Fail","slug":"fail-arc"}`); code != http.StatusForbidden {
+		t.Fatalf("revoked invite redeem = %d, want 403", code)
+	}
 
-	// Creator checks slug availability: reserved -> unavailable, fresh -> available.
-	chkReserved, _ := creatorCl.Get(h.server.URL + "/api/platform/slug-check?slug=admin")
+	// Super creates active invite; slug check works.
+	invResp, _ := superCl.Post(h.server.URL+"/api/platform/invites", "application/json", bytes.NewBufferString(`{"label":"Fresh Op"}`))
+	var invOut struct {
+		Invite cloudstore.InviteCode `json:"invite"`
+	}
+	_ = json.NewDecoder(invResp.Body).Decode(&invOut)
+	_ = invResp.Body.Close()
+
+	chkReserved, _ := opCl.Get(h.server.URL + "/api/platform/slug-check?slug=admin")
 	var chkResBody map[string]any
 	_ = json.NewDecoder(chkReserved.Body).Decode(&chkResBody)
 	_ = chkReserved.Body.Close()
 	if chkResBody["available"] != false {
 		t.Fatalf("reserved slug should be unavailable: %+v", chkResBody)
 	}
-	chkOK, _ := creatorCl.Get(h.server.URL + "/api/platform/slug-check?slug=fresh-arc")
+	chkOK, _ := opCl.Get(h.server.URL + "/api/platform/slug-check?slug=fresh-arc")
 	var chkOKBody map[string]any
 	_ = json.NewDecoder(chkOK.Body).Decode(&chkOKBody)
 	_ = chkOK.Body.Close()
@@ -262,40 +252,73 @@ func TestApprovedCreatorsAndArcadeLifecycle(t *testing.T) {
 		t.Fatalf("fresh slug should be available: %+v", chkOKBody)
 	}
 
-	// Creator creates arcade; duplicate slug returns 409.
-	if code := h.createArcade(creatorCl, `{"name":"Fresh Arc","slug":"fresh-arc","timezone":"America/New_York","title_prefix":"Fresh"}`); code != http.StatusCreated {
+	// Invalid slug does NOT burn the invite code.
+	if code := h.createArcade(opCl, `{"invite_code":"`+invOut.Invite.Code+`","name":"Bad Slug","slug":"admin"}`); code != http.StatusBadRequest {
+		t.Fatalf("reserved slug create = %d, want 400", code)
+	}
+	// Valid create succeeds.
+	if code := h.createArcade(opCl, `{"invite_code":"`+invOut.Invite.Code+`","name":"Fresh Arc","slug":"fresh-arc","timezone":"America/New_York","title_prefix":"Fresh"}`); code != http.StatusCreated {
 		t.Fatalf("approved create arcade = %d, want 201", code)
 	}
-	if code := h.createArcade(creatorCl, `{"name":"Dup Arc","slug":"fresh-arc"}`); code != http.StatusConflict {
-		t.Fatalf("duplicate create arcade = %d, want 409", code)
-	}
-
-	// Super-admin sees all_arcades and approved_creators.
+	// Super-admin sees all_arcades and invite_codes.
 	sMeResp, _ := superCl.Get(h.server.URL + "/api/platform/me")
 	var sMe map[string]any
 	_ = json.NewDecoder(sMeResp.Body).Decode(&sMe)
 	_ = sMeResp.Body.Close()
-	if sMe["is_super_admin"] != true || len(sMe["all_arcades"].([]any)) != 1 {
+	if sMe["is_super_admin"] != true || len(sMe["all_arcades"].([]any)) != 1 || len(sMe["invite_codes"].([]any)) != 1 {
 		t.Fatalf("unexpected super platform/me: %+v", sMe)
 	}
 
-	// Create a cab inside fresh-arc.
-	cCode, cabTok := h.createCab(creatorCl, "fresh-arc", `{"id":"fresh-cab-1","name":"Fresh Cab"}`)
+	// Create cab inside fresh-arc.
+	cCode, cabTok := h.createCab(opCl, "fresh-arc", `{"id":"fresh-cab-1","name":"Fresh Cab"}`)
 	if cCode != http.StatusCreated || cabTok == "" {
 		t.Fatalf("create cab failed: code=%d", cCode)
 	}
 
-	// Unrelated player cannot delete arcade.
-	badDel, _ := http.NewRequest(http.MethodDelete, h.server.URL+"/api/platform/arcades/fresh-arc", nil)
-	badDelResp, _ := playerCl.Do(badDel)
-	_ = badDelResp.Body.Close()
-	if badDelResp.StatusCode != http.StatusForbidden {
-		t.Fatalf("player delete arcade = %d, want 403", badDelResp.StatusCode)
+	// Owner creates co-admin invite; co-admin redeems it via /api/platform/redeem-coadmin.
+	coInvResp, _ := opCl.Post(h.server.URL+"/api/arcades/fresh-arc/admin/coadmin-invites", "application/json", bytes.NewBufferString(`{"label":"Night Shift"}`))
+	var coInvOut struct {
+		Invite cloudstore.InviteCode `json:"invite"`
+	}
+	_ = json.NewDecoder(coInvResp.Body).Decode(&coInvOut)
+	_ = coInvResp.Body.Close()
+	if coInvResp.StatusCode != http.StatusCreated || coInvOut.Invite.Kind != cloudstore.InviteArcadeCoAdmin {
+		t.Fatalf("create coadmin invite = %d %+v", coInvResp.StatusCode, coInvOut)
+	}
+	redeemResp, _ := coAdminCl.Post(h.server.URL+"/api/platform/redeem-coadmin", "application/json", bytes.NewBufferString(`{"invite_code":"`+coInvOut.Invite.Code+`"}`))
+	_ = redeemResp.Body.Close()
+	if redeemResp.StatusCode != http.StatusOK {
+		t.Fatalf("redeem coadmin invite = %d, want 200", redeemResp.StatusCode)
+	}
+	// Reusing co-admin invite fails.
+	redeemAgain, _ := playerCl.Post(h.server.URL+"/api/platform/redeem-coadmin", "application/json", bytes.NewBufferString(`{"invite_code":"`+coInvOut.Invite.Code+`"}`))
+	_ = redeemAgain.Body.Close()
+	if redeemAgain.StatusCode != http.StatusForbidden {
+		t.Fatalf("reuse coadmin invite = %d, want 403", redeemAgain.StatusCode)
 	}
 
-	// Owner deletes arcade -> cab token is invalidated immediately.
+	// Co-admin sees overview with is_arcade_admin=true, is_arcade_owner=false, coadmin_count=1.
+	ovCode, ovCo, ovRaw := h.getOverview(coAdminCl, "fresh-arc")
+	if ovCode != http.StatusOK || !ovCo.IsArcadeAdmin || ovCo.IsArcadeOwner || ovCo.Arcade.CoAdminCount != 1 {
+		t.Fatalf("coadmin overview unexpected: %d %+v", ovCode, ovCo)
+	}
+	if strings.Contains(ovRaw, "@example.com") {
+		t.Fatalf("overview leaked email: %s", ovRaw)
+	}
+
+	// Co-admin and unrelated player cannot delete arcade.
+	for _, cl := range []*http.Client{coAdminCl, playerCl} {
+		badDel, _ := http.NewRequest(http.MethodDelete, h.server.URL+"/api/platform/arcades/fresh-arc", nil)
+		badDelResp, _ := cl.Do(badDel)
+		_ = badDelResp.Body.Close()
+		if badDelResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("non-owner delete arcade = %d, want 403", badDelResp.StatusCode)
+		}
+	}
+
+	// Owner deletes arcade -> cab token invalidated.
 	delReq, _ := http.NewRequest(http.MethodDelete, h.server.URL+"/api/platform/arcades/fresh-arc", nil)
-	delResp, _ := creatorCl.Do(delReq)
+	delResp, _ := opCl.Do(delReq)
 	_ = delResp.Body.Close()
 	if delResp.StatusCode != http.StatusOK {
 		t.Fatalf("owner delete arcade = %d, want 200", delResp.StatusCode)
@@ -305,159 +328,118 @@ func TestApprovedCreatorsAndArcadeLifecycle(t *testing.T) {
 	}
 }
 
-func TestMultiTenantAdminIsolationAndNoEmailLeak(t *testing.T) {
+func TestMultiTenantAdminIsolationAndCabMembers(t *testing.T) {
 	h := newAdminTestHarness(t, nil)
 	superCl := h.loginAs("super")
-	adminACl := h.loginAs("admin-a")
+	opCl := h.loginAs("operator")
 	adminBCl := h.loginAs("admin-b")
-	h.loginAs("player-a")
-	h.loginAs("player-b")
+	cabAdminCl := h.loginAs("cabadmin")
+	playerACl := h.loginAs("player-a")
 
-	// Super creates arcade-a and arcade-b with distinct admins.
-	if code := h.createArcade(superCl, `{"name":"Arcade A","slug":"arcade-a","admin_emails":["admina@example.com"]}`); code != http.StatusCreated {
+	// Super creates arcade-a and arcade-b with separate owners via invites.
+	createInv := func() string {
+		resp, _ := superCl.Post(h.server.URL+"/api/platform/invites", "application/json", bytes.NewBufferString(`{}`))
+		var out struct {
+			Invite cloudstore.InviteCode `json:"invite"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		_ = resp.Body.Close()
+		return out.Invite.Code
+	}
+	if code := h.createArcade(opCl, `{"invite_code":"`+createInv()+`","name":"Arcade A","slug":"arcade-a"}`); code != http.StatusCreated {
 		t.Fatalf("create arcade-a = %d", code)
 	}
-	if code := h.createArcade(superCl, `{"name":"Arcade B","slug":"arcade-b","admin_emails":["adminb@example.com"]}`); code != http.StatusCreated {
+	if code := h.createArcade(adminBCl, `{"invite_code":"`+createInv()+`","name":"Arcade B","slug":"arcade-b"}`); code != http.StatusCreated {
 		t.Fatalf("create arcade-b = %d", code)
 	}
-	_, _ = h.createCab(adminACl, "arcade-a", `{"id":"cab-a","name":"Cab A","allowed_emails":["playera@example.com"]}`)
-	_, _ = h.createCab(adminBCl, "arcade-b", `{"id":"cab-b","name":"Cab B","allowed_emails":["playerb@example.com"]}`)
+	_, oldTok := h.createCab(opCl, "arcade-a", `{"id":"cab-a","name":"Cab A","join_pin":"1111"}`)
+	_, _ = h.createCab(adminBCl, "arcade-b", `{"id":"cab-b","name":"Cab B"}`)
 
-	// Admin A cannot read Arcade B overview or modify Arcade B settings/cabs.
-	if code, _ := h.getOverview(adminACl, "arcade-b"); code != http.StatusForbidden {
-		t.Fatalf("adminA overview arcade-b = %d, want 403", code)
+	// Arcade B mints a co-admin invite; Arcade A cannot delete it (404).
+	bInvResp, _ := adminBCl.Post(h.server.URL+"/api/arcades/arcade-b/admin/coadmin-invites", "application/json", bytes.NewBufferString(`{}`))
+	var bInvOut struct {
+		Invite cloudstore.InviteCode `json:"invite"`
 	}
-	badSet, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/arcades/arcade-b/admin/settings", bytes.NewBufferString(`{"name":"Hacked"}`))
-	badSetResp, _ := adminACl.Do(badSet)
-	_ = badSetResp.Body.Close()
-	if badSetResp.StatusCode != http.StatusForbidden {
-		t.Fatalf("adminA settings arcade-b = %d, want 403", badSetResp.StatusCode)
+	_ = json.NewDecoder(bInvResp.Body).Decode(&bInvOut)
+	_ = bInvResp.Body.Close()
+
+	crossDelInv, _ := http.NewRequest(http.MethodDelete, h.server.URL+"/api/arcades/arcade-a/admin/coadmin-invites/"+bInvOut.Invite.Code, nil)
+	crossDelInvResp, _ := opCl.Do(crossDelInv)
+	_ = crossDelInvResp.Body.Close()
+	if crossDelInvResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("cross-arcade delete coadmin invite = %d, want 404", crossDelInvResp.StatusCode)
 	}
-	// Admin A cannot manipulate cab-b through arcade-a URL prefix.
+
+	// Cross-arcade overview/settings/cab manipulation blocked.
+	if code, _, _ := h.getOverview(opCl, "arcade-b"); code != http.StatusForbidden {
+		t.Fatalf("op overview arcade-b = %d, want 403", code)
+	}
 	crossPut, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/arcades/arcade-a/admin/cabs/cab-b", bytes.NewBufferString(`{"name":"Hacked"}`))
-	crossPutResp, _ := adminACl.Do(crossPut)
+	crossPutResp, _ := opCl.Do(crossPut)
 	_ = crossPutResp.Body.Close()
 	if crossPutResp.StatusCode != http.StatusNotFound {
 		t.Fatalf("cross-arcade PUT cab-b = %d, want 404", crossPutResp.StatusCode)
 	}
-	crossRot, _ := adminACl.Post(h.server.URL+"/api/arcades/arcade-a/admin/cabs/cab-b/rotate-token", "application/json", nil)
-	_ = crossRot.Body.Close()
-	if crossRot.StatusCode != http.StatusNotFound {
-		t.Fatalf("cross-arcade rotate cab-b = %d, want 404", crossRot.StatusCode)
-	}
-	crossDel, _ := http.NewRequest(http.MethodDelete, h.server.URL+"/api/arcades/arcade-a/admin/cabs/cab-b", nil)
-	crossDelResp, _ := adminACl.Do(crossDel)
-	_ = crossDelResp.Body.Close()
-	if crossDelResp.StatusCode != http.StatusNotFound {
-		t.Fatalf("cross-arcade DELETE cab-b = %d, want 404", crossDelResp.StatusCode)
+
+	// Join cab-a as cabadmin & player-a; operator approves cabadmin as role=admin, player-a as role=member.
+	j1, _ := cabAdminCl.Post(h.server.URL+"/api/arcades/arcade-a/cabs/cab-a/join", "application/json", bytes.NewBufferString(`{"display_name":"Cab Boss","pin":"1111"}`))
+	_ = j1.Body.Close()
+	j2, _ := playerACl.Post(h.server.URL+"/api/arcades/arcade-a/cabs/cab-a/join", "application/json", bytes.NewBufferString(`{"display_name":"Player One","pin":"1111"}`))
+	_ = j2.Body.Close()
+
+	appCabAdm, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/arcades/arcade-a/admin/cabs/cab-a/members/sub-cabadmin",
+		bytes.NewBufferString(`{"status":"approved","role":"admin"}`))
+	appCabAdmResp, _ := opCl.Do(appCabAdm)
+	_ = appCabAdmResp.Body.Close()
+	if appCabAdmResp.StatusCode != http.StatusOK {
+		t.Fatalf("promote cabadmin = %d, want 200", appCabAdmResp.StatusCode)
 	}
 
-	// Admin A overview recent_users must NOT leak playerb@example.com or adminb@example.com.
-	code, ovA := h.getOverview(adminACl, "arcade-a")
-	if code != http.StatusOK {
-		t.Fatalf("adminA overview arcade-a = %d, want 200", code)
-	}
-	for _, u := range ovA.RecentUsers {
-		if u.Email == "playerb@example.com" || u.Email == "adminb@example.com" {
-			t.Fatalf("arcade-a leaked email %q from arcade-b", u.Email)
-		}
-	}
-}
-
-func TestAdminOverviewLiveHealthSettingsAndCabLifecycle(t *testing.T) {
-	h := newAdminTestHarness(t, nil)
-	superCl := h.loginAs("super")
-	cabAdminCl := h.loginAs("cabadmin")
-	playerCl := h.loginAs("player-a")
-
-	if code := h.createArcade(superCl, `{"name":"Club Live","slug":"club-live","timezone":"UTC","title_prefix":"Live"}`); code != http.StatusCreated {
-		t.Fatalf("create arcade = %d", code)
+	// Regular player cannot view overview.
+	if code, _, _ := h.getOverview(playerACl, "arcade-a"); code != http.StatusForbidden {
+		t.Fatalf("player overview = %d, want 403", code)
 	}
 
-	createBody := `{"id":"club-cab-live","name":"Club Live Cab","allowed_emails":["playera@example.com"],"admin_emails":["cabadmin@example.com"]}`
-	code, oldTok := h.createCab(superCl, "club-live", createBody)
-	if code != http.StatusCreated {
-		t.Fatalf("create cab = %d", code)
+	// Cab-only admin sees overview with is_arcade_admin=false, can_delete=false, no coadmin_invites.
+	ovCode, ovCabAdm, ovRaw := h.getOverview(cabAdminCl, "arcade-a")
+	if ovCode != http.StatusOK || ovCabAdm.IsArcadeAdmin || len(ovCabAdm.Cabs) != 1 || ovCabAdm.Cabs[0].CanDelete || len(ovCabAdm.Cabs[0].Members) != 2 {
+		t.Fatalf("cab admin overview unexpected: %d %+v", ovCode, ovCabAdm)
+	}
+	if strings.Contains(ovRaw, `"coadmin_invites"`) {
+		t.Fatalf("cab-only admin must not see coadmin_invites: %s", ovRaw)
+	}
+	if strings.Contains(ovRaw, "@example.com") {
+		t.Fatalf("overview leaked email: %s", ovRaw)
 	}
 
-	// Regular player is denied admin overview.
-	if ovCode, _ := h.getOverview(playerCl, "club-live"); ovCode != http.StatusForbidden {
-		t.Fatalf("player overview = %d, want 403", ovCode)
+	// Cab-only admin can approve/remove members, edit cab + clear PIN, rotate token; cannot delete cab or edit arcade settings.
+	appPlayer, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/arcades/arcade-a/admin/cabs/cab-a/members/sub-player-a",
+		bytes.NewBufferString(`{"status":"approved","role":"member"}`))
+	appPlayerResp, _ := cabAdminCl.Do(appPlayer)
+	_ = appPlayerResp.Body.Close()
+	if appPlayerResp.StatusCode != http.StatusOK {
+		t.Fatalf("cab admin approve player = %d, want 200", appPlayerResp.StatusCode)
+	}
+	delPlayer, _ := http.NewRequest(http.MethodDelete, h.server.URL+"/api/arcades/arcade-a/admin/cabs/cab-a/members/sub-player-a", nil)
+	delPlayerResp, _ := cabAdminCl.Do(delPlayer)
+	_ = delPlayerResp.Body.Close()
+	if delPlayerResp.StatusCode != http.StatusOK {
+		t.Fatalf("cab admin delete member = %d, want 200", delPlayerResp.StatusCode)
 	}
 
-	// Overview before heartbeat shows offline and touches cab activity.
-	ovCode, ovBefore := h.getOverview(superCl, "club-live")
-	if ovCode != http.StatusOK || !ovBefore.IsArcadeAdmin || len(ovBefore.Cabs) != 1 || ovBefore.Cabs[0].Online {
-		t.Fatalf("unexpected initial overview: code=%d %+v", ovCode, ovBefore)
+	updCab, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/arcades/arcade-a/admin/cabs/cab-a",
+		bytes.NewBufferString(`{"name":"Cab A Renamed","clear_join_pin":true}`))
+	updCabResp, _ := cabAdminCl.Do(updCab)
+	_ = updCabResp.Body.Close()
+	if updCabResp.StatusCode != http.StatusOK {
+		t.Fatalf("cab admin PUT cab = %d, want 200", updCabResp.StatusCode)
+	}
+	_, ovAfter, _ := h.getOverview(opCl, "arcade-a")
+	if ovAfter.Cabs[0].Name != "Cab A Renamed" || ovAfter.Cabs[0].HasJoinPIN {
+		t.Fatalf("cab update/clear PIN unexpected: %+v", ovAfter.Cabs[0])
 	}
 
-	// Heartbeat gets ActivePollSec=2 after activity touch.
-	hbResp, hbData := h.daemonHeartbeat(oldTok, map[string]any{
-		"obs_connected":        true,
-		"replay_buffer_active": true,
-		"obs_version":          "30.2.3",
-		"daemon_version":       "v0.4.0-test",
-	})
-	if hbResp.StatusCode != http.StatusOK || int(hbData["next_poll_sec"].(float64)) != 2 {
-		t.Fatalf("heartbeat unexpected: status=%d data=%+v", hbResp.StatusCode, hbData)
-	}
-
-	now := time.Now().UTC()
-	h.daemonUploadReplay(oldTok, "replay-recent-1", now.Add(-10*time.Minute))
-	h.daemonUploadReplay(oldTok, "replay-recent-2", now.Add(-2*time.Hour))
-	h.daemonUploadReplay(oldTok, "replay-old-1", now.Add(-72*time.Hour))
-
-	// Cab-only admin sees live health with can_delete=false.
-	_, ovCabAdmin := h.getOverview(cabAdminCl, "club-live")
-	if ovCabAdmin.IsArcadeAdmin || ovCabAdmin.Cabs[0].CanDelete || ovCabAdmin.Cabs[0].RecentReplaysCount != 2 {
-		t.Fatalf("unexpected cab admin overview: %+v", ovCabAdmin)
-	}
-
-	// Settings update: invalid timezone rejected, valid settings + custom OAuth JSON accepted, clear works.
-	badTZ, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/arcades/club-live/admin/settings", bytes.NewBufferString(`{"timezone":"Mars/Olympus"}`))
-	badTZResp, _ := superCl.Do(badTZ)
-	_ = badTZResp.Body.Close()
-	if badTZResp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("invalid timezone = %d, want 400", badTZResp.StatusCode)
-	}
-
-	setReq, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/arcades/club-live/admin/settings",
-		bytes.NewBufferString(`{"name":"Club Live Updated","timezone":"America/Chicago","title_prefix":"CHI","oauth_json":"{\"installed\":{\"client_id\":\"cid-1\",\"client_secret\":\"csec-1\"}}"}`))
-	setResp, _ := superCl.Do(setReq)
-	var setOut struct {
-		Arcade adminArcadeView `json:"arcade"`
-	}
-	_ = json.NewDecoder(setResp.Body).Decode(&setOut)
-	_ = setResp.Body.Close()
-	if setResp.StatusCode != http.StatusOK || !setOut.Arcade.HasCustomOAuth || setOut.Arcade.OAuthClientID != "cid-1" || setOut.Arcade.Timezone != "America/Chicago" {
-		t.Fatalf("update settings unexpected: %d %+v", setResp.StatusCode, setOut)
-	}
-
-	clrReq, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/arcades/club-live/admin/settings", bytes.NewBufferString(`{"clear_custom_oauth":true}`))
-	clrResp, _ := superCl.Do(clrReq)
-	var clrOut struct {
-		Arcade adminArcadeView `json:"arcade"`
-	}
-	_ = json.NewDecoder(clrResp.Body).Decode(&clrOut)
-	_ = clrResp.Body.Close()
-	if clrResp.StatusCode != http.StatusOK || clrOut.Arcade.HasCustomOAuth {
-		t.Fatalf("clear oauth unexpected: %d %+v", clrResp.StatusCode, clrOut)
-	}
-
-	// Cab edit + rotate token + delete.
-	putReq, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/arcades/club-live/admin/cabs/club-cab-live",
-		bytes.NewBufferString(`{"name":"Updated Cab","allowed_emails":["PlayerA@Example.com"],"trigger_emails":["off@example.com"],"admin_emails":["cabadmin@example.com"]}`))
-	putResp, _ := cabAdminCl.Do(putReq)
-	_ = putResp.Body.Close()
-	if putResp.StatusCode != http.StatusOK {
-		t.Fatalf("PUT cab = %d, want 200", putResp.StatusCode)
-	}
-	_, ovAfter := h.getOverview(superCl, "club-live")
-	if !slices.Equal(ovAfter.Cabs[0].AllowedEmails, []string{"playera@example.com"}) {
-		t.Fatalf("allowed_emails = %v", ovAfter.Cabs[0].AllowedEmails)
-	}
-
-	rotResp, _ := cabAdminCl.Post(h.server.URL+"/api/arcades/club-live/admin/cabs/club-cab-live/rotate-token", "application/json", nil)
+	rotResp, _ := cabAdminCl.Post(h.server.URL+"/api/arcades/arcade-a/admin/cabs/cab-a/rotate-token", "application/json", nil)
 	var rotData struct {
 		CabToken string `json:"cab_token"`
 	}
@@ -470,18 +452,38 @@ func TestAdminOverviewLiveHealthSettingsAndCabLifecycle(t *testing.T) {
 		t.Fatalf("new token should be 200, got %d", newHB.StatusCode)
 	}
 
-	// Cab-only admin cannot delete cab; arcade admin can.
-	delCabAdm, _ := http.NewRequest(http.MethodDelete, h.server.URL+"/api/arcades/club-live/admin/cabs/club-cab-live", nil)
+	// Cab-only admin denied delete cab and arcade settings.
+	delCabAdm, _ := http.NewRequest(http.MethodDelete, h.server.URL+"/api/arcades/arcade-a/admin/cabs/cab-a", nil)
 	delCabAdmResp, _ := cabAdminCl.Do(delCabAdm)
 	_ = delCabAdmResp.Body.Close()
 	if delCabAdmResp.StatusCode != http.StatusForbidden {
-		t.Fatalf("cab-only admin DELETE = %d, want 403", delCabAdmResp.StatusCode)
+		t.Fatalf("cab-only admin DELETE cab = %d, want 403", delCabAdmResp.StatusCode)
 	}
-	delOK, _ := http.NewRequest(http.MethodDelete, h.server.URL+"/api/arcades/club-live/admin/cabs/club-cab-live", nil)
-	delOKResp, _ := superCl.Do(delOK)
+	setReq, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/arcades/arcade-a/admin/settings", bytes.NewBufferString(`{"name":"Nope"}`))
+	setResp, _ := cabAdminCl.Do(setReq)
+	_ = setResp.Body.Close()
+	if setResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cab-only admin settings = %d, want 403", setResp.StatusCode)
+	}
+
+	// Invalid timezone rejected; valid settings update succeeds; arcade admin deletes cab.
+	badTZ, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/arcades/arcade-a/admin/settings", bytes.NewBufferString(`{"timezone":"Mars/Olympus"}`))
+	badTZResp, _ := opCl.Do(badTZ)
+	_ = badTZResp.Body.Close()
+	if badTZResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid timezone = %d, want 400", badTZResp.StatusCode)
+	}
+	okSet, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/arcades/arcade-a/admin/settings", bytes.NewBufferString(`{"name":"Arcade A Live","timezone":"America/Chicago","title_prefix":"CHI"}`))
+	okSetResp, _ := opCl.Do(okSet)
+	_ = okSetResp.Body.Close()
+	if okSetResp.StatusCode != http.StatusOK {
+		t.Fatalf("valid settings = %d, want 200", okSetResp.StatusCode)
+	}
+	delOK, _ := http.NewRequest(http.MethodDelete, h.server.URL+"/api/arcades/arcade-a/admin/cabs/cab-a", nil)
+	delOKResp, _ := opCl.Do(delOK)
 	_ = delOKResp.Body.Close()
 	if delOKResp.StatusCode != http.StatusOK {
-		t.Fatalf("arcade admin DELETE = %d, want 200", delOKResp.StatusCode)
+		t.Fatalf("arcade admin DELETE cab = %d, want 200", delOKResp.StatusCode)
 	}
 }
 
@@ -490,12 +492,12 @@ func TestHeartbeatDesiredVersionCached(t *testing.T) {
 	fakeGH := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"tag_name":"v0.5.0"}`))
+		_, _ = w.Write([]byte(`{"tag_name":"v0.6.0"}`))
 	}))
 	defer fakeGH.Close()
 
 	h := newAdminTestHarness(t, func(cfg *Config) {
-		cfg.ServerVersion = "v0.4.0"
+		cfg.ServerVersion = "v0.5.0"
 		cfg.ReleaseAPIBase = fakeGH.URL
 		cfg.ReleaseCheckTTL = 10 * time.Minute
 	})
@@ -503,10 +505,19 @@ func TestHeartbeatDesiredVersionCached(t *testing.T) {
 	h.createArcade(superCl, `{"name":"Ver Arc","slug":"ver-arc"}`)
 	_, tok := h.createCab(superCl, "ver-arc", `{"id":"ver-cab","name":"Ver Cab"}`)
 
-	_, hb1 := h.daemonHeartbeat(tok, map[string]any{"daemon_version": "v0.4.0"})
-	_, hb2 := h.daemonHeartbeat(tok, map[string]any{"daemon_version": "v0.4.0"})
-	if hb1["desired_version"] != "v0.5.0" || hb2["desired_version"] != "v0.5.0" {
-		t.Fatalf("expected cached desired_version v0.5.0, got %v / %v", hb1["desired_version"], hb2["desired_version"])
+	_, hb1 := h.daemonHeartbeat(tok, map[string]any{"daemon_version": "v0.5.0"})
+	_, hb2 := h.daemonHeartbeat(tok, map[string]any{"daemon_version": "v0.5.0"})
+	if hb1["desired_version"] != "v0.6.0" || hb2["desired_version"] != "v0.6.0" {
+		t.Fatalf("expected cached desired_version v0.6.0, got %v / %v", hb1["desired_version"], hb2["desired_version"])
+	}
+	if _, ok := hb1["pending_commands"].([]any); !ok {
+		t.Fatalf("expected non-null pending_commands array, got %T", hb1["pending_commands"])
+	}
+	if _, ok := hb1["pending_clips"].([]any); !ok {
+		t.Fatalf("expected non-null pending_clips array, got %T", hb1["pending_clips"])
+	}
+	if _, ok := hb1["pending_jobs"].([]any); !ok {
+		t.Fatalf("expected non-null pending_jobs array, got %T", hb1["pending_jobs"])
 	}
 	if hits.Load() != 1 {
 		t.Fatalf("expected 1 cached GitHub release fetch, got %d", hits.Load())
@@ -524,10 +535,10 @@ func TestOAuthSetupPendingMode(t *testing.T) {
 	t.Cleanup(func() { _ = blobs.Close() })
 
 	srv := New(h.store, blobs, auth.NewGoogleClient("", "", "http://cloud.local/auth/google/callback"), Config{
-		SuperAdmins:   []string{"super@example.com"},
-		PublicBaseURL: "http://cloud.local",
-		SessionTTL:    24 * time.Hour,
-		ServerVersion: "v0.3.1",
+		SuperAdminSubs: []string{"sub-super"},
+		PublicBaseURL:  "http://cloud.local",
+		SessionTTL:     24 * time.Hour,
+		ServerVersion:  "v0.6.0",
 	})
 	ts := httptest.NewServer(srv)
 	t.Cleanup(ts.Close)

@@ -5,12 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -19,32 +20,9 @@ import (
 	"github.com/kevinmost/stream-cab/internal/auth"
 	"github.com/kevinmost/stream-cab/internal/cloudstore"
 	"github.com/kevinmost/stream-cab/internal/crypto"
-	"github.com/kevinmost/stream-cab/internal/daemon"
-	"github.com/kevinmost/stream-cab/internal/media"
-	"github.com/kevinmost/stream-cab/internal/obs"
-	"github.com/kevinmost/stream-cab/internal/youtube"
 )
 
-type mockDaemonOBS struct {
-	mu        sync.Mutex
-	replayDir string
-	savedFile string
-}
-
-func (m *mockDaemonOBS) Status() obs.Status {
-	return obs.Status{Connected: true, ReplayBufferActive: true, OBSVersion: "5.5.0"}
-}
-
-func (m *mockDaemonOBS) SaveReplayBuffer(_ context.Context) (string, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	p := filepath.Join(m.replayDir, "Replay-triggered.mp4")
-	if err := os.WriteFile(p, []byte("triggered-replay-video-bytes"), 0o644); err != nil {
-		return "", err
-	}
-	m.savedFile = p
-	return p, nil
-}
+var inviteCodeFormatRe = regexp.MustCompile(`^SC-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}$`)
 
 func loginClient(t *testing.T, serverURL, code, query string) (*http.Client, *url.URL) {
 	t.Helper()
@@ -88,12 +66,9 @@ func loginWithExistingClient(t *testing.T, cl *http.Client, serverURL, code, que
 	return cl, authLoc
 }
 
-func newMockGoogleServer(t *testing.T) (*httptest.Server, *sync.Mutex, map[string]string) {
+func newMockGoogleServer(t *testing.T) *httptest.Server {
 	t.Helper()
-	var mu sync.Mutex
-	lastClientByCode := map[string]string{}
-	var mockGoogle *httptest.Server
-	mockGoogle = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mockGoogle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/token":
 			_ = r.ParseForm()
@@ -101,9 +76,6 @@ func newMockGoogleServer(t *testing.T) (*httptest.Server, *sync.Mutex, map[strin
 			if code == "" {
 				code = "refreshed"
 			}
-			mu.Lock()
-			lastClientByCode[code] = r.FormValue("client_id")
-			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"access_token":  "tok-" + code,
@@ -111,46 +83,45 @@ func newMockGoogleServer(t *testing.T) (*httptest.Server, *sync.Mutex, map[strin
 				"expires_in":    3600,
 			})
 		case "/userinfo":
-			tok := r.Header.Get("Authorization")
+			// Deliberately return PII fields to prove the server ignores/drops them completely.
 			users := map[string]map[string]any{
-				"Bearer tok-admin":     {"sub": "sub-admin", "email": "admin@example.com", "name": "Admin"},
-				"Bearer tok-owner-a":   {"sub": "sub-owner-a", "email": "ownera@example.com", "name": "Owner A"},
-				"Bearer tok-owner-b":   {"sub": "sub-owner-b", "email": "ownerb@example.com", "name": "Owner B"},
-				"Bearer tok-alice":     {"sub": "sub-alice", "email": "alice@example.com", "name": "Alice"},
-				"Bearer tok-alice-yt":  {"sub": "sub-alice", "email": "alice@example.com", "name": "Alice"},
-				"Bearer tok-alice-byo": {"sub": "sub-alice", "email": "alice@example.com", "name": "Alice"},
-				"Bearer tok-officer":   {"sub": "sub-officer", "email": "officer@example.com", "name": "Officer"},
-				"Bearer tok-stranger":  {"sub": "sub-stranger", "email": "stranger@example.com", "name": "Stranger"},
+				"Bearer tok-super":    {"sub": "sub-super", "email": "super-secret@example.com", "name": "Super Secret", "picture": "https://lh3.googleusercontent.com/super"},
+				"Bearer tok-owner-a":  {"sub": "sub-owner-a", "email": "ownera-secret@example.com", "name": "Owner A", "picture": "https://lh3.googleusercontent.com/ownera"},
+				"Bearer tok-alice":    {"sub": "sub-alice", "email": "alice-secret@example.com", "name": "Alice Secret", "picture": "https://lh3.googleusercontent.com/alice"},
+				"Bearer tok-alice-yt": {"sub": "sub-alice", "email": "alice-secret@example.com", "name": "Alice Secret", "picture": "https://lh3.googleusercontent.com/alice"},
+				"Bearer tok-bob":      {"sub": "sub-bob", "email": "bob-secret@example.com", "name": "Bob Secret", "picture": "https://lh3.googleusercontent.com/bob"},
+				"Bearer tok-stranger": {"sub": "sub-stranger", "email": "stranger-secret@example.com", "name": "Stranger Secret", "picture": "https://lh3.googleusercontent.com/stranger"},
 			}
-			u, ok := users[tok]
+			u, ok := users[r.Header.Get("Authorization")]
 			if !ok {
 				http.Error(w, "unknown token", http.StatusUnauthorized)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(u)
-		case "/yt-upload":
-			w.Header().Set("Location", mockGoogle.URL+"/yt-session/1")
-			w.WriteHeader(http.StatusOK)
-		case "/yt-session/1":
-			_, _ = io.ReadAll(r.Body)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"id":"yt_direct_777"}`))
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 	t.Cleanup(mockGoogle.Close)
-	return mockGoogle, &mu, lastClientByCode
+	return mockGoogle
 }
 
-func TestMultiCabAllowlistsTriggerAndDirectDaemonUpload(t *testing.T) {
-	dir := t.TempDir()
-	replayDir := filepath.Join(dir, "obs-replays")
-	_ = os.MkdirAll(replayDir, 0o755)
+func assertNoPII(t *testing.T, label, payload string) {
+	t.Helper()
+	for _, needle := range []string{"secret@example.com", "Alice Secret", "Bob Secret", "Super Secret", "lh3.googleusercontent.com"} {
+		if strings.Contains(payload, needle) {
+			t.Fatalf("%s leaked PII %q: %s", label, needle, payload)
+		}
+	}
+}
 
-	mockGoogle, _, _ := newMockGoogleServer(t)
+func TestZeroPIIAuthInvitesJoinPINAndPrivateClips(t *testing.T) {
+	dir := t.TempDir()
+	mockGoogle := newMockGoogleServer(t)
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	key, _ := crypto.LoadOrCreateKey("", filepath.Join(dir, "secret.key"))
 	box, _ := crypto.NewBox(key)
@@ -166,8 +137,8 @@ func TestMultiCabAllowlistsTriggerAndDirectDaemonUpload(t *testing.T) {
 	defer blobs.Close()
 
 	googleClient := &auth.GoogleClient{
-		ClientID:     "shared-cid",
-		ClientSecret: "shared-csec",
+		ClientID:     "central-cid",
+		ClientSecret: "central-csec",
 		RedirectURL:  "http://cloud.local/auth/google/callback",
 		HTTPClient:   mockGoogle.Client(),
 		AuthURL:      mockGoogle.URL + "/auth",
@@ -176,21 +147,23 @@ func TestMultiCabAllowlistsTriggerAndDirectDaemonUpload(t *testing.T) {
 	}
 
 	cloudSrv := New(st, blobs, googleClient, Config{
-		SuperAdmins:   []string{"admin@example.com"},
-		PublicBaseURL: "http://cloud.local",
-		SessionTTL:    24 * time.Hour,
-		IdlePollSec:   15,
-		ActivePollSec: 2,
+		SuperAdminSubs: []string{"sub-super"},
+		PublicBaseURL:  "http://cloud.local",
+		SessionTTL:     24 * time.Hour,
+		IdlePollSec:    15,
+		ActivePollSec:  2,
+		Logger:         logger,
 	})
-	httpSrv := httptest.NewServer(cloudSrv)
-	defer httpSrv.Close()
+	ts := httptest.NewServer(cloudSrv)
+	defer ts.Close()
 
-	adminClient, _ := loginClient(t, httpSrv.URL, "admin", "return_to=/admin")
-	aliceClient, aliceAuthURL := loginClient(t, httpSrv.URL, "alice", "return_to=/club-arcade")
-	officerClient, _ := loginClient(t, httpSrv.URL, "officer", "return_to=/club-arcade")
-	strangerClient, _ := loginClient(t, httpSrv.URL, "stranger", "return_to=/club-arcade")
+	superCl, _ := loginClient(t, ts.URL, "super", "return_to=/admin")
+	ownerCl, _ := loginClient(t, ts.URL, "owner-a", "return_to=/admin")
+	aliceCl, aliceAuthURL := loginClient(t, ts.URL, "alice", "return_to=/club-arcade")
+	bobCl, _ := loginClient(t, ts.URL, "bob", "return_to=/club-arcade")
+	strangerCl, _ := loginClient(t, ts.URL, "stranger", "return_to=/club-arcade")
 
-	// Default sign-in uses minimal non-sensitive scopes without force consent.
+	// Default sign-in uses openid only without force consent.
 	if got := aliceAuthURL.Query().Get("scope"); got != auth.ScopeSignIn {
 		t.Fatalf("sign-in scope = %q, want %q", got, auth.ScopeSignIn)
 	}
@@ -198,173 +171,455 @@ func TestMultiCabAllowlistsTriggerAndDirectDaemonUpload(t *testing.T) {
 		t.Fatalf("sign-in prompt = %q, want select_account", got)
 	}
 
-	// 1. Super-admin creates arcade.
-	arcResp, err := adminClient.Post(httpSrv.URL+"/api/platform/arcades", "application/json",
-		bytes.NewBufferString(`{"name":"Club Arcade","slug":"club-arcade","timezone":"America/Los_Angeles","title_prefix":"Club Night"}`))
+	// 1. Super-admin creates arcade_create invite.
+	invResp, err := superCl.Post(ts.URL+"/api/platform/invites", "application/json", bytes.NewBufferString(`{"label":"Club Owner"}`))
+	if err != nil || invResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create invite failed: status=%v err=%v", invResp.StatusCode, err)
+	}
+	var invOut struct {
+		Invite cloudstore.InviteCode `json:"invite"`
+	}
+	_ = json.NewDecoder(invResp.Body).Decode(&invOut)
+	_ = invResp.Body.Close()
+	if !inviteCodeFormatRe.MatchString(invOut.Invite.Code) {
+		t.Fatalf("unexpected invite code format: %q", invOut.Invite.Code)
+	}
+
+	// 2. Non-super cannot create arcade without or with bogus invite; valid invite redeems once.
+	noInv, _ := ownerCl.Post(ts.URL+"/api/platform/arcades", "application/json", bytes.NewBufferString(`{"name":"Club Arcade","slug":"club-arcade"}`))
+	_ = noInv.Body.Close()
+	if noInv.StatusCode != http.StatusForbidden {
+		t.Fatalf("create arcade without invite = %d, want 403", noInv.StatusCode)
+	}
+	badInv, _ := ownerCl.Post(ts.URL+"/api/platform/arcades", "application/json", bytes.NewBufferString(`{"invite_code":"SC-AAAA-BBBB","name":"Club Arcade","slug":"club-arcade"}`))
+	_ = badInv.Body.Close()
+	if badInv.StatusCode != http.StatusForbidden {
+		t.Fatalf("create arcade with bad invite = %d, want 403", badInv.StatusCode)
+	}
+
+	arcBody, _ := json.Marshal(map[string]any{
+		"invite_code":  invOut.Invite.Code,
+		"name":         "Club Arcade",
+		"slug":         "club-arcade",
+		"timezone":     "America/Los_Angeles",
+		"title_prefix": "Club Night",
+	})
+	arcResp, err := ownerCl.Post(ts.URL+"/api/platform/arcades", "application/json", bytes.NewReader(arcBody))
 	if err != nil || arcResp.StatusCode != http.StatusCreated {
-		t.Fatalf("create arcade failed: status=%v err=%v", arcResp.StatusCode, err)
+		t.Fatalf("create arcade with valid invite = %d (err=%v), want 201", arcResp.StatusCode, err)
 	}
 	_ = arcResp.Body.Close()
 
-	// 2. Super-admin creates a cab with separate allowed_emails (alice) and trigger_emails (officer).
-	createBody := `{"id":"club-cab-1","name":"Club Cab #1","allowed_emails":["alice@example.com"],"trigger_emails":["officer@example.com"]}`
-	resp, err := adminClient.Post(httpSrv.URL+"/api/arcades/club-arcade/admin/cabs", "application/json", bytes.NewBufferString(createBody))
-	if err != nil || resp.StatusCode != http.StatusCreated {
-		t.Fatalf("create cab failed: status=%v err=%v", resp.StatusCode, err)
+	// Reusing invite code fails.
+	reuseBody, _ := json.Marshal(map[string]any{
+		"invite_code": invOut.Invite.Code,
+		"name":        "Second Arc",
+		"slug":        "second-arc",
+	})
+	reuseResp, _ := bobCl.Post(ts.URL+"/api/platform/arcades", "application/json", bytes.NewReader(reuseBody))
+	_ = reuseResp.Body.Close()
+	if reuseResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("reuse invite = %d, want 403", reuseResp.StatusCode)
 	}
-	var created struct {
+
+	// 3. Operator creates cab with optional PIN.
+	cabResp, err := ownerCl.Post(ts.URL+"/api/arcades/club-arcade/admin/cabs", "application/json",
+		bytes.NewBufferString(`{"id":"club-cab-1","name":"Club Cab #1","join_pin":"4242"}`))
+	if err != nil || cabResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create cab failed: status=%v err=%v", cabResp.StatusCode, err)
+	}
+	var createdCab struct {
 		CabToken string `json:"cab_token"`
 	}
-	_ = json.NewDecoder(resp.Body).Decode(&created)
-	_ = resp.Body.Close()
-	if created.CabToken == "" {
-		t.Fatal("expected cab_token on cab creation")
+	_ = json.NewDecoder(cabResp.Body).Decode(&createdCab)
+	_ = cabResp.Body.Close()
+	if createdCab.CabToken == "" {
+		t.Fatal("expected cab_token")
 	}
 
-	// 3. Stranger is blocked from listing replays and triggering saves.
-	sResp, _ := strangerClient.Get(httpSrv.URL + "/api/arcades/club-arcade/cabs/club-cab-1/replays")
-	_ = sResp.Body.Close()
-	if sResp.StatusCode != http.StatusForbidden {
-		t.Fatalf("stranger replays = %d, want 403", sResp.StatusCode)
+	// 4. Alice sees has_join_pin=true, membership_status="none", and zero PII in /me.
+	meResp, _ := aliceCl.Get(ts.URL + "/api/arcades/club-arcade/me")
+	meRaw, _ := io.ReadAll(meResp.Body)
+	_ = meResp.Body.Close()
+	assertNoPII(t, "arcade/me", string(meRaw))
+	var meData struct {
+		User struct {
+			Sub              string `json:"sub"`
+			YouTubeConnected bool   `json:"youtube_connected"`
+		} `json:"user"`
+		Cabs []cabView `json:"cabs"`
+	}
+	_ = json.Unmarshal(meRaw, &meData)
+	if meData.User.Sub != "sub-alice" || len(meData.Cabs) != 1 || !meData.Cabs[0].HasJoinPIN || meData.Cabs[0].MembershipStatus != "none" {
+		t.Fatalf("unexpected arcade/me: %s", string(meRaw))
 	}
 
-	// 4. Alice (allowed_emails only) is blocked from triggering remote OBS save.
-	aTrig, _ := aliceClient.Post(httpSrv.URL+"/api/arcades/club-arcade/cabs/club-cab-1/trigger-save", "application/json", nil)
-	_ = aTrig.Body.Close()
-	if aTrig.StatusCode != http.StatusForbidden {
-		t.Fatalf("alice trigger-save = %d, want 403", aTrig.StatusCode)
+	// Unjoined player cannot read timeline.
+	tlUnauth, _ := aliceCl.Get(ts.URL + "/api/arcades/club-arcade/cabs/club-cab-1/dvr/timeline")
+	_ = tlUnauth.Body.Close()
+	if tlUnauth.StatusCode != http.StatusForbidden {
+		t.Fatalf("unjoined timeline = %d, want 403", tlUnauth.StatusCode)
 	}
 
-	// 5. Bring up outbound Cab Daemon and send initial heartbeat so cab is Online.
-	obsMock := &mockDaemonOBS{replayDir: replayDir}
-	lib := media.NewLibrary(replayDir, 48*time.Hour, 20, filepath.Join(dir, "thumbs"), filepath.Join(dir, "preview"), "nonexistent-ffmpeg", "nonexistent-ffprobe", nil)
-	ytUploader := &youtube.Uploader{
-		HTTPClient:    mockGoogle.Client(),
-		UploadInitURL: mockGoogle.URL + "/yt-upload",
-		ChunkSize:     1024 * 1024,
+	// 5. Join validation: bad display name -> 400, wrong PIN -> 403, valid PIN -> pending.
+	badName, _ := aliceCl.Post(ts.URL+"/api/arcades/club-arcade/cabs/club-cab-1/join", "application/json",
+		bytes.NewBufferString(`{"display_name":"   ","pin":"4242"}`))
+	_ = badName.Body.Close()
+	if badName.StatusCode != http.StatusBadRequest {
+		t.Fatalf("blank display_name join = %d, want 400", badName.StatusCode)
 	}
-	cabDaemon := daemon.New(daemon.Config{
-		ServerURL:     httpSrv.URL,
-		CabToken:      created.CabToken,
-		DaemonVersion: "v0.2.0-test",
-		HTTPClient:    httpSrv.Client(),
-	}, obsMock, lib, nil, ytUploader)
+	longName := strings.Repeat("a", 41)
+	tooLong, _ := aliceCl.Post(ts.URL+"/api/arcades/club-arcade/cabs/club-cab-1/join", "application/json",
+		bytes.NewBufferString(`{"display_name":"`+longName+`","pin":"4242"}`))
+	_ = tooLong.Body.Close()
+	if tooLong.StatusCode != http.StatusBadRequest {
+		t.Fatalf("41-rune display_name join = %d, want 400", tooLong.StatusCode)
+	}
+	wrongPIN, _ := aliceCl.Post(ts.URL+"/api/arcades/club-arcade/cabs/club-cab-1/join", "application/json",
+		bytes.NewBufferString(`{"display_name":"Alice","pin":"0000"}`))
+	_ = wrongPIN.Body.Close()
+	if wrongPIN.StatusCode != http.StatusForbidden {
+		t.Fatalf("wrong PIN join = %d, want 403", wrongPIN.StatusCode)
+	}
 
-	if _, err := cabDaemon.PollOnce(context.Background()); err != nil {
-		t.Fatalf("initial daemon heartbeat: %v", err)
+	joinOK, _ := aliceCl.Post(ts.URL+"/api/arcades/club-arcade/cabs/club-cab-1/join", "application/json",
+		bytes.NewBufferString(`{"display_name":"Alice","pin":"4242"}`))
+	var joinOut struct {
+		Membership cloudstore.CabMember `json:"membership"`
+	}
+	_ = json.NewDecoder(joinOK.Body).Decode(&joinOut)
+	_ = joinOK.Body.Close()
+	if joinOK.StatusCode != http.StatusOK || joinOut.Membership.Status != cloudstore.MemberPending || joinOut.Membership.Role != cloudstore.RoleMember {
+		t.Fatalf("valid join unexpected: %d %+v", joinOK.StatusCode, joinOut)
 	}
 
-	// 6. Officer (on trigger_emails) triggers a remote OBS replay save.
-	oTrig, err := officerClient.Post(httpSrv.URL+"/api/arcades/club-arcade/cabs/club-cab-1/trigger-save", "application/json", nil)
-	if err != nil || oTrig.StatusCode != http.StatusAccepted {
-		t.Fatalf("officer trigger-save = %d (err=%v), want 202", oTrig.StatusCode, err)
+	// Still blocked while pending.
+	tlPending, _ := aliceCl.Get(ts.URL + "/api/arcades/club-arcade/cabs/club-cab-1/dvr/timeline")
+	_ = tlPending.Body.Close()
+	if tlPending.StatusCode != http.StatusForbidden {
+		t.Fatalf("pending timeline = %d, want 403", tlPending.StatusCode)
 	}
-	var trigRes struct {
+
+	// Bob also joins.
+	bobJoin, _ := bobCl.Post(ts.URL+"/api/arcades/club-arcade/cabs/club-cab-1/join", "application/json",
+		bytes.NewBufferString(`{"display_name":"Bob","pin":"4242"}`))
+	_ = bobJoin.Body.Close()
+	if bobJoin.StatusCode != http.StatusOK {
+		t.Fatalf("bob join = %d, want 200", bobJoin.StatusCode)
+	}
+
+	// Admin approves Alice & Bob.
+	for _, sub := range []string{"sub-alice", "sub-bob"} {
+		req, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/arcades/club-arcade/admin/cabs/club-cab-1/members/"+sub,
+			bytes.NewBufferString(`{"status":"approved","role":"member"}`))
+		resp, err := ownerCl.Do(req)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("approve %s failed: status=%v err=%v", sub, resp.StatusCode, err)
+		}
+		_ = resp.Body.Close()
+	}
+
+	// Approved Alice can update display_name without PIN.
+	renameResp, _ := aliceCl.Post(ts.URL+"/api/arcades/club-arcade/cabs/club-cab-1/join", "application/json",
+		bytes.NewBufferString(`{"display_name":"Alice PIU"}`))
+	var renameOut struct {
+		Membership cloudstore.CabMember `json:"membership"`
+	}
+	_ = json.NewDecoder(renameResp.Body).Decode(&renameOut)
+	_ = renameResp.Body.Close()
+	if renameResp.StatusCode != http.StatusOK || renameOut.Membership.Status != cloudstore.MemberApproved || renameOut.Membership.DisplayName != "Alice PIU" {
+		t.Fatalf("approved rename unexpected: %d %+v", renameResp.StatusCode, renameOut)
+	}
+
+	// 6. Daemon heartbeat, sprite PUT, and DVR timeline sync.
+	daemonDo := func(method, path string, body io.Reader, ct string) *http.Response {
+		req, _ := http.NewRequest(method, ts.URL+path, body)
+		req.Header.Set("Authorization", "Bearer "+createdCab.CabToken)
+		if ct != "" {
+			req.Header.Set("Content-Type", ct)
+		}
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("daemon %s %s: %v", method, path, err)
+		}
+		return resp
+	}
+
+	hbResp := daemonDo(http.MethodPost, "/daemon/v1/heartbeat", bytes.NewBufferString(`{
+		"obs_connected": true,
+		"recording_active": true,
+		"split_supported": true,
+		"dvr_retention_hours": 6,
+		"dvr_chunk_count": 1,
+		"dvr_span_sec": 300,
+		"obs_version": "30.2.3",
+		"daemon_version": "v0.6.0-test"
+	}`), "application/json")
+	_ = hbResp.Body.Close()
+	if hbResp.StatusCode != http.StatusOK {
+		t.Fatalf("heartbeat = %d, want 200", hbResp.StatusCode)
+	}
+
+	// Sprite presign returns direct_upload=false on disk store.
+	spPresign := daemonDo(http.MethodPost, "/daemon/v1/dvr/chunks/chunk123/presign", nil, "application/json")
+	var spPresignBody struct {
+		DirectUpload  bool   `json:"direct_upload"`
+		SpriteBlobKey string `json:"sprite_blob_key"`
+	}
+	_ = json.NewDecoder(spPresign.Body).Decode(&spPresignBody)
+	_ = spPresign.Body.Close()
+	if spPresign.StatusCode != http.StatusOK || spPresignBody.DirectUpload || spPresignBody.SpriteBlobKey != "club-arcade/club-cab-1/sprites/chunk123.jpg" {
+		t.Fatalf("sprite presign unexpected: %d %+v", spPresign.StatusCode, spPresignBody)
+	}
+
+	// Oversized sprite (>5 MiB) rejected with 413.
+	bigSprite := bytes.Repeat([]byte{0xff}, maxSpriteBytes+1)
+	bigResp := daemonDo(http.MethodPut, "/daemon/v1/dvr/chunks/chunk123/sprite", bytes.NewReader(bigSprite), "image/jpeg")
+	_ = bigResp.Body.Close()
+	if bigResp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized sprite = %d, want 413", bigResp.StatusCode)
+	}
+
+	// Valid sprite upload succeeds.
+	spPut := daemonDo(http.MethodPut, "/daemon/v1/dvr/chunks/chunk123/sprite", bytes.NewBufferString("fake-jpeg-sprite"), "image/jpeg")
+	_ = spPut.Body.Close()
+	if spPut.StatusCode != http.StatusOK {
+		t.Fatalf("sprite PUT = %d, want 200", spPut.StatusCode)
+	}
+
+	// Cross-tenant sprite_blob_key rejected on timeline push.
+	badTL := daemonDo(http.MethodPost, "/daemon/v1/dvr/timeline", bytes.NewBufferString(`{
+		"chunks":[{"id":"chunk123","filename":"c.mkv","sprite_blob_key":"other-arcade/other-cab/sprites/chunk123.jpg"}]
+	}`), "application/json")
+	_ = badTL.Body.Close()
+	if badTL.StatusCode != http.StatusBadRequest {
+		t.Fatalf("cross-tenant timeline = %d, want 400", badTL.StatusCode)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	tlJSON, _ := json.Marshal(map[string]any{
+		"chunks": []map[string]any{
+			{
+				"id":                  "chunk123",
+				"filename":            "chunk123.mkv",
+				"start_time":          now.Add(-5 * time.Minute).Format(time.RFC3339),
+				"end_time":            now.Format(time.RFC3339),
+				"duration_sec":        300,
+				"size_bytes":          100000,
+				"sprite_blob_key":     spPresignBody.SpriteBlobKey,
+				"sprite_cols":         10,
+				"sprite_rows":         6,
+				"sprite_tile_w":       160,
+				"sprite_tile_h":       90,
+				"sprite_interval_sec": 5,
+				"sprite_frames":       60,
+			},
+		},
+	})
+	tlPush := daemonDo(http.MethodPost, "/daemon/v1/dvr/timeline", bytes.NewReader(tlJSON), "application/json")
+	_ = tlPush.Body.Close()
+	if tlPush.StatusCode != http.StatusOK {
+		t.Fatalf("timeline push = %d, want 200", tlPush.StatusCode)
+	}
+
+	// Alice reads timeline and fetches proxied sprite.
+	tlResp, _ := aliceCl.Get(ts.URL + "/api/arcades/club-arcade/cabs/club-cab-1/dvr/timeline")
+	var tlData struct {
+		Cab    cabView        `json:"cab"`
+		Chunks []dvrChunkView `json:"chunks"`
+	}
+	_ = json.NewDecoder(tlResp.Body).Decode(&tlData)
+	_ = tlResp.Body.Close()
+	if tlResp.StatusCode != http.StatusOK || len(tlData.Chunks) != 1 || tlData.Chunks[0].SpriteURL != "/api/arcades/club-arcade/cabs/club-cab-1/dvr/chunks/chunk123/sprite" {
+		t.Fatalf("timeline GET unexpected: %d %+v", tlResp.StatusCode, tlData)
+	}
+	spGet, _ := aliceCl.Get(ts.URL + tlData.Chunks[0].SpriteURL)
+	spBytes, _ := io.ReadAll(spGet.Body)
+	_ = spGet.Body.Close()
+	if spGet.StatusCode != http.StatusOK || string(spBytes) != "fake-jpeg-sprite" {
+		t.Fatalf("sprite GET unexpected: %d %q", spGet.StatusCode, string(spBytes))
+	}
+
+	// 7. split_now command + 15s rate limit (429 with Retry-After).
+	split1, _ := aliceCl.Post(ts.URL+"/api/arcades/club-arcade/cabs/club-cab-1/dvr/split", "application/json", nil)
+	var splitOut struct {
 		Command cloudstore.Command `json:"command"`
 	}
-	_ = json.NewDecoder(oTrig.Body).Decode(&trigRes)
-	_ = oTrig.Body.Close()
-	if trigRes.Command.StatusDetail == "" {
-		t.Fatal("expected initial status_detail on trigger-save command")
+	_ = json.NewDecoder(split1.Body).Decode(&splitOut)
+	_ = split1.Body.Close()
+	if split1.StatusCode != http.StatusAccepted || splitOut.Command.Type != "split_now" || splitOut.Command.RequestedBySub != "sub-alice" {
+		t.Fatalf("split1 unexpected: %d %+v", split1.StatusCode, splitOut)
+	}
+	split2, _ := bobCl.Post(ts.URL+"/api/arcades/club-arcade/cabs/club-cab-1/dvr/split", "application/json", nil)
+	var split2Body map[string]any
+	_ = json.NewDecoder(split2.Body).Decode(&split2Body)
+	_ = split2.Body.Close()
+	if split2.StatusCode != http.StatusTooManyRequests || split2.Header.Get("Retry-After") == "" {
+		t.Fatalf("split2 expected 429 + Retry-After, got %d hdr=%q body=%+v", split2.StatusCode, split2.Header.Get("Retry-After"), split2Body)
 	}
 
-	// Stranger receives a descriptive 403 containing their email when polling command status.
-	forbidResp, err := strangerClient.Get(httpSrv.URL + "/api/arcades/club-arcade/commands/" + trigRes.Command.ID)
-	if err != nil {
-		t.Fatal(err)
+	// Stranger cannot read command (403); Alice can (200).
+	stCmd, _ := strangerCl.Get(ts.URL + "/api/arcades/club-arcade/commands/" + splitOut.Command.ID)
+	_ = stCmd.Body.Close()
+	if stCmd.StatusCode != http.StatusForbidden {
+		t.Fatalf("stranger GET command = %d, want 403", stCmd.StatusCode)
 	}
-	var forbidBody map[string]any
-	_ = json.NewDecoder(forbidResp.Body).Decode(&forbidBody)
-	_ = forbidResp.Body.Close()
-	if forbidResp.StatusCode != http.StatusForbidden {
-		t.Fatalf("stranger get command = %d, want 403", forbidResp.StatusCode)
+	alCmd, _ := aliceCl.Get(ts.URL + "/api/arcades/club-arcade/commands/" + splitOut.Command.ID)
+	_ = alCmd.Body.Close()
+	if alCmd.StatusCode != http.StatusOK {
+		t.Fatalf("alice GET command = %d, want 200", alCmd.StatusCode)
 	}
-	errStr, _ := forbidBody["error"].(string)
-	if !strings.Contains(errStr, "stranger@example.com") {
-		t.Fatalf("stranger get command error = %q, want email included", errStr)
+	cmdRun := daemonDo(http.MethodPost, "/daemon/v1/commands/"+splitOut.Command.ID+"/result", bytes.NewBufferString(`{"status":"running"}`), "application/json")
+	_ = cmdRun.Body.Close()
+	if cmdRun.StatusCode != http.StatusOK {
+		t.Fatalf("command running = %d, want 200", cmdRun.StatusCode)
 	}
-
-	// Daemon polls, receives save_replay command, triggers OBS, and syncs replay metadata.
-	if _, err := cabDaemon.PollOnce(context.Background()); err != nil {
-		t.Fatalf("daemon poll for command: %v", err)
-	}
-
-	deadline := time.Now().Add(3 * time.Second)
-	var (
-		replayID   string
-		doneDetail string
-	)
-	for time.Now().Before(deadline) {
-		cr, _ := officerClient.Get(httpSrv.URL + "/api/arcades/club-arcade/commands/" + trigRes.Command.ID)
-		var cp struct {
-			Command cloudstore.Command `json:"command"`
-		}
-		_ = json.NewDecoder(cr.Body).Decode(&cp)
-		_ = cr.Body.Close()
-		if cp.Command.Status == cloudstore.CommandDone {
-			replayID = cp.Command.ResultReplayID
-			doneDetail = cp.Command.StatusDetail
-			break
-		}
-		time.Sleep(40 * time.Millisecond)
-	}
-	if replayID == "" {
-		t.Fatal("timed out waiting for save_replay command to complete")
-	}
-	if !strings.Contains(doneDetail, "Replay saved & synced") {
-		t.Fatalf("done status_detail = %q, want 'Replay saved & synced'", doneDetail)
+	cmdDone := daemonDo(http.MethodPost, "/daemon/v1/commands/"+splitOut.Command.ID, bytes.NewBufferString(`{"status":"done"}`), "application/json")
+	_ = cmdDone.Body.Close()
+	if cmdDone.StatusCode != http.StatusOK {
+		t.Fatalf("command done alias = %d, want 200", cmdDone.StatusCode)
 	}
 
-	// Even if a requester is later removed from trigger_emails, they can still poll their own command.
-	if err := st.CreateCommand(context.Background(), cloudstore.Command{
-		ID:           "cmd-requested-by-alice",
+	// 8. Private clip extraction (25 min — no max cap!), privacy enforcement, download disposition, and YouTube upload.
+	tooShort, _ := aliceCl.Post(ts.URL+"/api/arcades/club-arcade/cabs/club-cab-1/clips", "application/json", bytes.NewBufferString(`{
+		"start_time":"`+now.Add(-500*time.Millisecond).Format(time.RFC3339Nano)+`",
+		"end_time":"`+now.Format(time.RFC3339Nano)+`"
+	}`))
+	_ = tooShort.Body.Close()
+	if tooShort.StatusCode != http.StatusBadRequest {
+		t.Fatalf("sub-1s clip = %d, want 400", tooShort.StatusCode)
+	}
+
+	clipReqBody, _ := json.Marshal(map[string]any{
+		"start_time": now.Add(-25 * time.Minute).Format(time.RFC3339),
+		"end_time":   now.Format(time.RFC3339),
+		"title":      "Long Session: Finals!",
+	})
+	clipResp, _ := aliceCl.Post(ts.URL+"/api/arcades/club-arcade/cabs/club-cab-1/clips", "application/json", bytes.NewReader(clipReqBody))
+	var clipOut struct {
+		Clip cloudstore.Clip `json:"clip"`
+	}
+	_ = json.NewDecoder(clipResp.Body).Decode(&clipOut)
+	_ = clipResp.Body.Close()
+	if clipResp.StatusCode != http.StatusAccepted || clipOut.Clip.DurationSec != 1500 || clipOut.Clip.Status != cloudstore.ClipStatusQueued {
+		t.Fatalf("create clip unexpected: %d %+v", clipResp.StatusCode, clipOut)
+	}
+
+	// Daemon claims clip, streams blob, rejects cross-tenant key, marks ready.
+	claimResp := daemonDo(http.MethodPost, "/daemon/v1/clips/"+clipOut.Clip.ID+"/claim", nil, "application/json")
+	var claimBody struct {
+		ClipID string `json:"clip_id"`
+		Title  string `json:"title"`
+	}
+	_ = json.NewDecoder(claimResp.Body).Decode(&claimBody)
+	_ = claimResp.Body.Close()
+	if claimResp.StatusCode != http.StatusOK || claimBody.ClipID != clipOut.Clip.ID {
+		t.Fatalf("claim clip unexpected: %d %+v", claimResp.StatusCode, claimBody)
+	}
+	blobPut := daemonDo(http.MethodPut, "/daemon/v1/clips/"+clipOut.Clip.ID+"/blob", bytes.NewBufferString("private-mp4-data"), "video/mp4")
+	var blobPutBody struct {
+		VideoBlobKey string `json:"video_blob_key"`
+	}
+	_ = json.NewDecoder(blobPut.Body).Decode(&blobPutBody)
+	_ = blobPut.Body.Close()
+	if blobPut.StatusCode != http.StatusOK || blobPutBody.VideoBlobKey != "club-arcade/club-cab-1/clips/"+clipOut.Clip.ID+".mp4" {
+		t.Fatalf("clip blob PUT unexpected: %d %+v", blobPut.StatusCode, blobPutBody)
+	}
+	badProg := daemonDo(http.MethodPost, "/daemon/v1/clips/"+clipOut.Clip.ID+"/progress", bytes.NewBufferString(`{"video_blob_key":"other/cab/clips/x.mp4"}`), "application/json")
+	_ = badProg.Body.Close()
+	if badProg.StatusCode != http.StatusBadRequest {
+		t.Fatalf("cross-tenant video_blob_key = %d, want 400", badProg.StatusCode)
+	}
+	okProgBody, _ := json.Marshal(map[string]any{
+		"status":         "ready",
+		"status_detail":  "Ready to preview & download",
+		"size_bytes":     len("private-mp4-data"),
+		"bytes_uploaded": len("private-mp4-data"),
+		"duration_sec":   1500,
+		"video_blob_key": blobPutBody.VideoBlobKey,
+	})
+	okProg := daemonDo(http.MethodPost, "/daemon/v1/clips/"+clipOut.Clip.ID+"/progress", bytes.NewReader(okProgBody), "application/json")
+	_ = okProg.Body.Close()
+	if okProg.StatusCode != http.StatusOK {
+		t.Fatalf("clip progress ready = %d, want 200", okProg.StatusCode)
+	}
+
+	// Owner sees video_url & download_url; downloads work with Content-Disposition.
+	aliceMeResp, _ := aliceCl.Get(ts.URL + "/api/arcades/club-arcade/me")
+	var aliceMe struct {
+		Clips []clipView `json:"clips"`
+	}
+	_ = json.NewDecoder(aliceMeResp.Body).Decode(&aliceMe)
+	_ = aliceMeResp.Body.Close()
+	if len(aliceMe.Clips) != 1 || aliceMe.Clips[0].DownloadURL != aliceMe.Clips[0].VideoURL+"?download=1" {
+		t.Fatalf("alice clips unexpected: %+v", aliceMe.Clips)
+	}
+
+	vidGet, _ := aliceCl.Get(ts.URL + aliceMe.Clips[0].VideoURL)
+	vidData, _ := io.ReadAll(vidGet.Body)
+	_ = vidGet.Body.Close()
+	if vidGet.StatusCode != http.StatusOK || string(vidData) != "private-mp4-data" {
+		t.Fatalf("alice video GET = %d %q", vidGet.StatusCode, string(vidData))
+	}
+	dlGet, _ := aliceCl.Get(ts.URL + aliceMe.Clips[0].DownloadURL)
+	_ = dlGet.Body.Close()
+	cd := dlGet.Header.Get("Content-Disposition")
+	if dlGet.StatusCode != http.StatusOK || cd != `attachment; filename="Long-Session-Finals.mp4"` {
+		t.Fatalf("download disposition = %q (status=%d)", cd, dlGet.StatusCode)
+	}
+
+	// Bob (another approved member on the SAME cab!) CANNOT see or access Alice's private clip (404).
+	bobMeResp, _ := bobCl.Get(ts.URL + "/api/arcades/club-arcade/me")
+	var bobMe struct {
+		Clips []clipView `json:"clips"`
+	}
+	_ = json.NewDecoder(bobMeResp.Body).Decode(&bobMe)
+	_ = bobMeResp.Body.Close()
+	if len(bobMe.Clips) != 0 {
+		t.Fatalf("bob saw alice's private clip: %+v", bobMe.Clips)
+	}
+	bobVid, _ := bobCl.Get(ts.URL + aliceMe.Clips[0].VideoURL)
+	_ = bobVid.Body.Close()
+	if bobVid.StatusCode != http.StatusNotFound {
+		t.Fatalf("bob GET alice's clip video = %d, want 404", bobVid.StatusCode)
+	}
+	bobUp, _ := bobCl.Post(ts.URL+"/api/arcades/club-arcade/clips/"+clipOut.Clip.ID+"/upload", "application/json", nil)
+	_ = bobUp.Body.Close()
+	if bobUp.StatusCode != http.StatusNotFound {
+		t.Fatalf("bob upload alice's clip = %d, want 404", bobUp.StatusCode)
+	}
+
+	// Expired clip returns 404 and is omitted from /me.
+	expired := cloudstore.Clip{
+		ID:           "expired-clip-1",
 		ArcadeSlug:   "club-arcade",
 		CabID:        "club-cab-1",
-		Type:         "save_replay",
-		RequestedBy:  "alice@example.com",
-		Status:       cloudstore.CommandRunning,
-		StatusDetail: "Triggering OBS SaveReplayBuffer…",
-		ExpiresAt:    time.Now().UTC().Add(time.Minute),
-	}); err != nil {
-		t.Fatalf("CreateCommand for alice: %v", err)
+		UserSub:      "sub-alice",
+		Title:        "Expired",
+		Status:       cloudstore.ClipStatusReady,
+		VideoBlobKey: blobPutBody.VideoBlobKey,
+		ExpiresAt:    now.Add(-time.Minute),
 	}
-	aliceCmdResp, err := aliceClient.Get(httpSrv.URL + "/api/arcades/club-arcade/commands/cmd-requested-by-alice")
-	if err != nil {
+	if err := st.CreateClip(context.Background(), expired); err != nil {
 		t.Fatal(err)
 	}
-	_ = aliceCmdResp.Body.Close()
-	if aliceCmdResp.StatusCode != http.StatusOK {
-		t.Fatalf("alice get own command = %d, want 200", aliceCmdResp.StatusCode)
+	expVid, _ := aliceCl.Get(ts.URL + "/api/arcades/club-arcade/clips/expired-clip-1/video")
+	_ = expVid.Body.Close()
+	if expVid.StatusCode != http.StatusNotFound {
+		t.Fatalf("expired clip video = %d, want 404", expVid.StatusCode)
 	}
 
-	// Older daemons omitting status_detail still get sensible server defaults.
-	reqDef, _ := http.NewRequest(http.MethodPost, httpSrv.URL+"/daemon/v1/commands/cmd-requested-by-alice/result", bytes.NewBufferString(`{"status":"running"}`))
-	reqDef.Header.Set("Authorization", "Bearer "+created.CabToken)
-	reqDef.Header.Set("Content-Type", "application/json")
-	defResp, err := httpSrv.Client().Do(reqDef)
-	if err != nil || defResp.StatusCode != http.StatusOK {
-		t.Fatalf("daemon default status update = %v (err=%v), want 200", defResp, err)
-	}
-	_ = defResp.Body.Close()
-	aliceCmd, err := st.GetCommand(context.Background(), "cmd-requested-by-alice")
-	if err != nil || aliceCmd.StatusDetail != "Cab daemon is saving replay…" {
-		t.Fatalf("default running status_detail = %q (err=%v), want default", aliceCmd.StatusDetail, err)
-	}
-
-	// 7. Alice cannot upload before connecting YouTube scope.
-	noYTResp, err := aliceClient.Post(httpSrv.URL+"/api/arcades/club-arcade/cabs/club-cab-1/replays/"+replayID+"/upload", "application/json", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Upload without YouTube scope returns 401 youtube_not_connected.
+	noYT, _ := aliceCl.Post(ts.URL+"/api/arcades/club-arcade/clips/"+clipOut.Clip.ID+"/upload", "application/json", nil)
 	var noYTBody map[string]any
-	_ = json.NewDecoder(noYTResp.Body).Decode(&noYTBody)
-	_ = noYTResp.Body.Close()
-	if noYTResp.StatusCode != http.StatusUnauthorized || noYTBody["error_code"] != "youtube_not_connected" {
-		t.Fatalf("upload without YouTube = %d %+v, want 401 youtube_not_connected", noYTResp.StatusCode, noYTBody)
+	_ = json.NewDecoder(noYT.Body).Decode(&noYTBody)
+	_ = noYT.Body.Close()
+	if noYT.StatusCode != http.StatusUnauthorized || noYTBody["error_code"] != "youtube_not_connected" {
+		t.Fatalf("upload without YT = %d %+v", noYT.StatusCode, noYTBody)
 	}
 
-	// 8. Alice connects YouTube scope and queues an upload.
-	_, ytAuthURL := loginWithExistingClient(t, aliceClient, httpSrv.URL, "alice-yt", "scope=youtube&arcade=club-arcade&return_to=/club-arcade")
+	// Connect YouTube scope and upload clip with custom title.
+	_, ytAuthURL := loginWithExistingClient(t, aliceCl, ts.URL, "alice-yt", "scope=youtube&return_to=/club-arcade")
 	if got := ytAuthURL.Query().Get("scope"); got != auth.ScopeYouTubeUpload {
 		t.Fatalf("youtube scope = %q, want %q", got, auth.ScopeYouTubeUpload)
 	}
@@ -372,193 +627,107 @@ func TestMultiCabAllowlistsTriggerAndDirectDaemonUpload(t *testing.T) {
 		t.Fatalf("youtube prompt = %q, want 'consent select_account'", got)
 	}
 
-	upResp, err := aliceClient.Post(httpSrv.URL+"/api/arcades/club-arcade/cabs/club-cab-1/replays/"+replayID+"/upload", "application/json", nil)
-	if err != nil || upResp.StatusCode != http.StatusAccepted {
-		t.Fatalf("alice upload = %d (err=%v), want 202", upResp.StatusCode, err)
-	}
-	var upPayload struct {
+	upResp, _ := aliceCl.Post(ts.URL+"/api/arcades/club-arcade/clips/"+clipOut.Clip.ID+"/upload", "application/json",
+		bytes.NewBufferString(`{"title":"Custom YT Title"}`))
+	var upOut struct {
 		Job cloudstore.Job `json:"job"`
 	}
-	_ = json.NewDecoder(upResp.Body).Decode(&upPayload)
+	_ = json.NewDecoder(upResp.Body).Decode(&upOut)
 	_ = upResp.Body.Close()
-	if !strings.HasPrefix(upPayload.Job.Title, "Club Night — ") {
-		t.Fatalf("expected arcade title prefix in job title, got %q", upPayload.Job.Title)
+	if upResp.StatusCode != http.StatusAccepted || upOut.Job.Title != "Custom YT Title" || upOut.Job.ClipID != clipOut.Clip.ID {
+		t.Fatalf("upload clip unexpected: %d %+v", upResp.StatusCode, upOut)
 	}
 
-	// 9. Daemon polls, claims job (getting short-lived access token), uploads directly to mock YouTube.
-	if _, err := cabDaemon.PollOnce(context.Background()); err != nil {
-		t.Fatalf("daemon poll for job: %v", err)
+	// Daemon claims job, reports progress, fails once, Alice retries, daemon completes.
+	jClaim := daemonDo(http.MethodPost, "/daemon/v1/jobs/"+upOut.Job.ID+"/claim", nil, "application/json")
+	var jClaimBody struct {
+		JobID       string `json:"job_id"`
+		ClipID      string `json:"clip_id"`
+		Title       string `json:"title"`
+		AccessToken string `json:"access_token"`
+	}
+	_ = json.NewDecoder(jClaim.Body).Decode(&jClaimBody)
+	_ = jClaim.Body.Close()
+	if jClaim.StatusCode != http.StatusOK || jClaimBody.ClipID != clipOut.Clip.ID || jClaimBody.AccessToken != "tok-alice-yt" {
+		t.Fatalf("job claim unexpected: %d %+v", jClaim.StatusCode, jClaimBody)
+	}
+	jFail := daemonDo(http.MethodPost, "/daemon/v1/jobs/"+upOut.Job.ID+"/fail", bytes.NewBufferString(`{"error_code":"network","error_message":"timeout"}`), "application/json")
+	_ = jFail.Body.Close()
+	if jFail.StatusCode != http.StatusOK {
+		t.Fatalf("job fail = %d, want 200", jFail.StatusCode)
+	}
+	retryResp, _ := aliceCl.Post(ts.URL+"/api/arcades/club-arcade/jobs/"+upOut.Job.ID+"/retry", "application/json", nil)
+	_ = retryResp.Body.Close()
+	if retryResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("job retry = %d, want 202", retryResp.StatusCode)
+	}
+	jClaim2 := daemonDo(http.MethodPost, "/daemon/v1/jobs/"+upOut.Job.ID+"/claim", nil, "application/json")
+	_ = jClaim2.Body.Close()
+	jDone := daemonDo(http.MethodPost, "/daemon/v1/jobs/"+upOut.Job.ID+"/complete", bytes.NewBufferString(`{"youtube_video_id":"yt_clip_999","status_detail":"Uploaded!"}`), "application/json")
+	_ = jDone.Body.Close()
+	if jDone.StatusCode != http.StatusOK {
+		t.Fatalf("job complete = %d, want 200", jDone.StatusCode)
 	}
 
-	deadline = time.Now().Add(3 * time.Second)
-	var completedJob *cloudstore.Job
-	for time.Now().Before(deadline) {
-		mr, _ := aliceClient.Get(httpSrv.URL + "/api/arcades/club-arcade/me")
-		var mp struct {
-			Jobs []cloudstore.Job `json:"jobs"`
-		}
-		_ = json.NewDecoder(mr.Body).Decode(&mp)
-		_ = mr.Body.Close()
-		if len(mp.Jobs) == 1 && mp.Jobs[0].Status == cloudstore.JobStatusDone {
-			j := mp.Jobs[0]
-			completedJob = &j
-			break
-		}
-		time.Sleep(40 * time.Millisecond)
+	// Admin blocks Alice -> immediately denied timeline and re-join.
+	blkReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/arcades/club-arcade/admin/cabs/club-cab-1/members/sub-alice",
+		bytes.NewBufferString(`{"status":"blocked","role":"member"}`))
+	blkResp, _ := ownerCl.Do(blkReq)
+	_ = blkResp.Body.Close()
+	if blkResp.StatusCode != http.StatusOK {
+		t.Fatalf("block alice = %d, want 200", blkResp.StatusCode)
 	}
-	if completedJob == nil {
-		t.Fatal("timed out waiting for direct daemon upload to complete")
+	blkTL, _ := aliceCl.Get(ts.URL + "/api/arcades/club-arcade/cabs/club-cab-1/dvr/timeline")
+	_ = blkTL.Body.Close()
+	if blkTL.StatusCode != http.StatusForbidden {
+		t.Fatalf("blocked timeline = %d, want 403", blkTL.StatusCode)
 	}
-	if completedJob.YouTubeVideoID != "yt_direct_777" {
-		t.Fatalf("youtube_video_id = %q, want yt_direct_777", completedJob.YouTubeVideoID)
+	blkJoin, _ := aliceCl.Post(ts.URL+"/api/arcades/club-arcade/cabs/club-cab-1/join", "application/json",
+		bytes.NewBufferString(`{"display_name":"Alice Back","pin":"4242"}`))
+	_ = blkJoin.Body.Close()
+	if blkJoin.StatusCode != http.StatusForbidden {
+		t.Fatalf("blocked rejoin = %d, want 403", blkJoin.StatusCode)
 	}
+
+	// Confirm zero Google PII leaked into structured logs.
+	assertNoPII(t, "server logs", logBuf.String())
 }
 
-func TestBYOAndSharedOAuthTokenScoping(t *testing.T) {
+func TestPresignedR2SpriteClipSingleMultipartAndDisposition(t *testing.T) {
 	dir := t.TempDir()
-	mockGoogle, mu, lastClientByCode := newMockGoogleServer(t)
-
-	key, _ := crypto.LoadOrCreateKey("", filepath.Join(dir, "secret.key"))
-	box, _ := crypto.NewBox(key)
-	st, err := cloudstore.OpenSQLite(filepath.Join(dir, "cloud.db"), box)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	blobs, _ := cloudstore.OpenDiskBlobStore(filepath.Join(dir, "blobs"))
-	defer blobs.Close()
-
-	googleClient := &auth.GoogleClient{
-		ClientID:     "shared-cid",
-		ClientSecret: "shared-csec",
-		RedirectURL:  "http://cloud.local/auth/google/callback",
-		HTTPClient:   mockGoogle.Client(),
-		AuthURL:      mockGoogle.URL + "/auth",
-		TokenURL:     mockGoogle.URL + "/token",
-		UserInfoURL:  mockGoogle.URL + "/userinfo",
-	}
-
-	srv := New(st, blobs, googleClient, Config{
-		SuperAdmins:   []string{"admin@example.com"},
-		PublicBaseURL: "http://cloud.local",
-	})
-	ts := httptest.NewServer(srv)
-	defer ts.Close()
-
-	adminCl, _ := loginClient(t, ts.URL, "admin", "")
-	// Create shared arcade and BYO arcade.
-	r1, _ := adminCl.Post(ts.URL+"/api/platform/arcades", "application/json", bytes.NewBufferString(`{"name":"Shared Arc","slug":"shared-arc"}`))
-	_ = r1.Body.Close()
-	r2, _ := adminCl.Post(ts.URL+"/api/platform/arcades", "application/json", bytes.NewBufferString(`{"name":"BYO Arc","slug":"byo-arc"}`))
-	_ = r2.Body.Close()
-
-	// Configure BYO OAuth client via client_secret JSON.
-	oauthJSON := `{"web":{"client_id":"byo-cid","client_secret":"byo-csec"}}`
-	settingsBody, _ := json.Marshal(map[string]any{"oauth_json": oauthJSON})
-	sReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/arcades/byo-arc/admin/settings", bytes.NewReader(settingsBody))
-	sReq.Header.Set("Content-Type", "application/json")
-	sResp, err := adminCl.Do(sReq)
-	if err != nil || sResp.StatusCode != http.StatusOK {
-		t.Fatalf("update BYO settings status=%v err=%v", sResp.StatusCode, err)
-	}
-	_ = sResp.Body.Close()
-
-	// Alice connects YouTube on shared-arc -> stored under "shared", uses shared-cid.
-	aliceCl, sharedAuthURL := loginClient(t, ts.URL, "alice-yt", "scope=youtube&arcade=shared-arc&return_to=/shared-arc")
-	if sharedAuthURL.Query().Get("client_id") != "shared-cid" {
-		t.Fatalf("shared-arc client_id = %q, want shared-cid", sharedAuthURL.Query().Get("client_id"))
-	}
-
-	checkYT := func(slug string) bool {
-		resp, err := aliceCl.Get(ts.URL + "/api/arcades/" + slug + "/me")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		var body struct {
-			User struct {
-				YouTubeConnected bool `json:"youtube_connected"`
-			} `json:"user"`
-		}
-		_ = json.NewDecoder(resp.Body).Decode(&body)
-		return body.User.YouTubeConnected
-	}
-
-	if !checkYT("shared-arc") {
-		t.Fatal("expected alice youtube_connected=true on shared-arc")
-	}
-	if checkYT("byo-arc") {
-		t.Fatal("expected alice youtube_connected=false on byo-arc (custom OAuth scope isolation)")
-	}
-
-	// Alice connects YouTube on byo-arc -> stored under "byo-arc", uses byo-cid.
-	_, byoAuthURL := loginWithExistingClient(t, aliceCl, ts.URL, "alice-byo", "scope=youtube&arcade=byo-arc&return_to=/byo-arc")
-	if byoAuthURL.Query().Get("client_id") != "byo-cid" {
-		t.Fatalf("byo-arc client_id = %q, want byo-cid", byoAuthURL.Query().Get("client_id"))
-	}
-	if !checkYT("byo-arc") {
-		t.Fatal("expected alice youtube_connected=true on byo-arc after connecting")
-	}
-
-	mu.Lock()
-	gotSharedCID := lastClientByCode["alice-yt"]
-	gotBYOCID := lastClientByCode["alice-byo"]
-	mu.Unlock()
-	if gotSharedCID != "shared-cid" || gotBYOCID != "byo-cid" {
-		t.Fatalf("token exchange client_ids mismatch: shared=%q byo=%q", gotSharedCID, gotBYOCID)
-	}
-}
-
-func TestParseOAuthClientJSON(t *testing.T) {
-	cases := []struct {
-		name    string
-		input   string
-		wantID  string
-		wantSec string
-		wantErr bool
-	}{
-		{"web", `{"web":{"client_id":"w-id","client_secret":"w-sec"}}`, "w-id", "w-sec", false},
-		{"installed", `{"installed":{"client_id":"i-id","client_secret":"i-sec"}}`, "i-id", "i-sec", false},
-		{"flat", `{"client_id":"f-id","client_secret":"f-sec"}`, "f-id", "f-sec", false},
-		{"missing secret", `{"web":{"client_id":"only-id"}}`, "", "", true},
-		{"invalid json", `{nope`, "", "", true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			id, sec, err := ParseOAuthClientJSON([]byte(tc.input))
-			if tc.wantErr {
-				if err == nil {
-					t.Fatalf("expected error, got id=%q", id)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("unexpected err: %v", err)
-			}
-			if id != tc.wantID || sec != tc.wantSec {
-				t.Fatalf("got (%q,%q), want (%q,%q)", id, sec, tc.wantID, tc.wantSec)
-			}
-		})
-	}
-}
-
-func TestPresignedR2DirectUploadAndRedirect(t *testing.T) {
-	dir := t.TempDir()
-	mockGoogle, _, _ := newMockGoogleServer(t)
+	mockGoogle := newMockGoogleServer(t)
 
 	var (
-		objMu   sync.Mutex
-		objects = map[string][]byte{}
+		objMu     sync.Mutex
+		objects   = map[string][]byte{}
+		completed int
+		aborted   int
 	)
 	fakeR2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodPut:
+		q := r.URL.Query()
+		switch {
+		case r.Method == http.MethodPost && q.Has("uploads"):
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(`<InitiateMultipartUploadResult><UploadId>up-123</UploadId></InitiateMultipartUploadResult>`))
+		case r.Method == http.MethodPost && q.Get("uploadId") == "up-123":
+			objMu.Lock()
+			completed++
+			objMu.Unlock()
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(`<CompleteMultipartUploadResult></CompleteMultipartUploadResult>`))
+		case r.Method == http.MethodDelete && q.Get("uploadId") == "up-123":
+			objMu.Lock()
+			aborted++
+			objMu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPut:
 			data, _ := io.ReadAll(r.Body)
 			objMu.Lock()
 			objects[r.URL.Path] = data
 			objMu.Unlock()
+			w.Header().Set("ETag", `"etag-1"`)
 			w.WriteHeader(http.StatusOK)
-		case http.MethodGet:
+		case r.Method == http.MethodGet:
 			objMu.Lock()
 			data, ok := objects[r.URL.Path]
 			objMu.Unlock()
@@ -590,8 +759,8 @@ func TestPresignedR2DirectUploadAndRedirect(t *testing.T) {
 	defer st.Close()
 
 	googleClient := &auth.GoogleClient{
-		ClientID:     "shared-cid",
-		ClientSecret: "shared-csec",
+		ClientID:     "central-cid",
+		ClientSecret: "central-csec",
 		RedirectURL:  "http://cloud.local/auth/google/callback",
 		HTTPClient:   mockGoogle.Client(),
 		AuthURL:      mockGoogle.URL + "/auth",
@@ -600,13 +769,13 @@ func TestPresignedR2DirectUploadAndRedirect(t *testing.T) {
 	}
 
 	srv := New(st, r2, googleClient, Config{
-		SuperAdmins:   []string{"admin@example.com"},
-		PublicBaseURL: "http://cloud.local",
+		SuperAdminSubs: []string{"sub-super"},
+		PublicBaseURL:  "http://cloud.local",
 	})
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
-	// Verify /healthz reports r2_configured=true and CSP includes fakeR2 origin.
+	// Verify /healthz and CSP (R2 origin included, lh3.googleusercontent.com removed).
 	hzResp, err := ts.Client().Get(ts.URL + "/healthz")
 	if err != nil {
 		t.Fatal(err)
@@ -618,110 +787,170 @@ func TestPresignedR2DirectUploadAndRedirect(t *testing.T) {
 	if hz["r2_configured"] != true {
 		t.Fatalf("/healthz r2_configured = %v, want true", hz["r2_configured"])
 	}
-	if !strings.Contains(csp, "img-src 'self' data: https://lh3.googleusercontent.com "+fakeR2.URL) ||
+	if strings.Contains(csp, "lh3.googleusercontent.com") {
+		t.Fatalf("CSP should not include lh3.googleusercontent.com: %q", csp)
+	}
+	if !strings.Contains(csp, "img-src 'self' data: "+fakeR2.URL) ||
 		!strings.Contains(csp, "media-src 'self' blob: "+fakeR2.URL) {
-		t.Fatalf("CSP missing R2 public host: %q", csp)
+		t.Fatalf("CSP missing R2 host: %q", csp)
 	}
 
-	// Create arcade + cab.
-	adminCl, _ := loginClient(t, ts.URL, "admin", "")
-	r1, _ := adminCl.Post(ts.URL+"/api/platform/arcades", "application/json", bytes.NewBufferString(`{"name":"R2 Arc","slug":"r2-arc"}`))
+	superCl, _ := loginClient(t, ts.URL, "super", "")
+	r1, _ := superCl.Post(ts.URL+"/api/platform/arcades", "application/json", bytes.NewBufferString(`{"name":"R2 Arc","slug":"r2-arc"}`))
 	_ = r1.Body.Close()
-	cabResp, _ := adminCl.Post(ts.URL+"/api/arcades/r2-arc/admin/cabs", "application/json",
-		bytes.NewBufferString(`{"id":"r2-cab","name":"R2 Cab","allowed_emails":["alice@example.com"]}`))
+	cabResp, _ := superCl.Post(ts.URL+"/api/arcades/r2-arc/admin/cabs", "application/json",
+		bytes.NewBufferString(`{"id":"r2-cab","name":"R2 Cab"}`))
 	var created struct {
 		CabToken string `json:"cab_token"`
 	}
 	_ = json.NewDecoder(cabResp.Body).Decode(&created)
 	_ = cabResp.Body.Close()
 
-	// 1. Daemon requests presigned PUT URLs.
-	pReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/daemon/v1/replays/rep1/presign",
-		bytes.NewBufferString(`{"has_thumb":true,"has_timelapse":true}`))
-	pReq.Header.Set("Authorization", "Bearer "+created.CabToken)
-	pReq.Header.Set("Content-Type", "application/json")
-	pResp, err := ts.Client().Do(pReq)
-	if err != nil || pResp.StatusCode != http.StatusOK {
-		t.Fatalf("presign status=%v err=%v", pResp.StatusCode, err)
+	// Heartbeat cab online.
+	daemonDo := func(method, path string, body io.Reader) *http.Response {
+		req, _ := http.NewRequest(method, ts.URL+path, body)
+		req.Header.Set("Authorization", "Bearer "+created.CabToken)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("daemon %s %s: %v", method, path, err)
+		}
+		return resp
 	}
-	var presigned struct {
-		DirectUpload     bool   `json:"direct_upload"`
-		ThumbPutURL      string `json:"thumb_put_url"`
-		ThumbBlobKey     string `json:"thumb_blob_key"`
-		TimelapsePutURL  string `json:"timelapse_put_url"`
-		TimelapseBlobKey string `json:"timelapse_blob_key"`
+	hb := daemonDo(http.MethodPost, "/daemon/v1/heartbeat", bytes.NewBufferString(`{"obs_connected":true,"recording_active":true}`))
+	_ = hb.Body.Close()
+
+	// Sprite presign + direct PUT + timeline + 302 redirect.
+	spPre := daemonDo(http.MethodPost, "/daemon/v1/dvr/chunks/c1/presign", nil)
+	var spOut struct {
+		DirectUpload  bool   `json:"direct_upload"`
+		SpritePutURL  string `json:"sprite_put_url"`
+		SpriteBlobKey string `json:"sprite_blob_key"`
 	}
-	_ = json.NewDecoder(pResp.Body).Decode(&presigned)
-	_ = pResp.Body.Close()
-	if !presigned.DirectUpload {
-		t.Fatal("expected direct_upload=true for R2 store")
+	_ = json.NewDecoder(spPre.Body).Decode(&spOut)
+	_ = spPre.Body.Close()
+	if !spOut.DirectUpload || spOut.SpriteBlobKey != "r2-arc/r2-cab/sprites/c1.jpg" {
+		t.Fatalf("sprite presign unexpected: %+v", spOut)
 	}
-	if presigned.ThumbBlobKey != "r2-arc/r2-cab/rep1/thumb.jpg" || presigned.TimelapseBlobKey != "r2-arc/r2-cab/rep1/timelapse.mp4" {
-		t.Fatalf("unexpected blob keys: %+v", presigned)
+	putSp, _ := http.NewRequest(http.MethodPut, spOut.SpritePutURL, bytes.NewBufferString("jpeg"))
+	resSp, err := fakeR2.Client().Do(putSp)
+	if err != nil || resSp.StatusCode != http.StatusOK {
+		t.Fatalf("sprite R2 PUT failed: %v %v", resSp, err)
+	}
+	_ = resSp.Body.Close()
+
+	tlPush := daemonDo(http.MethodPost, "/daemon/v1/dvr/timeline", bytes.NewBufferString(`{
+		"chunks":[{"id":"c1","filename":"c1.mkv","sprite_blob_key":"r2-arc/r2-cab/sprites/c1.jpg"}]
+	}`))
+	_ = tlPush.Body.Close()
+
+	spRedirect, _ := superCl.Get(ts.URL + "/api/arcades/r2-arc/cabs/r2-cab/dvr/chunks/c1/sprite")
+	_ = spRedirect.Body.Close()
+	if spRedirect.StatusCode != http.StatusFound {
+		t.Fatalf("sprite GET status = %d, want 302", spRedirect.StatusCode)
+	}
+	spLoc, _ := spRedirect.Location()
+	if spLoc == nil || !strings.HasPrefix(spLoc.String(), fakeR2.URL+"/test-bucket/r2-arc/r2-cab/sprites/c1.jpg?") {
+		t.Fatalf("unexpected sprite redirect: %v", spLoc)
 	}
 
-	// Upload directly to fake R2 via presigned PUT.
-	putThumb, _ := http.NewRequest(http.MethodPut, presigned.ThumbPutURL, bytes.NewBufferString("jpeg-bytes"))
-	resThumb, err := fakeR2.Client().Do(putThumb)
-	if err != nil || resThumb.StatusCode != http.StatusOK {
-		t.Fatalf("direct PUT thumb failed: %v %v", resThumb.StatusCode, err)
-	}
-	_ = resThumb.Body.Close()
-
-	// 2. Reject cross-tenant blob key injection on JSON commit.
-	badCommit, _ := json.Marshal(map[string]any{
-		"meta":           map[string]any{"filename": "rep1.mp4"},
-		"thumb_blob_key": "other-arc/other-cab/rep1/thumb.jpg",
+	// Create clip as super-admin.
+	now := time.Now().UTC()
+	clipReq, _ := json.Marshal(map[string]any{
+		"start_time": now.Add(-10 * time.Minute).Format(time.RFC3339),
+		"end_time":   now.Format(time.RFC3339),
+		"title":      "R2 Finals",
 	})
-	badReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/daemon/v1/replays/rep1", bytes.NewReader(badCommit))
-	badReq.Header.Set("Authorization", "Bearer "+created.CabToken)
-	badReq.Header.Set("Content-Type", "application/json")
-	badResp, _ := ts.Client().Do(badReq)
-	_ = badResp.Body.Close()
-	if badResp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("cross-tenant blob key commit = %d, want 400", badResp.StatusCode)
+	cResp, _ := superCl.Post(ts.URL+"/api/arcades/r2-arc/cabs/r2-cab/clips", "application/json", bytes.NewReader(clipReq))
+	var cOut struct {
+		Clip cloudstore.Clip `json:"clip"`
+	}
+	_ = json.NewDecoder(cResp.Body).Decode(&cOut)
+	_ = cResp.Body.Close()
+
+	// Single PUT presign (<= 64 MiB).
+	singlePre := daemonDo(http.MethodPost, "/daemon/v1/clips/"+cOut.Clip.ID+"/presign", bytes.NewBufferString(`{"size_bytes":10485760}`))
+	var singleOut struct {
+		DirectUpload bool   `json:"direct_upload"`
+		Multipart    bool   `json:"multipart"`
+		PutURL       string `json:"put_url"`
+		BlobKey      string `json:"blob_key"`
+	}
+	_ = json.NewDecoder(singlePre.Body).Decode(&singleOut)
+	_ = singlePre.Body.Close()
+	if !singleOut.DirectUpload || singleOut.Multipart || singleOut.PutURL == "" || singleOut.BlobKey != "r2-arc/r2-cab/clips/"+cOut.Clip.ID+".mp4" {
+		t.Fatalf("single clip presign unexpected: %+v", singleOut)
 	}
 
-	// 3. Valid JSON commit succeeds.
-	okCommit, _ := json.Marshal(map[string]any{
-		"meta":             map[string]any{"filename": "rep1.mp4", "recorded_at": time.Now().UTC().Format(time.RFC3339)},
-		"thumb_blob_key":   presigned.ThumbBlobKey,
-		"preview_blob_key": presigned.TimelapseBlobKey,
+	// Multipart presign (100 MiB -> 4 parts of 32 MiB).
+	multiPre := daemonDo(http.MethodPost, "/daemon/v1/clips/"+cOut.Clip.ID+"/presign", bytes.NewBufferString(`{"size_bytes":104857600}`))
+	var multiOut struct {
+		DirectUpload bool     `json:"direct_upload"`
+		Multipart    bool     `json:"multipart"`
+		UploadID     string   `json:"upload_id"`
+		BlobKey      string   `json:"blob_key"`
+		PartSize     int64    `json:"part_size"`
+		PartURLs     []string `json:"part_urls"`
+	}
+	_ = json.NewDecoder(multiPre.Body).Decode(&multiOut)
+	_ = multiPre.Body.Close()
+	if !multiOut.DirectUpload || !multiOut.Multipart || multiOut.UploadID != "up-123" || multiOut.PartSize != multipartPartSize || len(multiOut.PartURLs) != 4 {
+		t.Fatalf("multipart clip presign unexpected: %+v", multiOut)
+	}
+
+	// Cross-tenant blob_key rejected on complete-multipart & abort-multipart.
+	badComp := daemonDo(http.MethodPost, "/daemon/v1/clips/"+cOut.Clip.ID+"/complete-multipart",
+		bytes.NewBufferString(`{"upload_id":"up-123","blob_key":"other/cab/clips/x.mp4","parts":[{"part_number":1,"etag":"e1"}]}`))
+	_ = badComp.Body.Close()
+	if badComp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("cross-tenant complete-multipart = %d, want 400", badComp.StatusCode)
+	}
+	badAbort := daemonDo(http.MethodPost, "/daemon/v1/clips/"+cOut.Clip.ID+"/abort-multipart",
+		bytes.NewBufferString(`{"upload_id":"up-123","blob_key":"other/cab/clips/x.mp4"}`))
+	_ = badAbort.Body.Close()
+	if badAbort.StatusCode != http.StatusBadRequest {
+		t.Fatalf("cross-tenant abort-multipart = %d, want 400", badAbort.StatusCode)
+	}
+
+	// Valid complete-multipart and abort-multipart succeed.
+	okCompBody, _ := json.Marshal(map[string]any{
+		"upload_id": multiOut.UploadID,
+		"blob_key":  multiOut.BlobKey,
+		"parts":     []cloudstore.CompletedPart{{PartNumber: 1, ETag: `"e1"`}},
 	})
-	okReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/daemon/v1/replays/rep1", bytes.NewReader(okCommit))
-	okReq.Header.Set("Authorization", "Bearer "+created.CabToken)
-	okReq.Header.Set("Content-Type", "application/json")
-	okResp, _ := ts.Client().Do(okReq)
-	_ = okResp.Body.Close()
-	if okResp.StatusCode != http.StatusOK {
-		t.Fatalf("valid JSON commit = %d, want 200", okResp.StatusCode)
+	okComp := daemonDo(http.MethodPost, "/daemon/v1/clips/"+cOut.Clip.ID+"/complete-multipart", bytes.NewReader(okCompBody))
+	_ = okComp.Body.Close()
+	if okComp.StatusCode != http.StatusOK {
+		t.Fatalf("complete-multipart = %d, want 200", okComp.StatusCode)
 	}
+	okAbortBody, _ := json.Marshal(map[string]any{"upload_id": multiOut.UploadID, "blob_key": multiOut.BlobKey})
+	okAbort := daemonDo(http.MethodPost, "/daemon/v1/clips/"+cOut.Clip.ID+"/abort-multipart", bytes.NewReader(okAbortBody))
+	_ = okAbort.Body.Close()
+	if okAbort.StatusCode != http.StatusOK {
+		t.Fatalf("abort-multipart = %d, want 200", okAbort.StatusCode)
+	}
+	objMu.Lock()
+	if completed != 1 || aborted != 1 {
+		t.Fatalf("expected completed=1 aborted=1, got %d/%d", completed, aborted)
+	}
+	objMu.Unlock()
 
-	// 4. Player GET thumb/timelapse returns 302 redirect to presigned R2 GET URL.
-	aliceCl, _ := loginClient(t, ts.URL, "alice", "")
-	thumbResp, err := aliceCl.Get(ts.URL + "/api/arcades/r2-arc/cabs/r2-cab/replays/rep1/thumb")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = thumbResp.Body.Close()
-	if thumbResp.StatusCode != http.StatusFound {
-		t.Fatalf("GET thumb status = %d, want 302", thumbResp.StatusCode)
-	}
-	loc, _ := thumbResp.Location()
-	if loc == nil || !strings.HasPrefix(loc.String(), fakeR2.URL+"/test-bucket/r2-arc/r2-cab/rep1/thumb.jpg?") {
-		t.Fatalf("unexpected thumb redirect location: %v", loc)
-	}
-	if !strings.Contains(loc.RawQuery, "X-Amz-Signature=") {
-		t.Fatalf("expected SigV4 signature in redirect URL: %s", loc.String())
-	}
+	// Mark clip ready and check download disposition redirect.
+	progBody, _ := json.Marshal(map[string]any{
+		"status":         "ready",
+		"video_blob_key": multiOut.BlobKey,
+	})
+	progResp := daemonDo(http.MethodPost, "/daemon/v1/clips/"+cOut.Clip.ID+"/progress", bytes.NewReader(progBody))
+	_ = progResp.Body.Close()
 
-	tlResp, err := aliceCl.Get(ts.URL + "/api/arcades/r2-arc/cabs/r2-cab/replays/rep1/timelapse")
-	if err != nil {
-		t.Fatal(err)
+	dlRedirect, _ := superCl.Get(ts.URL + "/api/arcades/r2-arc/clips/" + cOut.Clip.ID + "/video?download=1")
+	_ = dlRedirect.Body.Close()
+	if dlRedirect.StatusCode != http.StatusFound {
+		t.Fatalf("video?download=1 status = %d, want 302", dlRedirect.StatusCode)
 	}
-	_ = tlResp.Body.Close()
-	if tlResp.StatusCode != http.StatusFound {
-		t.Fatalf("GET timelapse status = %d, want 302", tlResp.StatusCode)
+	dlLoc, _ := dlRedirect.Location()
+	if dlLoc == nil || !strings.Contains(dlLoc.Query().Get("response-content-disposition"), `attachment; filename="R2-Finals.mp4"`) {
+		t.Fatalf("unexpected download redirect URL: %v", dlLoc)
 	}
 }
 
@@ -737,7 +966,7 @@ func TestPublicPagesLegalRoutesAndSecurityHeaders(t *testing.T) {
 	_ = st.CreateArcade(context.Background(), cloudstore.Arcade{
 		Slug:        "neon-arcade",
 		Name:        "Neon Arcade",
-		OwnerEmails: []string{"owner@example.com"},
+		OwnerSub:    "sub-owner",
 		Timezone:    "UTC",
 		TitlePrefix: "Neon",
 	})
@@ -756,7 +985,6 @@ func TestPublicPagesLegalRoutesAndSecurityHeaders(t *testing.T) {
 		},
 	}
 
-	// Pages with injected config.
 	for _, tc := range []struct {
 		path     string
 		wantText string
@@ -786,7 +1014,6 @@ func TestPublicPagesLegalRoutesAndSecurityHeaders(t *testing.T) {
 		}
 	}
 
-	// Unknown slug -> 404 HTML.
 	for _, p := range []string{"/does-not-exist", "/admin/does-not-exist"} {
 		resp, err := noRedirect.Get(ts.URL + p)
 		if err != nil {
@@ -798,7 +1025,6 @@ func TestPublicPagesLegalRoutesAndSecurityHeaders(t *testing.T) {
 		}
 	}
 
-	// Legal & static routes.
 	for _, p := range []string{"/privacy", "/terms"} {
 		resp, err := noRedirect.Get(ts.URL + p)
 		if err != nil {
@@ -828,7 +1054,6 @@ func TestPublicPagesLegalRoutesAndSecurityHeaders(t *testing.T) {
 		t.Fatalf("/robots.txt unexpected: %d %q", rob.StatusCode, string(robBody))
 	}
 
-	// Public directory lookup returns slug & name only.
 	dirResp, _ := noRedirect.Get(ts.URL + "/api/directory/neon-arcade")
 	var dirData map[string]any
 	_ = json.NewDecoder(dirResp.Body).Decode(&dirData)

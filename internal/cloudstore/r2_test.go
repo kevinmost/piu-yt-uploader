@@ -206,6 +206,206 @@ func TestR2PresignGetAndPut(t *testing.T) {
 	}
 }
 
+func TestR2MultipartAndDisposition(t *testing.T) {
+	ctx := context.Background()
+	const (
+		accessKey = "test-access-key"
+		secretKey = "test-secret-key"
+		bucket    = "clips-bucket"
+		uploadID  = "upl+abc/123="
+	)
+
+	var (
+		mu              sync.Mutex
+		sawCreate       bool
+		sawCompleteXML  string
+		abortStatusCode = http.StatusNoContent
+		completeBody    = `<CompleteMultipartUploadResult><Bucket>clips-bucket</Bucket></CompleteMultipartUploadResult>`
+		abortHits       int
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.EscapedPath(), "/"+bucket+"/") {
+			http.Error(w, "bad path: "+r.URL.EscapedPath(), http.StatusBadRequest)
+			return
+		}
+		if err := verifySigV4Header(r, secretKey, accessKey, "auto", "s3"); err != nil {
+			http.Error(w, "sigv4 mismatch: "+err.Error(), http.StatusForbidden)
+			return
+		}
+		switch r.Method {
+		case http.MethodPost:
+			if _, ok := r.URL.Query()["uploads"]; ok {
+				if got := r.URL.RawQuery; got != "uploads=" {
+					http.Error(w, "unexpected create query: "+got, http.StatusBadRequest)
+					return
+				}
+				if got := r.Header.Get("Content-Type"); got != "video/mp4" {
+					http.Error(w, "unexpected content-type: "+got, http.StatusBadRequest)
+					return
+				}
+				if got := r.Header.Get("x-amz-content-sha256"); got != emptyPayloadHash {
+					http.Error(w, "unexpected empty payload hash", http.StatusBadRequest)
+					return
+				}
+				mu.Lock()
+				sawCreate = true
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/xml")
+				_, _ = w.Write([]byte(`<InitiateMultipartUploadResult><UploadId>` + uploadID + `</UploadId></InitiateMultipartUploadResult>`))
+				return
+			}
+			if gotID := r.URL.Query().Get("uploadId"); gotID == uploadID {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				sum := sha256.Sum256(body)
+				if got := r.Header.Get("x-amz-content-sha256"); got != hex.EncodeToString(sum[:]) {
+					http.Error(w, "complete payload hash mismatch", http.StatusBadRequest)
+					return
+				}
+				if got := r.Header.Get("Content-Type"); got != "application/xml" {
+					http.Error(w, "unexpected complete content-type: "+got, http.StatusBadRequest)
+					return
+				}
+				mu.Lock()
+				sawCompleteXML = string(body)
+				respBody := completeBody
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/xml")
+				_, _ = w.Write([]byte(respBody))
+				return
+			}
+			http.Error(w, "unexpected POST query: "+r.URL.RawQuery, http.StatusBadRequest)
+		case http.MethodDelete:
+			if gotID := r.URL.Query().Get("uploadId"); gotID != uploadID {
+				http.Error(w, "unexpected abort uploadId: "+gotID, http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			abortHits++
+			code := abortStatusCode
+			mu.Unlock()
+			w.WriteHeader(code)
+		default:
+			http.Error(w, "unexpected method "+r.Method, http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	store, err := OpenR2(R2Config{
+		Endpoint:        srv.URL,
+		Bucket:          bucket,
+		AccessKeyID:     accessKey,
+		SecretAccessKey: secretKey,
+		HTTPClient:      srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("OpenR2: %v", err)
+	}
+	fixedNow := time.Date(2026, 12, 23, 1, 0, 0, 0, time.UTC)
+	store.now = func() time.Time { return fixedNow }
+
+	key := "my-arcade/cab-1/clips/clip 1.mp4"
+
+	// 1. PresignGetWithDisposition
+	dlURL, err := store.PresignGetWithDisposition(ctx, key, `attachment; filename="my clip.mp4"`, 15*time.Minute)
+	if err != nil {
+		t.Fatalf("PresignGetWithDisposition: %v", err)
+	}
+	u, err := url.Parse(dlURL)
+	if err != nil {
+		t.Fatalf("parse dlURL: %v", err)
+	}
+	if got := u.Query().Get("response-content-disposition"); got != `attachment; filename="my clip.mp4"` {
+		t.Fatalf("response-content-disposition = %q", got)
+	}
+	if err := verifyPresignedURL(http.MethodGet, dlURL, accessKey, secretKey, "900", "20261223T010000Z"); err != nil {
+		t.Fatalf("PresignGetWithDisposition SigV4 failed: %v", err)
+	}
+
+	// Empty disposition omits the query param cleanly.
+	plainURL, err := store.PresignGetWithDisposition(ctx, key, "   ", 15*time.Minute)
+	if err != nil {
+		t.Fatalf("PresignGetWithDisposition empty: %v", err)
+	}
+	if strings.Contains(plainURL, "response-content-disposition") {
+		t.Fatalf("expected no disposition param, got %s", plainURL)
+	}
+
+	// 2. CreateMultipartUpload
+	gotUploadID, err := store.CreateMultipartUpload(ctx, key, "video/mp4")
+	if err != nil {
+		t.Fatalf("CreateMultipartUpload: %v", err)
+	}
+	if gotUploadID != uploadID || !sawCreate {
+		t.Fatalf("CreateMultipartUpload = (%q, saw=%v), want %q", gotUploadID, sawCreate, uploadID)
+	}
+
+	// 3. PresignUploadPart
+	partURL, err := store.PresignUploadPart(ctx, key, uploadID, 2, 10*time.Minute)
+	if err != nil {
+		t.Fatalf("PresignUploadPart: %v", err)
+	}
+	pu, err := url.Parse(partURL)
+	if err != nil {
+		t.Fatalf("parse partURL: %v", err)
+	}
+	if pu.Query().Get("partNumber") != "2" || pu.Query().Get("uploadId") != uploadID {
+		t.Fatalf("unexpected partURL query: %s", pu.RawQuery)
+	}
+	if err := verifyPresignedURL(http.MethodPut, partURL, accessKey, secretKey, "600", "20261223T010000Z"); err != nil {
+		t.Fatalf("PresignUploadPart SigV4 failed: %v", err)
+	}
+	if _, err := store.PresignUploadPart(ctx, key, uploadID, 0, time.Minute); err == nil {
+		t.Fatal("expected error for partNumber=0")
+	}
+
+	// 4. CompleteMultipartUpload sorts parts by PartNumber.
+	err = store.CompleteMultipartUpload(ctx, key, uploadID, []CompletedPart{
+		{PartNumber: 2, ETag: `"etag-2"`},
+		{PartNumber: 1, ETag: `"etag-1"`},
+	})
+	if err != nil {
+		t.Fatalf("CompleteMultipartUpload: %v", err)
+	}
+	idx1 := strings.Index(sawCompleteXML, "<PartNumber>1</PartNumber>")
+	idx2 := strings.Index(sawCompleteXML, "<PartNumber>2</PartNumber>")
+	if idx1 < 0 || idx2 < 0 || idx1 >= idx2 {
+		t.Fatalf("parts not sorted in CompleteMultipartUpload XML: %s", sawCompleteXML)
+	}
+
+	// 4b. CompleteMultipartUpload treats HTTP 200 with XML <Error> as failure.
+	mu.Lock()
+	completeBody = `<Error><Code>InvalidPart</Code><Message>Part order mismatch</Message></Error>`
+	mu.Unlock()
+	if err := store.CompleteMultipartUpload(ctx, key, uploadID, []CompletedPart{{PartNumber: 1, ETag: `"e1"`}}); err == nil || !strings.Contains(err.Error(), "InvalidPart") {
+		t.Fatalf("expected InvalidPart error on 200 XML <Error>, got %v", err)
+	}
+
+	// 5. AbortMultipartUpload accepts 204 and 404, fails on 500.
+	if err := store.AbortMultipartUpload(ctx, key, uploadID); err != nil {
+		t.Fatalf("AbortMultipartUpload 204: %v", err)
+	}
+	mu.Lock()
+	abortStatusCode = http.StatusNotFound
+	mu.Unlock()
+	if err := store.AbortMultipartUpload(ctx, key, uploadID); err != nil {
+		t.Fatalf("AbortMultipartUpload 404: %v", err)
+	}
+	mu.Lock()
+	abortStatusCode = http.StatusInternalServerError
+	mu.Unlock()
+	if err := store.AbortMultipartUpload(ctx, key, uploadID); err == nil {
+		t.Fatal("AbortMultipartUpload 500 succeeded, want error")
+	}
+	if abortHits != 3 {
+		t.Fatalf("abortHits = %d, want 3", abortHits)
+	}
+}
+
 func verifySigV4Header(r *http.Request, secretKey, accessKey, region, service string) error {
 	auth := r.Header.Get("Authorization")
 	prefix := "AWS4-HMAC-SHA256 "
@@ -240,11 +440,19 @@ func verifySigV4Header(r *http.Request, secretKey, accessKey, region, service st
 		hdrBuf.WriteString(h + ":" + normalizeHeaderValue(val) + "\n")
 	}
 	canonURI := awsURIEscape(r.URL.Path, false)
+	q := r.URL.Query()
+	var pairs [][2]string
+	for k, vals := range q {
+		for _, v := range vals {
+			pairs = append(pairs, [2]string{k, v})
+		}
+	}
+	canonQuery := canonicalQueryString(pairs)
 	payloadHash := r.Header.Get("x-amz-content-sha256")
 	canonReq := strings.Join([]string{
 		r.Method,
 		canonURI,
-		"",
+		canonQuery,
 		hdrBuf.String(),
 		fields["SignedHeaders"],
 		payloadHash,

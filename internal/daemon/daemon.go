@@ -8,10 +8,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"mime/multipart"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -26,12 +24,19 @@ import (
 const (
 	defaultReleaseRepo         = "kevinmost/stream-cab"
 	defaultUpdateRetryCooldown = 5 * time.Minute
+	defaultDVRChunkInterval    = 5 * time.Minute
+	defaultCachePruneInterval  = 6 * time.Hour
+	defaultClipCacheMaxAge     = 26 * time.Hour
+	progressReportInterval     = 1500 * time.Millisecond
+	multipartPartMaxAttempts   = 3
+	splitUnsupportedErrMsg     = "OBS Automatic File Splitting is not enabled (Settings → Output → Advanced → Recording → MKV + Automatic File Splitting)"
 )
 
 // OBSController abstracts the local OBS WebSocket client for testing.
 type OBSController interface {
 	Status() obs.Status
-	SaveReplayBuffer(ctx context.Context) (string, error)
+	StartRecord(ctx context.Context) error
+	SplitRecordFile(ctx context.Context) (string, error)
 }
 
 // Config configures the outbound Windows Cab Daemon.
@@ -41,28 +46,48 @@ type Config struct {
 	DaemonVersion       string
 	ReleaseRepo         string
 	UploadWorkers       int
+	DVRChunkInterval    time.Duration
 	HTTPClient          *http.Client
+	UploadHTTPClient    *http.Client
 	Logger              *slog.Logger
 	ApplyUpdate         func(ctx context.Context, repo, targetTag string) error
 	OnUpdated           func(targetTag string)
 	UpdateRetryCooldown time.Duration
 }
 
+type uploadedSprite struct {
+	blobKey     string
+	cols        int
+	rows        int
+	tileW       int
+	tileH       int
+	intervalSec int
+	frames      int
+}
+
 // Daemon runs on the Windows OBS PC, communicating exclusively outbound via HTTPS to Cloud Run.
 // It holds zero Google OAuth secrets or player refresh tokens.
 type Daemon struct {
-	cfg      Config
-	obs      OBSController
-	library  *media.Library
-	trimmer  *media.Trimmer
-	uploader *youtube.Uploader
-	http     *http.Client
-	logger   *slog.Logger
+	cfg                   Config
+	obs                   OBSController
+	dvr                   *media.DVRManager
+	uploader              *youtube.Uploader
+	http                  *http.Client
+	uploadHTTP            *http.Client
+	logger                *slog.Logger
+	multipartRetryBackoff time.Duration
+
+	syncMu sync.Mutex
 
 	mu                sync.Mutex
-	syncedIDs         map[string]struct{}
+	spriteCache       map[string]uploadedSprite
+	activeClips       map[string]struct{}
 	activeJobs        map[string]struct{}
 	activeCmds        map[string]struct{}
+	splitSupported    bool
+	recordingError    string
+	lastSplitAt       time.Time
+	wasRecording      bool
 	updating          bool
 	nextUpdateAttempt time.Time
 	uploadSem         chan struct{}
@@ -70,7 +95,7 @@ type Daemon struct {
 }
 
 // New constructs an outbound Cab Daemon.
-func New(cfg Config, obsCtrl OBSController, lib *media.Library, trimmer *media.Trimmer, uploader *youtube.Uploader) *Daemon {
+func New(cfg Config, obsCtrl OBSController, dvr *media.DVRManager, uploader *youtube.Uploader) *Daemon {
 	if cfg.UploadWorkers < 1 {
 		cfg.UploadWorkers = 2
 	}
@@ -80,9 +105,27 @@ func New(cfg Config, obsCtrl OBSController, lib *media.Library, trimmer *media.T
 	if cfg.UpdateRetryCooldown <= 0 {
 		cfg.UpdateRetryCooldown = defaultUpdateRetryCooldown
 	}
+	if cfg.DVRChunkInterval <= 0 {
+		cfg.DVRChunkInterval = defaultDVRChunkInterval
+	}
 	client := cfg.HTTPClient
 	if client == nil {
 		client = &http.Client{Timeout: 60 * time.Second}
+	}
+	uploadClient := cfg.UploadHTTPClient
+	if uploadClient == nil {
+		if cfg.HTTPClient != nil {
+			uploadClient = cfg.HTTPClient
+		} else {
+			var rt http.RoundTripper = http.DefaultTransport
+			if tr, ok := http.DefaultTransport.(*http.Transport); ok {
+				rt = tr.Clone()
+			}
+			uploadClient = &http.Client{
+				Transport: rt,
+				Timeout:   0,
+			}
+		}
 	}
 	logger := cfg.Logger
 	if logger == nil {
@@ -91,53 +134,52 @@ func New(cfg Config, obsCtrl OBSController, lib *media.Library, trimmer *media.T
 	cfg.ServerURL = strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
 
 	return &Daemon{
-		cfg:         cfg,
-		obs:         obsCtrl,
-		library:     lib,
-		trimmer:     trimmer,
-		uploader:    uploader,
-		http:        client,
-		logger:      logger,
-		syncedIDs:   make(map[string]struct{}),
-		activeJobs:  make(map[string]struct{}),
-		activeCmds:  make(map[string]struct{}),
-		uploadSem:   make(chan struct{}, cfg.UploadWorkers),
-		syncTrigger: make(chan struct{}, 1),
+		cfg:                   cfg,
+		obs:                   obsCtrl,
+		dvr:                   dvr,
+		uploader:              uploader,
+		http:                  client,
+		uploadHTTP:            uploadClient,
+		logger:                logger,
+		multipartRetryBackoff: time.Second,
+		spriteCache:           make(map[string]uploadedSprite),
+		activeClips:           make(map[string]struct{}),
+		activeJobs:            make(map[string]struct{}),
+		activeCmds:            make(map[string]struct{}),
+		splitSupported:        true,
+		uploadSem:             make(chan struct{}, cfg.UploadWorkers),
+		syncTrigger:           make(chan struct{}, 1),
 	}
 }
 
-// NotifyLocalReplayChanged wakes up the replay sync loop immediately (e.g., when OBS fires ReplayBufferSaved).
-func (d *Daemon) NotifyLocalReplayChanged() {
+// NotifyDVRChanged wakes up the DVR sync loop immediately (e.g., when a recording chunk closes).
+func (d *Daemon) NotifyDVRChanged() {
 	select {
 	case d.syncTrigger <- struct{}{}:
 	default:
 	}
 }
 
-// Run starts the replay sync loop and adaptive heartbeat/command/upload loop until ctx is canceled.
+// Run starts the DVR sync loop, auto-split loop, cache pruning, and adaptive heartbeat loop until ctx is canceled.
 func (d *Daemon) Run(ctx context.Context) {
-	if d.trimmer != nil {
-		d.trimmer.CleanupStaleTempFiles()
-	}
+	go d.dvrSyncLoop(ctx)
+	go d.autoSplitLoop(ctx)
 
-	// Background replay folder syncer (runs on startup, on OBS save events, and every 60s).
-	go d.syncLoop(ctx)
-
-	// Periodic cache pruning for local thumbnails/timelapses.
 	go func() {
-		ticker := time.NewTicker(6 * time.Hour)
+		ticker := time.NewTicker(defaultCachePruneInterval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				d.library.PruneCaches()
+				if d.dvr != nil {
+					d.dvr.PruneCaches(defaultClipCacheMaxAge)
+				}
 			}
 		}
 	}()
 
-	// Adaptive heartbeat loop.
 	pollEvery := 5 * time.Second
 	for {
 		if ctx.Err() != nil {
@@ -164,9 +206,9 @@ func (d *Daemon) Run(ctx context.Context) {
 	}
 }
 
-func (d *Daemon) syncLoop(ctx context.Context) {
-	// Initial sync right after startup.
-	d.SyncReplays(ctx)
+func (d *Daemon) dvrSyncLoop(ctx context.Context) {
+	d.SyncDVR(ctx)
+	d.pruneDVRChunks()
 
 	ticker := time.NewTicker(60 * time.Second)
 	defer ticker.Stop()
@@ -175,191 +217,331 @@ func (d *Daemon) syncLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-d.syncTrigger:
-			// Brief settle wait so Windows finishes flushing OBS's replay buffer file.
+			// Brief settle wait so OBS finishes flushing the closed MKV chunk.
 			select {
 			case <-ctx.Done():
 				return
 			case <-time.After(500 * time.Millisecond):
 			}
-			d.SyncReplays(ctx)
+			d.SyncDVR(ctx)
+			d.pruneDVRChunks()
 		case <-ticker.C:
-			d.SyncReplays(ctx)
+			d.SyncDVR(ctx)
+			d.pruneDVRChunks()
 		}
 	}
 }
 
-// SyncReplays scans the OBS replay directory and uploads metadata + end-of-clip thumbnail +
-// 5-minute time-lapse MP4 for any replays not yet synced to Cloud Run.
-func (d *Daemon) SyncReplays(ctx context.Context) {
-	dir := d.library.Dir()
+func (d *Daemon) pruneDVRChunks() {
+	if d.dvr == nil {
+		return
+	}
+	activePath := ""
+	if d.obs != nil {
+		activePath = d.obs.Status().CurrentRecordPath
+	}
+	if deleted := d.dvr.PruneOldChunks(activePath); deleted > 0 {
+		d.logger.Info("Pruned expired local DVR chunks", "deleted", deleted)
+	}
+}
+
+func (d *Daemon) autoSplitLoop(ctx context.Context) {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			d.checkAutoSplit(ctx)
+		}
+	}
+}
+
+func (d *Daemon) checkAutoSplit(ctx context.Context) {
+	if d.obs == nil {
+		return
+	}
+	st := d.obs.Status()
+	if !st.Connected || !st.RecordingActive {
+		d.mu.Lock()
+		d.wasRecording = false
+		d.mu.Unlock()
+		return
+	}
+
+	now := time.Now()
+	d.mu.Lock()
+	if !d.wasRecording {
+		// Wait one full chunk interval after recording first becomes active.
+		d.wasRecording = true
+		d.lastSplitAt = now
+		d.mu.Unlock()
+		return
+	}
+	shouldSplit := now.Sub(d.lastSplitAt) >= d.cfg.DVRChunkInterval
+	d.mu.Unlock()
+	if !shouldSplit {
+		return
+	}
+
+	closedPath, err := d.splitActiveChunk(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			d.mu.Lock()
+			d.lastSplitAt = time.Now()
+			d.mu.Unlock()
+			d.logger.Warn("Automatic OBS recording split failed", "err", err)
+		}
+		return
+	}
+	d.logger.Info("Automatically split OBS recording chunk", "closed_path", closedPath)
+}
+
+func (d *Daemon) splitActiveChunk(ctx context.Context) (string, error) {
+	if d.obs == nil {
+		return "", errors.New("OBS controller is not configured")
+	}
+	closedPath, err := d.obs.SplitRecordFile(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			d.mu.Lock()
+			d.splitSupported = false
+			d.recordingError = splitUnsupportedErrMsg
+			d.mu.Unlock()
+		}
+		return "", err
+	}
+
+	now := time.Now()
+	d.mu.Lock()
+	d.splitSupported = true
+	d.recordingError = ""
+	d.lastSplitAt = now
+	d.wasRecording = true
+	d.mu.Unlock()
+
+	if closedPath != "" && d.dvr != nil {
+		d.dvr.TrackChunk(closedPath)
+	}
+	d.NotifyDVRChanged()
+	return closedPath, nil
+}
+
+type spritePresignResponse struct {
+	DirectUpload  bool   `json:"direct_upload"`
+	SpritePutURL  string `json:"sprite_put_url"`
+	SpriteBlobKey string `json:"sprite_blob_key"`
+}
+
+type timelineChunkPayload struct {
+	ID                string    `json:"id"`
+	Filename          string    `json:"filename"`
+	StartTime         time.Time `json:"start_time"`
+	EndTime           time.Time `json:"end_time"`
+	DurationSec       float64   `json:"duration_sec"`
+	SizeBytes         int64     `json:"size_bytes"`
+	SpriteBlobKey     string    `json:"sprite_blob_key"`
+	SpriteCols        int       `json:"sprite_cols"`
+	SpriteRows        int       `json:"sprite_rows"`
+	SpriteTileW       int       `json:"sprite_tile_w"`
+	SpriteTileH       int       `json:"sprite_tile_h"`
+	SpriteIntervalSec int       `json:"sprite_interval_sec"`
+	SpriteFrames      int       `json:"sprite_frames"`
+}
+
+// SyncDVR scans finalized local DVR chunks, generates/uploads missing 5-second JPEG sprite sheets,
+// and pushes the full rolling chunk manifest to Cloud Run.
+func (d *Daemon) SyncDVR(ctx context.Context) {
+	if d.dvr == nil {
+		return
+	}
+	d.syncMu.Lock()
+	defer d.syncMu.Unlock()
+
+	dir := d.dvr.Dir()
 	if dir == "" {
-		d.logger.Debug("Skipping replay sync: replay directory not yet configured or detected from OBS")
+		d.logger.Debug("Skipping DVR sync: OBS recording directory not yet configured or detected")
 		return
 	}
 	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
-		d.logger.Debug("Skipping replay sync: replay directory does not exist yet", "dir", dir)
+		d.logger.Debug("Skipping DVR sync: DVR directory does not exist yet", "dir", dir)
 		return
 	}
-	replays, err := d.library.List(ctx)
+
+	activePath := ""
+	if d.obs != nil {
+		activePath = d.obs.Status().CurrentRecordPath
+	}
+	chunks, err := d.dvr.ListChunks(ctx, activePath)
 	if err != nil {
-		d.logger.Warn("Failed to scan replay directory", "dir", dir, "err", err)
+		d.logger.Warn("Failed to scan DVR directory", "dir", dir, "err", err)
 		return
 	}
-	for _, r := range replays {
+
+	present := make(map[string]struct{}, len(chunks))
+	manifest := make([]timelineChunkPayload, 0, len(chunks))
+	for _, chunk := range chunks {
 		if ctx.Err() != nil {
 			return
 		}
+		present[chunk.ID] = struct{}{}
+
 		d.mu.Lock()
-		_, already := d.syncedIDs[r.ID]
+		sp, cached := d.spriteCache[chunk.ID]
 		d.mu.Unlock()
-		if already {
-			continue
+
+		if !cached {
+			sb, sbErr := d.dvr.EnsureStoryboard(ctx, chunk)
+			if sbErr != nil {
+				d.logger.Warn("Failed to generate chunk storyboard", "chunk_id", chunk.ID, "file", chunk.Filename, "err", sbErr)
+			} else {
+				blobKey, upErr := d.uploadChunkSprite(ctx, chunk.ID, sb.Path)
+				if upErr != nil {
+					d.logger.Warn("Failed to upload chunk storyboard", "chunk_id", chunk.ID, "file", chunk.Filename, "err", upErr)
+				} else {
+					sp = uploadedSprite{
+						blobKey:     blobKey,
+						cols:        sb.Cols,
+						rows:        sb.Rows,
+						tileW:       sb.TileW,
+						tileH:       sb.TileH,
+						intervalSec: sb.IntervalSec,
+						frames:      sb.Frames,
+					}
+					d.mu.Lock()
+					d.spriteCache[chunk.ID] = sp
+					d.mu.Unlock()
+				}
+			}
 		}
-		if err := d.syncSingleReplay(ctx, r); err != nil {
-			d.logger.Warn("Failed to sync replay preview to server", "replay_id", r.ID, "file", r.Filename, "err", err)
-			continue
-		}
-		d.mu.Lock()
-		d.syncedIDs[r.ID] = struct{}{}
-		d.mu.Unlock()
-		d.logger.Info("Synced replay metadata & 5-min time-lapse",
-			"replay_id", r.ID,
-			"file", r.Filename,
-			"size_bytes", r.SizeBytes,
-			"duration_sec", r.DurationSec,
-		)
+
+		manifest = append(manifest, timelineChunkPayload{
+			ID:                chunk.ID,
+			Filename:          chunk.Filename,
+			StartTime:         chunk.StartTime.UTC(),
+			EndTime:           chunk.EndTime.UTC(),
+			DurationSec:       chunk.DurationSec,
+			SizeBytes:         chunk.SizeBytes,
+			SpriteBlobKey:     sp.blobKey,
+			SpriteCols:        sp.cols,
+			SpriteRows:        sp.rows,
+			SpriteTileW:       sp.tileW,
+			SpriteTileH:       sp.tileH,
+			SpriteIntervalSec: sp.intervalSec,
+			SpriteFrames:      sp.frames,
+		})
 	}
-}
 
-type presignRequest struct {
-	HasThumb     bool `json:"has_thumb"`
-	HasTimelapse bool `json:"has_timelapse"`
-}
+	if err := d.postDVRTimeline(ctx, manifest); err != nil {
+		d.logger.Warn("Failed to push DVR timeline manifest", "chunk_count", len(manifest), "err", err)
+		return
+	}
 
-type presignResponse struct {
-	DirectUpload     bool   `json:"direct_upload"`
-	ThumbPutURL      string `json:"thumb_put_url"`
-	ThumbBlobKey     string `json:"thumb_blob_key"`
-	TimelapsePutURL  string `json:"timelapse_put_url"`
-	TimelapseBlobKey string `json:"timelapse_blob_key"`
-}
-
-type completeReplayRequest struct {
-	Meta           cloudstore.ReplayMeta `json:"meta"`
-	ThumbBlobKey   string                `json:"thumb_blob_key,omitempty"`
-	PreviewBlobKey string                `json:"preview_blob_key,omitempty"`
-}
-
-func (d *Daemon) syncSingleReplay(ctx context.Context, r media.Replay) error {
-	return d.syncSingleReplayWithProgress(ctx, r, nil)
-}
-
-func (d *Daemon) syncSingleReplayWithProgress(ctx context.Context, r media.Replay, onProgress func(string)) error {
-	emit := func(msg string) {
-		if onProgress != nil {
-			onProgress(msg)
+	d.mu.Lock()
+	for id := range d.spriteCache {
+		if _, ok := present[id]; !ok {
+			delete(d.spriteCache, id)
 		}
 	}
-
-	var thumbPath, timelapsePath string
-	emit("Generating thumbnail…")
-	if p, err := d.library.EnsureThumbnail(ctx, r); err == nil {
-		thumbPath = p
-	} else {
-		d.logger.Warn("Thumbnail generation failed; syncing replay without thumbnail", "replay_id", r.ID, "file", r.Filename, "err", err)
-	}
-	emit("Generating 5-min time-lapse preview…")
-	if p, err := d.library.EnsureTimelapse(ctx, r); err == nil {
-		timelapsePath = p
-	} else {
-		d.logger.Warn("5-min time-lapse generation failed; syncing replay without time-lapse", "replay_id", r.ID, "file", r.Filename, "err", err)
-	}
-
-	meta := cloudstore.ReplayMeta{
-		ID:          r.ID,
-		Filename:    r.Filename,
-		SizeBytes:   r.SizeBytes,
-		DurationSec: r.DurationSec,
-		RecordedAt:  r.RecordedAt,
-	}
-
-	emit("Uploading preview to cloud…")
-	presign, fallback, err := d.requestReplayPresign(ctx, r.ID, thumbPath != "", timelapsePath != "")
-	if err != nil {
-		return err
-	}
-	if fallback {
-		return d.syncSingleReplayMultipart(ctx, r.ID, meta, thumbPath, timelapsePath)
-	}
-	return d.syncSingleReplayDirect(ctx, r.ID, meta, thumbPath, timelapsePath, presign)
+	d.mu.Unlock()
 }
 
-func (d *Daemon) requestReplayPresign(ctx context.Context, replayID string, hasThumb, hasTimelapse bool) (presignResponse, bool, error) {
-	payload, err := json.Marshal(presignRequest{
-		HasThumb:     hasThumb,
-		HasTimelapse: hasTimelapse,
-	})
+func (d *Daemon) uploadChunkSprite(ctx context.Context, chunkID, spritePath string) (string, error) {
+	presign, err := d.presignChunkSprite(ctx, chunkID)
 	if err != nil {
-		return presignResponse{}, false, err
+		return "", err
 	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.ServerURL+"/daemon/v1/replays/"+replayID+"/presign", bytes.NewReader(payload))
+	if presign.DirectUpload && presign.SpritePutURL != "" {
+		if err := d.putFileDirect(ctx, presign.SpritePutURL, "image/jpeg", spritePath, nil); err != nil {
+			return "", fmt.Errorf("direct sprite PUT: %w", err)
+		}
+		if presign.SpriteBlobKey == "" {
+			return "", errors.New("sprite presign response missing sprite_blob_key")
+		}
+		return presign.SpriteBlobKey, nil
+	}
+	blobKey, err := d.putChunkSpriteToServer(ctx, chunkID, spritePath)
 	if err != nil {
-		return presignResponse{}, false, err
+		return "", err
+	}
+	if blobKey == "" {
+		blobKey = presign.SpriteBlobKey
+	}
+	return blobKey, nil
+}
+
+func (d *Daemon) presignChunkSprite(ctx context.Context, chunkID string) (spritePresignResponse, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.ServerURL+"/daemon/v1/dvr/chunks/"+chunkID+"/presign", bytes.NewReader([]byte("{}")))
+	if err != nil {
+		return spritePresignResponse{}, err
 	}
 	req.Header.Set("Authorization", "Bearer "+d.cfg.CabToken)
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := d.http.Do(req)
 	if err != nil {
-		return presignResponse{}, false, err
+		return spritePresignResponse{}, err
 	}
 	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return presignResponse{}, true, nil
-	}
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return presignResponse{}, false, fmt.Errorf("presign HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+		return spritePresignResponse{}, fmt.Errorf("sprite presign HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
-
-	var out presignResponse
+	var out spritePresignResponse
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return presignResponse{}, false, fmt.Errorf("decode presign response: %w", err)
+		return spritePresignResponse{}, fmt.Errorf("decode sprite presign response: %w", err)
 	}
-	if !out.DirectUpload {
-		return out, true, nil
-	}
-	return out, false, nil
+	return out, nil
 }
 
-func (d *Daemon) syncSingleReplayDirect(ctx context.Context, replayID string, meta cloudstore.ReplayMeta, thumbPath, timelapsePath string, presign presignResponse) error {
-	var uploadedThumbKey, uploadedTimelapseKey string
-	if thumbPath != "" && presign.ThumbPutURL != "" {
-		if err := d.putFileDirect(ctx, presign.ThumbPutURL, "image/jpeg", thumbPath); err != nil {
-			return fmt.Errorf("upload thumbnail: %w", err)
-		}
-		uploadedThumbKey = presign.ThumbBlobKey
+func (d *Daemon) putChunkSpriteToServer(ctx context.Context, chunkID, spritePath string) (string, error) {
+	f, err := os.Open(spritePath)
+	if err != nil {
+		return "", err
 	}
-	if timelapsePath != "" && presign.TimelapsePutURL != "" {
-		if err := d.putFileDirect(ctx, presign.TimelapsePutURL, "video/mp4", timelapsePath); err != nil {
-			return fmt.Errorf("upload timelapse: %w", err)
-		}
-		uploadedTimelapseKey = presign.TimelapseBlobKey
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
 	}
 
-	payload, err := json.Marshal(completeReplayRequest{
-		Meta:           meta,
-		ThumbBlobKey:   uploadedThumbKey,
-		PreviewBlobKey: uploadedTimelapseKey,
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, d.cfg.ServerURL+"/daemon/v1/dvr/chunks/"+chunkID+"/sprite", f)
+	if err != nil {
+		return "", err
+	}
+	req.ContentLength = info.Size()
+	req.Header.Set("Authorization", "Bearer "+d.cfg.CabToken)
+	req.Header.Set("Content-Type", "image/jpeg")
+
+	resp, err := d.http.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return "", fmt.Errorf("sprite upload HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	var out struct {
+		SpriteBlobKey string `json:"sprite_blob_key"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil && !errors.Is(err, io.EOF) {
+		return "", fmt.Errorf("decode sprite upload response: %w", err)
+	}
+	return out.SpriteBlobKey, nil
+}
+
+func (d *Daemon) postDVRTimeline(ctx context.Context, chunks []timelineChunkPayload) error {
+	payload, err := json.Marshal(struct {
+		Chunks []timelineChunkPayload `json:"chunks"`
+	}{
+		Chunks: chunks,
 	})
 	if err != nil {
 		return err
 	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.ServerURL+"/daemon/v1/replays/"+replayID, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.ServerURL+"/daemon/v1/dvr/timeline", bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
@@ -373,13 +555,13 @@ func (d *Daemon) syncSingleReplayDirect(ctx context.Context, replayID string, me
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("server HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+		return fmt.Errorf("timeline HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	return nil
 }
 
-func (d *Daemon) putFileDirect(ctx context.Context, putURL, contentType, path string) error {
+func (d *Daemon) putFileDirect(ctx context.Context, putURL, contentType, path string, onProgress func(uploaded, total int64)) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -390,14 +572,24 @@ func (d *Daemon) putFileDirect(ctx context.Context, putURL, contentType, path st
 		return err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, putURL, f)
+	var body io.Reader = f
+	if onProgress != nil {
+		body = &progressReader{
+			r:          f,
+			total:      info.Size(),
+			lastReport: time.Now(),
+			onProgress: onProgress,
+		}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, putURL, body)
 	if err != nil {
 		return err
 	}
 	req.ContentLength = info.Size()
 	req.Header.Set("Content-Type", contentType)
 
-	resp, err := d.http.Do(req)
+	resp, err := d.uploadHTTP.Do(req)
 	if err != nil {
 		return err
 	}
@@ -410,49 +602,24 @@ func (d *Daemon) putFileDirect(ctx context.Context, putURL, contentType, path st
 	return nil
 }
 
-func (d *Daemon) syncSingleReplayMultipart(ctx context.Context, replayID string, meta cloudstore.ReplayMeta, thumbPath, timelapsePath string) error {
-	var body bytes.Buffer
-	mw := multipart.NewWriter(&body)
+type progressReader struct {
+	r          io.Reader
+	total      int64
+	read       int64
+	lastReport time.Time
+	onProgress func(uploaded, total int64)
+}
 
-	metaBytes, err := json.Marshal(meta)
-	if err != nil {
-		return err
-	}
-	if err := mw.WriteField("meta", string(metaBytes)); err != nil {
-		return err
-	}
-	if thumbPath != "" {
-		if err := addMultipartFile(mw, "thumb", filepath.Base(thumbPath), thumbPath); err != nil {
-			return err
+func (p *progressReader) Read(buf []byte) (int, error) {
+	n, err := p.r.Read(buf)
+	if n > 0 {
+		p.read += int64(n)
+		if p.onProgress != nil && (p.read >= p.total || time.Since(p.lastReport) >= progressReportInterval) {
+			p.lastReport = time.Now()
+			p.onProgress(p.read, p.total)
 		}
 	}
-	if timelapsePath != "" {
-		if err := addMultipartFile(mw, "timelapse", filepath.Base(timelapsePath), timelapsePath); err != nil {
-			return err
-		}
-	}
-	if err := mw.Close(); err != nil {
-		return err
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.ServerURL+"/daemon/v1/replays/"+replayID, &body)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+d.cfg.CabToken)
-	req.Header.Set("Content-Type", mw.FormDataContentType())
-
-	resp, err := d.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("server HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
-	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	return nil
+	return n, err
 }
 
 type heartbeatResponse struct {
@@ -462,19 +629,45 @@ type heartbeatResponse struct {
 	ServerVersion   string               `json:"server_version"`
 	DesiredVersion  string               `json:"desired_version"`
 	ReleaseRepo     string               `json:"release_repo"`
-	PendingJobs     []cloudstore.Job     `json:"pending_jobs"`
 	PendingCommands []cloudstore.Command `json:"pending_commands"`
+	PendingClips    []cloudstore.Clip    `json:"pending_clips"`
+	PendingJobs     []cloudstore.Job     `json:"pending_jobs"`
 }
 
-// PollOnce sends one heartbeat to Cloud Run and dispatches any pending commands or upload jobs.
+// PollOnce sends one heartbeat to Cloud Run and dispatches any pending commands, clip extractions, or YouTube upload jobs.
 func (d *Daemon) PollOnce(ctx context.Context) (time.Duration, error) {
-	obsSt := d.obs.Status()
-	payload, err := json.Marshal(map[string]any{
-		"obs_connected":        obsSt.Connected,
-		"replay_buffer_active": obsSt.ReplayBufferActive,
-		"obs_version":          obsSt.OBSVersion,
-		"daemon_version":       d.cfg.DaemonVersion,
-	})
+	var obsSt obs.Status
+	if d.obs != nil {
+		obsSt = d.obs.Status()
+	}
+	var dvrStats media.DVRStats
+	var retentionHours int
+	if d.dvr != nil {
+		dvrStats = d.dvr.Stats(ctx, obsSt.CurrentRecordPath)
+		retentionHours = int(d.dvr.Retention() / time.Hour)
+		if retentionHours < 1 && d.dvr.Retention() > 0 {
+			retentionHours = 1
+		}
+	}
+
+	d.mu.Lock()
+	splitSupported := d.splitSupported
+	recordingError := d.recordingError
+	d.mu.Unlock()
+
+	hbPayload := cloudstore.CabHeartbeat{
+		OBSConnected:      obsSt.Connected,
+		RecordingActive:   obsSt.RecordingActive,
+		SplitSupported:    splitSupported,
+		RecordingError:    recordingError,
+		DVRRetentionHours: retentionHours,
+		DVRChunkCount:     dvrStats.ChunkCount,
+		DVRSpanSec:        dvrStats.TotalSpanSec,
+		OBSVersion:        obsSt.OBSVersion,
+		DaemonVersion:     d.cfg.DaemonVersion,
+		SeenAt:            time.Now().UTC(),
+	}
+	payload, err := json.Marshal(hbPayload)
 	if err != nil {
 		return 0, fmt.Errorf("marshal heartbeat: %w", err)
 	}
@@ -514,6 +707,9 @@ func (d *Daemon) PollOnce(ctx context.Context) (time.Duration, error) {
 		for _, cmd := range hb.PendingCommands {
 			d.dispatchCommand(ctx, cmd)
 		}
+		for _, clip := range hb.PendingClips {
+			d.dispatchClip(ctx, clip)
+		}
 		for _, job := range hb.PendingJobs {
 			d.dispatchJob(ctx, job)
 		}
@@ -537,14 +733,16 @@ func (d *Daemon) maybeStartUpdate(ctx context.Context, targetTag, releaseRepo st
 		d.mu.Unlock()
 		return
 	}
-	if len(d.activeJobs) > 0 || len(d.activeCmds) > 0 {
+	if len(d.activeJobs) > 0 || len(d.activeClips) > 0 || len(d.activeCmds) > 0 {
 		activeJobs := len(d.activeJobs)
+		activeClips := len(d.activeClips)
 		activeCmds := len(d.activeCmds)
 		d.mu.Unlock()
-		d.logger.Info("Deferring daemon version sync until active jobs/commands finish",
+		d.logger.Info("Deferring daemon version sync until active work finishes",
 			"current_version", d.cfg.DaemonVersion,
 			"target_version", targetTag,
 			"active_jobs", activeJobs,
+			"active_clips", activeClips,
 			"active_cmds", activeCmds,
 		)
 		return
@@ -609,79 +807,40 @@ func (d *Daemon) dispatchCommand(ctx context.Context, cmd cloudstore.Command) {
 }
 
 func (d *Daemon) executeCommand(ctx context.Context, cmd cloudstore.Command) {
-	_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandRunning, "Triggering OBS SaveReplayBuffer…", "", "")
-	if cmd.Type != "save_replay" {
-		d.logger.Warn("Unsupported command type received", "cmd_id", cmd.ID, "type", cmd.Type, "requested_by", cmd.RequestedBy)
+	if cmd.Type != "split_now" {
+		d.logger.Warn("Unsupported command type received", "cmd_id", cmd.ID, "type", cmd.Type, "requested_by_sub", cmd.RequestedBySub)
 		errMsg := "Unsupported command type: " + cmd.Type
-		_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandFailed, errMsg, "", errMsg)
+		_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandFailed, errMsg, errMsg)
 		return
 	}
 
-	d.logger.Info("Executing authorized save_replay command", "cmd_id", cmd.ID, "requested_by", cmd.RequestedBy)
-	savedPath, err := d.obs.SaveReplayBuffer(ctx)
+	_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandRunning, "Splitting active OBS recording chunk…", "")
+	d.logger.Info("Executing split_now command", "cmd_id", cmd.ID, "requested_by_sub", cmd.RequestedBySub)
+
+	closedPath, err := d.splitActiveChunk(ctx)
 	if err != nil {
-		d.logger.Warn("save_replay command failed", "cmd_id", cmd.ID, "err", err)
-		_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandFailed, err.Error(), "", err.Error())
+		d.logger.Warn("split_now command failed", "cmd_id", cmd.ID, "err", err)
+		_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandFailed, err.Error(), err.Error())
 		return
 	}
 
-	savedBase := filepath.Base(savedPath)
-	_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandRunning, fmt.Sprintf("OBS saved %s — scanning replay folder…", savedBase), "", "")
-
-	// Ensure directory is known, settle file flush, and sync the newly saved replay immediately.
-	if dir := filepath.Dir(savedPath); dir != "" && dir != "." {
-		d.library.SetDetectedDir(dir)
-	}
-	time.Sleep(400 * time.Millisecond)
-
-	var (
-		matchedID string
-		syncErr   error
-	)
-	replays, listErr := d.library.List(ctx)
-	if listErr != nil {
-		d.logger.Warn("Failed to scan replay directory after save_replay", "cmd_id", cmd.ID, "saved_path", savedPath, "err", listErr)
-	} else {
-		for _, r := range replays {
-			if strings.EqualFold(filepath.Clean(r.Path), filepath.Clean(savedPath)) {
-				matchedID = r.ID
-				syncErr = d.syncSingleReplayWithProgress(ctx, r, func(detail string) {
-					_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandRunning, detail, "", "")
-				})
-				if syncErr != nil {
-					d.logger.Warn("Failed to sync newly saved replay immediately", "cmd_id", cmd.ID, "replay_id", r.ID, "file", r.Filename, "err", syncErr)
-				} else {
-					d.mu.Lock()
-					d.syncedIDs[r.ID] = struct{}{}
-					d.mu.Unlock()
-				}
-				break
-			}
-		}
-		if matchedID == "" {
-			d.logger.Warn("Saved replay file not found during post-save scan", "cmd_id", cmd.ID, "saved_path", savedPath)
-		}
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(400 * time.Millisecond):
 	}
 
-	var doneDetail string
-	switch {
-	case matchedID != "" && syncErr == nil:
-		doneDetail = fmt.Sprintf("Replay saved & synced (%s).", savedBase)
-	case matchedID != "" && syncErr != nil:
-		doneDetail = fmt.Sprintf("OBS saved %s, but preview upload failed (will retry): %v", savedBase, syncErr)
-	default:
-		doneDetail = fmt.Sprintf("OBS saved %s — waiting for background scan.", savedBase)
-	}
-	d.logger.Info("save_replay command completed", "cmd_id", cmd.ID, "replay_id", matchedID, "saved_path", savedPath)
-	_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandDone, doneDetail, matchedID, "")
+	_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandRunning, "Generating 5-second timeline thumbnails…", "")
+	d.SyncDVR(ctx)
+	d.logger.Info("split_now command completed", "cmd_id", cmd.ID, "closed_path", closedPath)
+	_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandDone, "Live chunk flushed to timeline.", "")
 }
 
-func (d *Daemon) reportCommand(ctx context.Context, cmdID string, status cloudstore.CommandStatus, statusDetail, replayID, errMsg string) error {
+func (d *Daemon) reportCommand(ctx context.Context, cmdID string, status cloudstore.CommandStatus, statusDetail, errMsg string) error {
 	payload, err := json.Marshal(map[string]any{
-		"status":           status,
-		"status_detail":    statusDetail,
-		"result_replay_id": replayID,
-		"error_message":    errMsg,
+		"status":        status,
+		"status_detail": statusDetail,
+		"error_message": errMsg,
 	})
 	if err != nil {
 		d.logger.Warn("Failed to marshal command status report", "cmd_id", cmdID, "status", status, "err", err)
@@ -715,6 +874,457 @@ func (d *Daemon) reportCommand(ctx context.Context, cmdID string, status cloudst
 	return nil
 }
 
+func (d *Daemon) dispatchClip(ctx context.Context, clip cloudstore.Clip) {
+	d.mu.Lock()
+	if _, running := d.activeClips[clip.ID]; running {
+		d.mu.Unlock()
+		return
+	}
+	d.activeClips[clip.ID] = struct{}{}
+	d.mu.Unlock()
+
+	go func() {
+		defer func() {
+			d.mu.Lock()
+			delete(d.activeClips, clip.ID)
+			d.mu.Unlock()
+		}()
+
+		select {
+		case d.uploadSem <- struct{}{}:
+			defer func() { <-d.uploadSem }()
+		case <-ctx.Done():
+			return
+		}
+		d.executeClip(ctx, clip)
+	}()
+}
+
+type clipClaimResponse struct {
+	ClipID    string    `json:"clip_id"`
+	StartTime time.Time `json:"start_time"`
+	EndTime   time.Time `json:"end_time"`
+	Title     string    `json:"title"`
+}
+
+type clipPresignResponse struct {
+	DirectUpload bool     `json:"direct_upload"`
+	Multipart    bool     `json:"multipart"`
+	PutURL       string   `json:"put_url"`
+	UploadID     string   `json:"upload_id"`
+	BlobKey      string   `json:"blob_key"`
+	PartSize     int64    `json:"part_size"`
+	PartURLs     []string `json:"part_urls"`
+}
+
+func (d *Daemon) executeClip(ctx context.Context, clip cloudstore.Clip) {
+	clipID := clip.ID
+	claim, err := d.claimClip(ctx, clipID)
+	if err != nil {
+		d.logger.Warn("Could not claim clip", "clip_id", clipID, "err", err)
+		return
+	}
+	d.logger.Info("Claimed clip extraction", "clip_id", clipID, "start", claim.StartTime, "end", claim.EndTime, "title", claim.Title)
+
+	fail := func(msg string) {
+		d.logger.Warn("Clip extraction/upload failed", "clip_id", clipID, "err", msg)
+		_ = d.reportClipProgress(ctx, clipID, map[string]any{
+			"status":        cloudstore.ClipStatusFailed,
+			"status_detail": "Clip failed",
+			"error_message": msg,
+		})
+	}
+
+	if d.dvr == nil {
+		fail("DVR manager is not configured on this daemon.")
+		return
+	}
+
+	_ = d.reportClipProgress(ctx, clipID, map[string]any{
+		"status":        cloudstore.ClipStatusExtracting,
+		"status_detail": "Stitching & trimming DVR chunks…",
+	})
+
+	activePath := ""
+	if d.obs != nil {
+		activePath = d.obs.Status().CurrentRecordPath
+	}
+	res, err := d.dvr.ExtractRange(ctx, activePath, claim.StartTime, claim.EndTime, claim.ClipID)
+	if err != nil {
+		fail(fmt.Sprintf("Failed to extract clip: %v", err))
+		return
+	}
+
+	_ = d.reportClipProgress(ctx, clipID, map[string]any{
+		"status":         cloudstore.ClipStatusUploading,
+		"status_detail":  "Preparing cloud upload…",
+		"bytes_uploaded": 0,
+		"size_bytes":     res.SizeBytes,
+		"duration_sec":   res.DurationSec,
+	})
+
+	presign, err := d.presignClip(ctx, clipID, res.SizeBytes)
+	if err != nil {
+		fail(fmt.Sprintf("Failed to prepare clip upload: %v", err))
+		return
+	}
+
+	reportUpload := func(uploaded, total int64) {
+		_ = d.reportClipProgress(ctx, clipID, map[string]any{
+			"status":         cloudstore.ClipStatusUploading,
+			"status_detail":  "Uploading clip to cloud…",
+			"bytes_uploaded": uploaded,
+			"size_bytes":     total,
+			"duration_sec":   res.DurationSec,
+		})
+	}
+
+	var videoBlobKey string
+	switch {
+	case !presign.DirectUpload:
+		videoBlobKey, err = d.putClipToServer(ctx, clipID, res.Path, res.SizeBytes, reportUpload)
+	case !presign.Multipart:
+		if presign.PutURL == "" {
+			err = errors.New("clip presign response missing put_url")
+			break
+		}
+		err = d.putFileDirect(ctx, presign.PutURL, "video/mp4", res.Path, reportUpload)
+		videoBlobKey = presign.BlobKey
+	default:
+		err = d.uploadClipMultipart(ctx, clipID, res.Path, res.SizeBytes, presign, reportUpload)
+		videoBlobKey = presign.BlobKey
+	}
+	if err != nil {
+		fail(fmt.Sprintf("Failed to upload clip: %v", err))
+		return
+	}
+
+	_ = d.reportClipProgress(ctx, clipID, map[string]any{
+		"status":         cloudstore.ClipStatusReady,
+		"status_detail":  "Ready to preview & download",
+		"video_blob_key": videoBlobKey,
+		"size_bytes":     res.SizeBytes,
+		"bytes_uploaded": res.SizeBytes,
+		"duration_sec":   res.DurationSec,
+	})
+	d.logger.Info("Clip ready", "clip_id", clipID, "size_bytes", res.SizeBytes, "duration_sec", res.DurationSec, "chunks", res.ChunkCount)
+}
+
+func (d *Daemon) uploadClipMultipart(
+	ctx context.Context,
+	clipID, filePath string,
+	totalSize int64,
+	presign clipPresignResponse,
+	onProgress func(uploaded, total int64),
+) error {
+	abort := func() {
+		if presign.UploadID == "" || presign.BlobKey == "" {
+			return
+		}
+		abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		if err := d.abortClipMultipart(abortCtx, clipID, presign.UploadID, presign.BlobKey); err != nil {
+			d.logger.Warn("Failed to abort clip multipart upload", "clip_id", clipID, "upload_id", presign.UploadID, "err", err)
+		}
+	}
+
+	if presign.UploadID == "" || presign.BlobKey == "" || presign.PartSize <= 0 || len(presign.PartURLs) == 0 {
+		abort()
+		return errors.New("invalid multipart presign response")
+	}
+
+	f, err := os.Open(filePath)
+	if err != nil {
+		abort()
+		return err
+	}
+	defer f.Close()
+
+	parts := make([]cloudstore.CompletedPart, 0, len(presign.PartURLs))
+	var completedBytes int64
+	for i, partURL := range presign.PartURLs {
+		offset := int64(i) * presign.PartSize
+		if offset >= totalSize {
+			break
+		}
+		partLen := presign.PartSize
+		if offset+partLen > totalSize {
+			partLen = totalSize - offset
+		}
+		partNumber := i + 1
+
+		etag, partErr := d.uploadPartWithRetry(ctx, f, partURL, offset, partLen, completedBytes, totalSize, onProgress)
+		if partErr != nil {
+			abort()
+			return fmt.Errorf("upload part %d: %w", partNumber, partErr)
+		}
+		completedBytes += partLen
+		parts = append(parts, cloudstore.CompletedPart{
+			PartNumber: partNumber,
+			ETag:       etag,
+		})
+	}
+	if completedBytes != totalSize {
+		abort()
+		return fmt.Errorf("multipart presign covered %d of %d bytes", completedBytes, totalSize)
+	}
+	if err := d.completeClipMultipart(ctx, clipID, presign.UploadID, presign.BlobKey, parts); err != nil {
+		return fmt.Errorf("complete multipart upload: %w", err)
+	}
+	return nil
+}
+
+func (d *Daemon) uploadPartWithRetry(
+	ctx context.Context,
+	f *os.File,
+	partURL string,
+	offset, partLen, baseUploaded, totalSize int64,
+	onProgress func(uploaded, total int64),
+) (string, error) {
+	var lastErr error
+	for attempt := 0; attempt < multipartPartMaxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		sr := io.NewSectionReader(f, offset, partLen)
+		var body io.Reader = sr
+		if onProgress != nil {
+			body = &progressReader{
+				r:          sr,
+				total:      partLen,
+				lastReport: time.Now(),
+				onProgress: func(partSent, _ int64) {
+					onProgress(baseUploaded+partSent, totalSize)
+				},
+			}
+		}
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, partURL, body)
+		if err != nil {
+			return "", err
+		}
+		req.ContentLength = partLen
+		req.Header.Set("Content-Type", "video/mp4")
+
+		resp, err := d.uploadHTTP.Do(req)
+		if err != nil {
+			lastErr = err
+		} else {
+			etag := strings.TrimSpace(resp.Header.Get("ETag"))
+			msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				if etag != "" {
+					return etag, nil
+				}
+				lastErr = errors.New("part upload response missing ETag header")
+			} else if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout {
+				lastErr = fmt.Errorf("part upload HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+			} else {
+				return "", fmt.Errorf("part upload HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+			}
+		}
+
+		if attempt < multipartPartMaxAttempts-1 {
+			backoff := d.multipartRetryBackoff * time.Duration(attempt+1)
+			if backoff > 0 {
+				t := time.NewTimer(backoff)
+				select {
+				case <-ctx.Done():
+					t.Stop()
+					return "", ctx.Err()
+				case <-t.C:
+				}
+			}
+		}
+	}
+	return "", lastErr
+}
+
+func (d *Daemon) claimClip(ctx context.Context, clipID string) (clipClaimResponse, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.ServerURL+"/daemon/v1/clips/"+clipID+"/claim", nil)
+	if err != nil {
+		return clipClaimResponse{}, err
+	}
+	req.Header.Set("Authorization", "Bearer "+d.cfg.CabToken)
+	resp, err := d.http.Do(req)
+	if err != nil {
+		return clipClaimResponse{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return clipClaimResponse{}, fmt.Errorf("claim clip HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	var out clipClaimResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return clipClaimResponse{}, err
+	}
+	return out, nil
+}
+
+func (d *Daemon) presignClip(ctx context.Context, clipID string, sizeBytes int64) (clipPresignResponse, error) {
+	payload, err := json.Marshal(map[string]any{"size_bytes": sizeBytes})
+	if err != nil {
+		return clipPresignResponse{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.ServerURL+"/daemon/v1/clips/"+clipID+"/presign", bytes.NewReader(payload))
+	if err != nil {
+		return clipPresignResponse{}, err
+	}
+	req.Header.Set("Authorization", "Bearer "+d.cfg.CabToken)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := d.http.Do(req)
+	if err != nil {
+		return clipPresignResponse{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return clipPresignResponse{}, fmt.Errorf("clip presign HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	var out clipPresignResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return clipPresignResponse{}, err
+	}
+	return out, nil
+}
+
+func (d *Daemon) putClipToServer(ctx context.Context, clipID, filePath string, totalSize int64, onProgress func(uploaded, total int64)) (string, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+
+	var body io.Reader = f
+	if onProgress != nil {
+		body = &progressReader{
+			r:          f,
+			total:      totalSize,
+			lastReport: time.Now(),
+			onProgress: onProgress,
+		}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, d.cfg.ServerURL+"/daemon/v1/clips/"+clipID+"/blob", body)
+	if err != nil {
+		return "", err
+	}
+	req.ContentLength = totalSize
+	req.Header.Set("Authorization", "Bearer "+d.cfg.CabToken)
+	req.Header.Set("Content-Type", "video/mp4")
+
+	resp, err := d.uploadHTTP.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return "", fmt.Errorf("clip blob HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	var out struct {
+		VideoBlobKey string `json:"video_blob_key"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return "", fmt.Errorf("decode clip blob response: %w", err)
+	}
+	return out.VideoBlobKey, nil
+}
+
+func (d *Daemon) completeClipMultipart(ctx context.Context, clipID, uploadID, blobKey string, parts []cloudstore.CompletedPart) error {
+	payload, err := json.Marshal(map[string]any{
+		"upload_id": uploadID,
+		"blob_key":  blobKey,
+		"parts":     parts,
+	})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.ServerURL+"/daemon/v1/clips/"+clipID+"/complete-multipart", bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+d.cfg.CabToken)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := d.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("complete multipart HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	return nil
+}
+
+func (d *Daemon) abortClipMultipart(ctx context.Context, clipID, uploadID, blobKey string) error {
+	payload, err := json.Marshal(map[string]any{
+		"upload_id": uploadID,
+		"blob_key":  blobKey,
+	})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.ServerURL+"/daemon/v1/clips/"+clipID+"/abort-multipart", bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+d.cfg.CabToken)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := d.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("abort multipart HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	return nil
+}
+
+func (d *Daemon) reportClipProgress(ctx context.Context, clipID string, payload map[string]any) error {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		d.logger.Warn("Failed to marshal clip progress payload", "clip_id", clipID, "err", err)
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.ServerURL+"/daemon/v1/clips/"+clipID+"/progress", bytes.NewReader(raw))
+	if err != nil {
+		d.logger.Warn("Failed to build clip progress request", "clip_id", clipID, "err", err)
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+d.cfg.CabToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := d.http.Do(req)
+	if err != nil {
+		d.logger.Warn("Failed to report clip progress", "clip_id", clipID, "status", payload["status"], "err", err)
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		bodyStr := strings.TrimSpace(string(msg))
+		d.logger.Warn("Server rejected clip progress report",
+			"clip_id", clipID,
+			"status", payload["status"],
+			"http_status", resp.StatusCode,
+			"body", bodyStr,
+		)
+		return fmt.Errorf("report clip progress HTTP %d: %s", resp.StatusCode, bodyStr)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	return nil
+}
+
 func (d *Daemon) dispatchJob(ctx context.Context, job cloudstore.Job) {
 	d.mu.Lock()
 	if _, running := d.activeJobs[job.ID]; running {
@@ -737,27 +1347,28 @@ func (d *Daemon) dispatchJob(ctx context.Context, job cloudstore.Job) {
 		case <-ctx.Done():
 			return
 		}
-		d.executeJob(ctx, job.ID)
+		d.executeJob(ctx, job)
 	}()
 }
 
 type claimResponse struct {
 	JobID       string `json:"job_id"`
-	ReplayID    string `json:"replay_id"`
+	ClipID      string `json:"clip_id"`
 	Title       string `json:"title"`
 	AccessToken string `json:"access_token"`
 }
 
-func (d *Daemon) executeJob(ctx context.Context, jobID string) {
+func (d *Daemon) executeJob(ctx context.Context, job cloudstore.Job) {
+	jobID := job.ID
 	claim, err := d.claimJob(ctx, jobID)
 	if err != nil {
 		d.logger.Warn("Could not claim job", "job_id", jobID, "err", err)
 		return
 	}
-	d.logger.Info("Claimed upload job", "job_id", jobID, "replay_id", claim.ReplayID, "title", claim.Title)
+	d.logger.Info("Claimed upload job", "job_id", jobID, "clip_id", claim.ClipID, "title", claim.Title)
 
 	fail := func(code, msg string) {
-		d.logger.Warn("Upload job failed on daemon", "job_id", jobID, "replay_id", claim.ReplayID, "code", code, "err", msg)
+		d.logger.Warn("Upload job failed on daemon", "job_id", jobID, "clip_id", claim.ClipID, "code", code, "err", msg)
 		_ = d.reportProgress(ctx, jobID, map[string]any{
 			"status":        cloudstore.JobStatusFailed,
 			"status_detail": "Upload failed",
@@ -766,58 +1377,24 @@ func (d *Daemon) executeJob(ctx context.Context, jobID string) {
 		})
 	}
 
-	replay, err := d.library.Resolve(ctx, claim.ReplayID)
-	if err != nil {
-		d.logger.Warn("Failed to resolve replay for upload job", "job_id", jobID, "replay_id", claim.ReplayID, "err", err)
-		fail("missing_file", "The OBS replay file is no longer on the cab PC.")
+	clipPath := ""
+	if d.dvr != nil {
+		clipPath = d.dvr.ClipPath(claim.ClipID)
+	}
+	info, err := os.Stat(clipPath)
+	if clipPath == "" || err != nil || info.IsDir() || info.Size() <= 0 {
+		d.logger.Warn("Extracted clip file missing for upload job", "job_id", jobID, "clip_id", claim.ClipID, "path", clipPath, "err", err)
+		fail("missing_file", "The extracted clip file is no longer on the cab PC.")
 		return
 	}
 
-	// Step 1: Optional lossless start-trim to 14:55 (never modifies original OBS file).
-	uploadPath := replay.Path
-	trimmed := false
-	durSec := replay.DurationSec
-	if d.trimmer != nil {
-		_ = d.reportProgress(ctx, jobID, map[string]any{
-			"status":        cloudstore.JobStatusTrimming,
-			"status_detail": "Checking duration & trimming start if needed…",
-		})
-		prep, prepErr := d.trimmer.Prepare(ctx, replay.Path, jobID)
-		if prepErr != nil {
-			fail("trim_failed", fmt.Sprintf("Failed to trim replay: %v", prepErr))
-			return
-		}
-		uploadPath = prep.UploadPath
-		trimmed = prep.Trimmed
-		if prep.DurationSec > 0 {
-			durSec = prep.DurationSec
-		}
-		if prep.CleanupPath != "" {
-			defer func() {
-				if rmErr := os.Remove(prep.CleanupPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-					d.logger.Warn("Failed to remove temporary trimmed file", "job_id", jobID, "path", prep.CleanupPath, "err", rmErr)
-				}
-			}()
-		}
-	}
-
-	info, err := os.Stat(uploadPath)
-	if err != nil {
-		d.logger.Warn("Failed to stat video file before upload", "job_id", jobID, "replay_id", claim.ReplayID, "path", uploadPath, "err", err)
-		fail("missing_file", "Could not read video file on cab PC.")
-		return
-	}
-
+	durSec := job.DurationSec
 	detail := "Uploading directly from cab PC to YouTube…"
-	if trimmed {
-		detail = "Trimmed start to fit under 15:00 · uploading directly to YouTube…"
-	}
 	d.logger.Info("Starting direct YouTube upload",
 		"job_id", jobID,
-		"replay_id", claim.ReplayID,
-		"file", replay.Filename,
+		"clip_id", claim.ClipID,
+		"path", clipPath,
 		"size_bytes", info.Size(),
-		"trimmed", trimmed,
 		"duration_sec", durSec,
 	)
 	_ = d.reportProgress(ctx, jobID, map[string]any{
@@ -825,28 +1402,26 @@ func (d *Daemon) executeJob(ctx context.Context, jobID string) {
 		"status_detail":  detail,
 		"bytes_uploaded": 0,
 		"bytes_total":    info.Size(),
-		"trimmed":        trimmed,
 		"duration_sec":   durSec,
 	})
 
 	uploadStart := time.Now()
-	lastReport := time.Time{}
+	lastReport := time.Now()
 	videoID, err := d.uploader.Upload(ctx, youtube.UploadRequest{
 		AccessToken: claim.AccessToken,
-		FilePath:    uploadPath,
+		FilePath:    clipPath,
 		Title:       claim.Title,
-		Description: "Exported from Stream Cab OBS replay buffer.",
+		Description: "Exported from Stream Cab DVR.",
 		CategoryID:  "20",
 		Privacy:     "unlisted",
 		OnProgress: func(uploaded, total int64) {
-			if uploaded == total || time.Since(lastReport) >= 1500*time.Millisecond {
+			if uploaded == total || time.Since(lastReport) >= progressReportInterval {
 				lastReport = time.Now()
 				_ = d.reportProgress(ctx, jobID, map[string]any{
 					"status":         cloudstore.JobStatusUploading,
 					"status_detail":  detail,
 					"bytes_uploaded": uploaded,
 					"bytes_total":    total,
-					"trimmed":        trimmed,
 					"duration_sec":   durSec,
 				})
 			}
@@ -871,16 +1446,14 @@ func (d *Daemon) executeJob(ctx context.Context, jobID string) {
 		"status_detail":    "Uploaded as unlisted",
 		"bytes_uploaded":   info.Size(),
 		"bytes_total":      info.Size(),
-		"trimmed":          trimmed,
 		"duration_sec":     durSec,
 		"youtube_video_id": videoID,
 	})
 	d.logger.Info("Direct YouTube upload completed",
 		"job_id", jobID,
-		"replay_id", claim.ReplayID,
+		"clip_id", claim.ClipID,
 		"video_id", videoID,
 		"size_bytes", info.Size(),
-		"trimmed", trimmed,
 		"duration_ms", time.Since(uploadStart).Milliseconds(),
 	)
 }
@@ -939,18 +1512,4 @@ func (d *Daemon) reportProgress(ctx context.Context, jobID string, payload map[s
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	return nil
-}
-
-func addMultipartFile(mw *multipart.Writer, fieldName, fileName, path string) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	part, err := mw.CreateFormFile(fieldName, fileName)
-	if err != nil {
-		return err
-	}
-	_, err = io.Copy(part, f)
-	return err
 }

@@ -45,38 +45,8 @@ func (s *FirestoreStore) Close() error {
 	return s.client.Close()
 }
 
-type fsPlatformConfigDoc struct {
-	ApprovedCreators []string  `firestore:"approved_creators"`
-	UpdatedAt        time.Time `firestore:"updated_at"`
-}
-
-type fsArcadeDoc struct {
-	Slug                 string    `firestore:"slug"`
-	Name                 string    `firestore:"name"`
-	OwnerEmails          []string  `firestore:"owner_emails"`
-	AdminEmails          []string  `firestore:"admin_emails"`
-	Timezone             string    `firestore:"timezone"`
-	TitlePrefix          string    `firestore:"title_prefix"`
-	OAuthClientID        string    `firestore:"oauth_client_id,omitempty"`
-	OAuthClientSecretEnc string    `firestore:"oauth_client_secret_enc"`
-	CreatedAt            time.Time `firestore:"created_at"`
-	UpdatedAt            time.Time `firestore:"updated_at"`
-}
-
-type fsUserOAuthTokenDoc struct {
-	GoogleSub       string    `firestore:"google_sub"`
-	ScopeKey        string    `firestore:"scope_key"`
-	RefreshTokenEnc string    `firestore:"refresh_token_enc"`
-	AccessTokenEnc  string    `firestore:"access_token_enc"`
-	TokenExpiry     time.Time `firestore:"token_expiry"`
-	UpdatedAt       time.Time `firestore:"updated_at"`
-}
-
 type fsUserDoc struct {
 	GoogleSub       string    `firestore:"google_sub"`
-	Email           string    `firestore:"email"`
-	Name            string    `firestore:"name"`
-	Picture         string    `firestore:"picture"`
 	RefreshTokenEnc string    `firestore:"refresh_token_enc"`
 	AccessTokenEnc  string    `firestore:"access_token_enc"`
 	TokenExpiry     time.Time `firestore:"token_expiry"`
@@ -90,21 +60,41 @@ type fsSessionDoc struct {
 	CreatedAt time.Time `firestore:"created_at"`
 }
 
+type fsClipDoc struct {
+	ID            string    `firestore:"id"`
+	ArcadeSlug    string    `firestore:"arcade_slug"`
+	CabID         string    `firestore:"cab_id"`
+	CabName       string    `firestore:"cab_name"`
+	CabStatusKey  string    `firestore:"cab_status_key"` // "<cabID>:<status>" avoids composite indexes
+	UserSub       string    `firestore:"user_sub"`
+	Title         string    `firestore:"title"`
+	StartTime     time.Time `firestore:"start_time"`
+	EndTime       time.Time `firestore:"end_time"`
+	DurationSec   float64   `firestore:"duration_sec"`
+	SizeBytes     int64     `firestore:"size_bytes"`
+	BytesUploaded int64     `firestore:"bytes_uploaded"`
+	Status        string    `firestore:"status"`
+	StatusDetail  string    `firestore:"status_detail"`
+	VideoBlobKey  string    `firestore:"video_blob_key"`
+	ErrorMessage  string    `firestore:"error_message"`
+	CreatedAt     time.Time `firestore:"created_at"`
+	UpdatedAt     time.Time `firestore:"updated_at"`
+	ExpiresAt     time.Time `firestore:"expires_at"`
+}
+
 type fsJobDoc struct {
 	ID             string    `firestore:"id"`
 	ArcadeSlug     string    `firestore:"arcade_slug"`
 	CabID          string    `firestore:"cab_id"`
 	CabName        string    `firestore:"cab_name"`
 	CabStatusKey   string    `firestore:"cab_status_key"` // "<cabID>:<status>" avoids composite indexes
-	ReplayID       string    `firestore:"replay_id"`
+	ClipID         string    `firestore:"clip_id"`
 	UserSub        string    `firestore:"user_sub"`
-	UserEmail      string    `firestore:"user_email"`
 	Title          string    `firestore:"title"`
 	Status         string    `firestore:"status"`
 	StatusDetail   string    `firestore:"status_detail"`
 	BytesUploaded  int64     `firestore:"bytes_uploaded"`
 	BytesTotal     int64     `firestore:"bytes_total"`
-	Trimmed        bool      `firestore:"trimmed"`
 	DurationSec    float64   `firestore:"duration_sec"`
 	YouTubeVideoID string    `firestore:"youtube_video_id"`
 	ErrorCode      string    `firestore:"error_code"`
@@ -119,10 +109,9 @@ type fsCommandDoc struct {
 	CabID          string    `firestore:"cab_id"`
 	CabStatusKey   string    `firestore:"cab_status_key"` // "<cabID>:<status>" avoids composite indexes
 	Type           string    `firestore:"type"`
-	RequestedBy    string    `firestore:"requested_by"`
+	RequestedBySub string    `firestore:"requested_by_sub"`
 	Status         string    `firestore:"status"`
 	StatusDetail   string    `firestore:"status_detail"`
-	ResultReplayID string    `firestore:"result_replay_id"`
 	ErrorMessage   string    `firestore:"error_message"`
 	CreatedAt      time.Time `firestore:"created_at"`
 	UpdatedAt      time.Time `firestore:"updated_at"`
@@ -137,36 +126,181 @@ func isAlreadyExistsErr(err error) bool {
 	return status.Code(err) == codes.AlreadyExists
 }
 
-func oauthTokenDocID(googleSub, scopeKey string) string {
-	return googleSub + "__" + scopeKey
-}
+// --- Invite codes ---
 
-func (s *FirestoreStore) GetPlatformConfig(ctx context.Context) (PlatformConfig, error) {
-	snap, err := s.client.Collection("platform").Doc("config").Get(ctx)
-	if isNotFoundErr(err) {
-		return PlatformConfig{}, nil
+func (s *FirestoreStore) CreateInviteCode(ctx context.Context, inv InviteCode) error {
+	inv.Code = normalizeInviteCode(inv.Code)
+	if inv.Code == "" {
+		return errors.New("invite code is required")
 	}
-	if err != nil {
-		return PlatformConfig{}, err
+	if inv.Kind == "" {
+		return errors.New("invite kind is required")
 	}
-	var doc fsPlatformConfigDoc
-	if err := snap.DataTo(&doc); err != nil {
-		return PlatformConfig{}, err
+	inv.ArcadeSlug = strings.ToLower(strings.TrimSpace(inv.ArcadeSlug))
+	inv.CreatedBySub = strings.TrimSpace(inv.CreatedBySub)
+	inv.RedeemedBySub = strings.TrimSpace(inv.RedeemedBySub)
+	if inv.CreatedAt.IsZero() {
+		inv.CreatedAt = time.Now().UTC()
+	} else {
+		inv.CreatedAt = inv.CreatedAt.UTC()
 	}
-	return PlatformConfig{
-		ApprovedCreators: NormalizeEmails(doc.ApprovedCreators),
-		UpdatedAt:        doc.UpdatedAt.UTC(),
-	}, nil
-}
-
-func (s *FirestoreStore) SetApprovedCreators(ctx context.Context, emails []string) error {
-	doc := fsPlatformConfigDoc{
-		ApprovedCreators: NormalizeEmails(emails),
-		UpdatedAt:        time.Now().UTC(),
+	if !inv.ExpiresAt.IsZero() {
+		inv.ExpiresAt = inv.ExpiresAt.UTC()
 	}
-	_, err := s.client.Collection("platform").Doc("config").Set(ctx, doc)
+	if !inv.RedeemedAt.IsZero() {
+		inv.RedeemedAt = inv.RedeemedAt.UTC()
+	}
+	_, err := s.client.Collection("invite_codes").Doc(inv.Code).Create(ctx, inv)
+	if isAlreadyExistsErr(err) {
+		return ErrAlreadyExists
+	}
 	return err
 }
+
+func (s *FirestoreStore) GetInviteCode(ctx context.Context, code string) (InviteCode, error) {
+	key := normalizeInviteCode(code)
+	if key == "" {
+		return InviteCode{}, ErrNotFound
+	}
+	snap, err := s.client.Collection("invite_codes").Doc(key).Get(ctx)
+	if isNotFoundErr(err) {
+		return InviteCode{}, ErrNotFound
+	}
+	if err != nil {
+		return InviteCode{}, err
+	}
+	var inv InviteCode
+	if err := snap.DataTo(&inv); err != nil {
+		return InviteCode{}, err
+	}
+	return normalizeInviteTimes(inv, snap.Ref.ID), nil
+}
+
+func (s *FirestoreStore) ListInviteCodes(ctx context.Context, kind InviteKind, arcadeSlug string) ([]InviteCode, error) {
+	slug := strings.ToLower(strings.TrimSpace(arcadeSlug))
+	var q firestore.Query
+	if kind != "" {
+		q = s.client.Collection("invite_codes").Where("kind", "==", string(kind))
+	} else {
+		q = s.client.Collection("invite_codes").Query
+	}
+	it := q.Documents(ctx)
+	defer it.Stop()
+
+	var out []InviteCode
+	for {
+		snap, err := it.Next()
+		if errors.Is(err, iterator.Done) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		var inv InviteCode
+		if err := snap.DataTo(&inv); err != nil {
+			return nil, err
+		}
+		inv = normalizeInviteTimes(inv, snap.Ref.ID)
+		if slug != "" && strings.ToLower(strings.TrimSpace(inv.ArcadeSlug)) != slug {
+			continue
+		}
+		out = append(out, inv)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
+		}
+		return out[i].Code < out[j].Code
+	})
+	return out, nil
+}
+
+func (s *FirestoreStore) RedeemInviteCode(ctx context.Context, code, userSub string, expectedKind InviteKind, expectedSlug string) (InviteCode, error) {
+	key := normalizeInviteCode(code)
+	sub := strings.TrimSpace(userSub)
+	slug := strings.ToLower(strings.TrimSpace(expectedSlug))
+	if key == "" || sub == "" {
+		return InviteCode{}, fmt.Errorf("%w: invite code and user are required", ErrInviteInvalid)
+	}
+
+	ref := s.client.Collection("invite_codes").Doc(key)
+	var redeemed InviteCode
+	err := s.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		snap, err := tx.Get(ref)
+		if isNotFoundErr(err) {
+			return fmt.Errorf("%w: invite code not found", ErrInviteInvalid)
+		}
+		if err != nil {
+			return err
+		}
+		var inv InviteCode
+		if err := snap.DataTo(&inv); err != nil {
+			return err
+		}
+		inv = normalizeInviteTimes(inv, snap.Ref.ID)
+		if inv.Kind != expectedKind {
+			return fmt.Errorf("%w: invite code is for %s, not %s", ErrInviteInvalid, inv.Kind, expectedKind)
+		}
+		if slug != "" && strings.ToLower(strings.TrimSpace(inv.ArcadeSlug)) != slug {
+			return fmt.Errorf("%w: invite code is not valid for arcade %q", ErrInviteInvalid, slug)
+		}
+		if strings.TrimSpace(inv.RedeemedBySub) != "" {
+			return fmt.Errorf("%w: invite code has already been redeemed", ErrInviteInvalid)
+		}
+		now := time.Now().UTC()
+		if !inv.ExpiresAt.IsZero() && now.After(inv.ExpiresAt) {
+			return fmt.Errorf("%w: invite code has expired", ErrInviteInvalid)
+		}
+		inv.RedeemedBySub = sub
+		inv.RedeemedAt = now
+		if err := tx.Set(ref, inv); err != nil {
+			return err
+		}
+		redeemed = inv
+		return nil
+	})
+	if err != nil {
+		return InviteCode{}, err
+	}
+	return redeemed, nil
+}
+
+func (s *FirestoreStore) DeleteInviteCode(ctx context.Context, code string) error {
+	key := normalizeInviteCode(code)
+	if key == "" {
+		return ErrNotFound
+	}
+	ref := s.client.Collection("invite_codes").Doc(key)
+	if _, err := ref.Get(ctx); err != nil {
+		if isNotFoundErr(err) {
+			return ErrNotFound
+		}
+		return err
+	}
+	_, err := ref.Delete(ctx)
+	if isNotFoundErr(err) {
+		return ErrNotFound
+	}
+	return err
+}
+
+func normalizeInviteTimes(inv InviteCode, id string) InviteCode {
+	if inv.Code == "" {
+		inv.Code = id
+	}
+	if !inv.CreatedAt.IsZero() {
+		inv.CreatedAt = inv.CreatedAt.UTC()
+	}
+	if !inv.ExpiresAt.IsZero() {
+		inv.ExpiresAt = inv.ExpiresAt.UTC()
+	}
+	if !inv.RedeemedAt.IsZero() {
+		inv.RedeemedAt = inv.RedeemedAt.UTC()
+	}
+	return inv
+}
+
+// --- Arcades ---
 
 func (s *FirestoreStore) CreateArcade(ctx context.Context, a Arcade) error {
 	slug, err := ValidateSlug(a.Slug)
@@ -178,26 +312,11 @@ func (s *FirestoreStore) CreateArcade(ctx context.Context, a Arcade) error {
 		a.CreatedAt = now
 	}
 	a.Slug = slug
-	a.OwnerEmails = NormalizeEmails(a.OwnerEmails)
-	a.AdminEmails = NormalizeEmails(a.AdminEmails)
-	a.OAuthClientID = strings.TrimSpace(a.OAuthClientID)
-	secretEnc, err := s.box.Encrypt(strings.TrimSpace(a.OAuthClientSecret))
-	if err != nil {
-		return err
-	}
-	doc := fsArcadeDoc{
-		Slug:                 a.Slug,
-		Name:                 a.Name,
-		OwnerEmails:          a.OwnerEmails,
-		AdminEmails:          a.AdminEmails,
-		Timezone:             a.Timezone,
-		TitlePrefix:          a.TitlePrefix,
-		OAuthClientID:        a.OAuthClientID,
-		OAuthClientSecretEnc: secretEnc,
-		CreatedAt:            a.CreatedAt.UTC(),
-		UpdatedAt:            now,
-	}
-	_, err = s.client.Collection("arcades").Doc(a.Slug).Create(ctx, doc)
+	a.OwnerSub = strings.TrimSpace(a.OwnerSub)
+	a.AdminSubs = NormalizeIDs(a.AdminSubs)
+	a.CreatedAt = a.CreatedAt.UTC()
+	a.UpdatedAt = now
+	_, err = s.client.Collection("arcades").Doc(a.Slug).Create(ctx, a)
 	if isAlreadyExistsErr(err) {
 		return ErrAlreadyExists
 	}
@@ -220,26 +339,11 @@ func (s *FirestoreStore) UpsertArcade(ctx context.Context, a Arcade) error {
 		}
 	}
 	a.Slug = slug
-	a.OwnerEmails = NormalizeEmails(a.OwnerEmails)
-	a.AdminEmails = NormalizeEmails(a.AdminEmails)
-	a.OAuthClientID = strings.TrimSpace(a.OAuthClientID)
-	secretEnc, err := s.box.Encrypt(strings.TrimSpace(a.OAuthClientSecret))
-	if err != nil {
-		return err
-	}
-	doc := fsArcadeDoc{
-		Slug:                 a.Slug,
-		Name:                 a.Name,
-		OwnerEmails:          a.OwnerEmails,
-		AdminEmails:          a.AdminEmails,
-		Timezone:             a.Timezone,
-		TitlePrefix:          a.TitlePrefix,
-		OAuthClientID:        a.OAuthClientID,
-		OAuthClientSecretEnc: secretEnc,
-		CreatedAt:            a.CreatedAt.UTC(),
-		UpdatedAt:            now,
-	}
-	_, err = s.client.Collection("arcades").Doc(a.Slug).Set(ctx, doc)
+	a.OwnerSub = strings.TrimSpace(a.OwnerSub)
+	a.AdminSubs = NormalizeIDs(a.AdminSubs)
+	a.CreatedAt = a.CreatedAt.UTC()
+	a.UpdatedAt = now
+	_, err = s.client.Collection("arcades").Doc(a.Slug).Set(ctx, a)
 	return err
 }
 
@@ -255,11 +359,11 @@ func (s *FirestoreStore) GetArcade(ctx context.Context, slug string) (Arcade, er
 	if err != nil {
 		return Arcade{}, err
 	}
-	var doc fsArcadeDoc
-	if err := snap.DataTo(&doc); err != nil {
+	var a Arcade
+	if err := snap.DataTo(&a); err != nil {
 		return Arcade{}, err
 	}
-	return s.fromFSArcade(snap.Ref.ID, doc)
+	return normalizeArcade(a, snap.Ref.ID), nil
 }
 
 func (s *FirestoreStore) ListArcades(ctx context.Context) ([]Arcade, error) {
@@ -275,15 +379,11 @@ func (s *FirestoreStore) ListArcades(ctx context.Context) ([]Arcade, error) {
 		if err != nil {
 			return nil, err
 		}
-		var doc fsArcadeDoc
-		if err := snap.DataTo(&doc); err != nil {
+		var a Arcade
+		if err := snap.DataTo(&a); err != nil {
 			return nil, err
 		}
-		a, err := s.fromFSArcade(snap.Ref.ID, doc)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, a)
+		out = append(out, normalizeArcade(a, snap.Ref.ID))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Name != out[j].Name {
@@ -294,8 +394,8 @@ func (s *FirestoreStore) ListArcades(ctx context.Context) ([]Arcade, error) {
 	return out, nil
 }
 
-func (s *FirestoreStore) ListArcadesByAdmin(ctx context.Context, email string) ([]Arcade, error) {
-	target := strings.ToLower(strings.TrimSpace(email))
+func (s *FirestoreStore) ListArcadesByAdminSub(ctx context.Context, userSub string) ([]Arcade, error) {
+	target := strings.TrimSpace(userSub)
 	if target == "" {
 		return nil, nil
 	}
@@ -305,7 +405,7 @@ func (s *FirestoreStore) ListArcadesByAdmin(ctx context.Context, email string) (
 	}
 	var out []Arcade
 	for _, a := range all {
-		if containsEmail(a.OwnerEmails, target) || containsEmail(a.AdminEmails, target) {
+		if strings.TrimSpace(a.OwnerSub) == target || containsID(a.AdminSubs, target) {
 			out = append(out, a)
 		}
 	}
@@ -331,108 +431,18 @@ func (s *FirestoreStore) DeleteArcade(ctx context.Context, slug string) error {
 	return err
 }
 
-func (s *FirestoreStore) fromFSArcade(id string, doc fsArcadeDoc) (Arcade, error) {
-	secret, err := s.box.Decrypt(doc.OAuthClientSecretEnc)
-	if err != nil {
-		return Arcade{}, err
+func normalizeArcade(a Arcade, id string) Arcade {
+	if a.Slug == "" {
+		a.Slug = id
 	}
-	slug := doc.Slug
-	if slug == "" {
-		slug = id
-	}
-	return Arcade{
-		Slug:              slug,
-		Name:              doc.Name,
-		OwnerEmails:       NormalizeEmails(doc.OwnerEmails),
-		AdminEmails:       NormalizeEmails(doc.AdminEmails),
-		Timezone:          doc.Timezone,
-		TitlePrefix:       doc.TitlePrefix,
-		OAuthClientID:     doc.OAuthClientID,
-		OAuthClientSecret: secret,
-		CreatedAt:         doc.CreatedAt.UTC(),
-		UpdatedAt:         doc.UpdatedAt.UTC(),
-	}, nil
+	a.OwnerSub = strings.TrimSpace(a.OwnerSub)
+	a.AdminSubs = NormalizeIDs(a.AdminSubs)
+	a.CreatedAt = a.CreatedAt.UTC()
+	a.UpdatedAt = a.UpdatedAt.UTC()
+	return a
 }
 
-func (s *FirestoreStore) GetUserOAuthToken(ctx context.Context, googleSub, scopeKey string) (UserOAuthToken, error) {
-	if googleSub == "" || scopeKey == "" {
-		return UserOAuthToken{}, ErrNotFound
-	}
-	snap, err := s.client.Collection("user_oauth_tokens").Doc(oauthTokenDocID(googleSub, scopeKey)).Get(ctx)
-	if isNotFoundErr(err) {
-		return UserOAuthToken{}, ErrNotFound
-	}
-	if err != nil {
-		return UserOAuthToken{}, err
-	}
-	var doc fsUserOAuthTokenDoc
-	if err := snap.DataTo(&doc); err != nil {
-		return UserOAuthToken{}, err
-	}
-	refresh, err := s.box.Decrypt(doc.RefreshTokenEnc)
-	if err != nil {
-		return UserOAuthToken{}, err
-	}
-	access, err := s.box.Decrypt(doc.AccessTokenEnc)
-	if err != nil {
-		return UserOAuthToken{}, err
-	}
-	return UserOAuthToken{
-		GoogleSub:    doc.GoogleSub,
-		ScopeKey:     doc.ScopeKey,
-		RefreshToken: refresh,
-		AccessToken:  access,
-		TokenExpiry:  doc.TokenExpiry.UTC(),
-		UpdatedAt:    doc.UpdatedAt.UTC(),
-	}, nil
-}
-
-func (s *FirestoreStore) UpsertUserOAuthToken(ctx context.Context, tok UserOAuthToken) error {
-	if tok.GoogleSub == "" || tok.ScopeKey == "" {
-		return errors.New("google_sub and scope_key are required")
-	}
-	if tok.RefreshToken == "" {
-		if existing, err := s.GetUserOAuthToken(ctx, tok.GoogleSub, tok.ScopeKey); err == nil {
-			tok.RefreshToken = existing.RefreshToken
-		} else if !errors.Is(err, ErrNotFound) {
-			return err
-		}
-	}
-	refreshEnc, err := s.box.Encrypt(tok.RefreshToken)
-	if err != nil {
-		return err
-	}
-	accessEnc, err := s.box.Encrypt(tok.AccessToken)
-	if err != nil {
-		return err
-	}
-	doc := fsUserOAuthTokenDoc{
-		GoogleSub:       tok.GoogleSub,
-		ScopeKey:        tok.ScopeKey,
-		RefreshTokenEnc: refreshEnc,
-		AccessTokenEnc:  accessEnc,
-		TokenExpiry:     tok.TokenExpiry.UTC(),
-		UpdatedAt:       time.Now().UTC(),
-	}
-	_, err = s.client.Collection("user_oauth_tokens").Doc(oauthTokenDocID(tok.GoogleSub, tok.ScopeKey)).Set(ctx, doc)
-	return err
-}
-
-func (s *FirestoreStore) ClearUserOAuthToken(ctx context.Context, googleSub, scopeKey string) error {
-	if googleSub == "" || scopeKey == "" {
-		return nil
-	}
-	_, err := s.client.Collection("user_oauth_tokens").Doc(oauthTokenDocID(googleSub, scopeKey)).Update(ctx, []firestore.Update{
-		{Path: "refresh_token_enc", Value: ""},
-		{Path: "access_token_enc", Value: ""},
-		{Path: "token_expiry", Value: time.Time{}},
-		{Path: "updated_at", Value: time.Now().UTC()},
-	})
-	if isNotFoundErr(err) {
-		return nil
-	}
-	return err
-}
+// --- Users & sessions ---
 
 func (s *FirestoreStore) UpsertUser(ctx context.Context, u User) error {
 	now := time.Now().UTC()
@@ -461,9 +471,6 @@ func (s *FirestoreStore) UpsertUser(ctx context.Context, u User) error {
 
 	doc := fsUserDoc{
 		GoogleSub:       u.GoogleSub,
-		Email:           u.Email,
-		Name:            u.Name,
-		Picture:         u.Picture,
 		RefreshTokenEnc: refreshEnc,
 		AccessTokenEnc:  accessEnc,
 		TokenExpiry:     u.TokenExpiry.UTC(),
@@ -475,6 +482,9 @@ func (s *FirestoreStore) UpsertUser(ctx context.Context, u User) error {
 }
 
 func (s *FirestoreStore) GetUser(ctx context.Context, googleSub string) (User, error) {
+	if strings.TrimSpace(googleSub) == "" {
+		return User{}, ErrNotFound
+	}
 	snap, err := s.client.Collection("users").Doc(googleSub).Get(ctx)
 	if isNotFoundErr(err) {
 		return User{}, ErrNotFound
@@ -494,49 +504,18 @@ func (s *FirestoreStore) GetUser(ctx context.Context, googleSub string) (User, e
 	if err != nil {
 		return User{}, err
 	}
+	var expiry time.Time
+	if !doc.TokenExpiry.IsZero() {
+		expiry = doc.TokenExpiry.UTC()
+	}
 	return User{
 		GoogleSub:    doc.GoogleSub,
-		Email:        doc.Email,
-		Name:         doc.Name,
-		Picture:      doc.Picture,
 		RefreshToken: refresh,
 		AccessToken:  access,
-		TokenExpiry:  doc.TokenExpiry.UTC(),
+		TokenExpiry:  expiry,
 		CreatedAt:    doc.CreatedAt.UTC(),
 		UpdatedAt:    doc.UpdatedAt.UTC(),
 	}, nil
-}
-
-func (s *FirestoreStore) ListRecentUsers(ctx context.Context, limit int) ([]User, error) {
-	if limit <= 0 {
-		limit = 50
-	}
-	it := s.client.Collection("users").OrderBy("updated_at", firestore.Desc).Limit(limit).Documents(ctx)
-	defer it.Stop()
-
-	var out []User
-	for {
-		snap, err := it.Next()
-		if errors.Is(err, iterator.Done) {
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
-		var doc fsUserDoc
-		if err := snap.DataTo(&doc); err != nil {
-			return nil, err
-		}
-		out = append(out, User{
-			GoogleSub: doc.GoogleSub,
-			Email:     doc.Email,
-			Name:      doc.Name,
-			Picture:   doc.Picture,
-			CreatedAt: doc.CreatedAt.UTC(),
-			UpdatedAt: doc.UpdatedAt.UTC(),
-		})
-	}
-	return out, nil
 }
 
 func (s *FirestoreStore) UpdateUserTokens(ctx context.Context, googleSub, accessToken, refreshToken string, expiry time.Time) error {
@@ -571,6 +550,9 @@ func (s *FirestoreStore) ClearUserTokens(ctx context.Context, googleSub string) 
 		{Path: "token_expiry", Value: time.Time{}},
 		{Path: "updated_at", Value: time.Now().UTC()},
 	})
+	if isNotFoundErr(err) {
+		return ErrNotFound
+	}
 	return err
 }
 
@@ -630,13 +612,23 @@ func (s *FirestoreStore) DeleteSession(ctx context.Context, rawToken string) err
 	return err
 }
 
+// --- Cabs ---
+
 func (s *FirestoreStore) UpsertCab(ctx context.Context, c Cab) error {
 	now := time.Now().UTC()
-	c.AllowedEmails = NormalizeEmails(c.AllowedEmails)
-	c.TriggerEmails = NormalizeEmails(c.TriggerEmails)
-	c.AdminEmails = NormalizeEmails(c.AdminEmails)
 	if c.CreatedAt.IsZero() {
 		c.CreatedAt = now
+	} else {
+		c.CreatedAt = c.CreatedAt.UTC()
+	}
+	if !c.LastSeenAt.IsZero() {
+		c.LastSeenAt = c.LastSeenAt.UTC()
+	}
+	if !c.ActiveUntil.IsZero() {
+		c.ActiveUntil = c.ActiveUntil.UTC()
+	}
+	if !c.LastSplitAt.IsZero() {
+		c.LastSplitAt = c.LastSplitAt.UTC()
 	}
 	c.UpdatedAt = now
 	_, err := s.client.Collection("cabs").Doc(c.ID).Set(ctx, c)
@@ -644,6 +636,9 @@ func (s *FirestoreStore) UpsertCab(ctx context.Context, c Cab) error {
 }
 
 func (s *FirestoreStore) GetCab(ctx context.Context, cabID string) (Cab, error) {
+	if strings.TrimSpace(cabID) == "" {
+		return Cab{}, ErrNotFound
+	}
 	snap, err := s.client.Collection("cabs").Doc(cabID).Get(ctx)
 	if isNotFoundErr(err) {
 		return Cab{}, ErrNotFound
@@ -655,8 +650,7 @@ func (s *FirestoreStore) GetCab(ctx context.Context, cabID string) (Cab, error) 
 	if err := snap.DataTo(&c); err != nil {
 		return Cab{}, err
 	}
-	c.ID = snap.Ref.ID
-	return c, nil
+	return normalizeCab(c, snap.Ref.ID), nil
 }
 
 func (s *FirestoreStore) GetCabByTokenHash(ctx context.Context, tokenHash string) (Cab, error) {
@@ -677,8 +671,7 @@ func (s *FirestoreStore) GetCabByTokenHash(ctx context.Context, tokenHash string
 	if err := snap.DataTo(&c); err != nil {
 		return Cab{}, err
 	}
-	c.ID = snap.Ref.ID
-	return c, nil
+	return normalizeCab(c, snap.Ref.ID), nil
 }
 
 func (s *FirestoreStore) ListCabs(ctx context.Context) ([]Cab, error) {
@@ -698,10 +691,14 @@ func (s *FirestoreStore) ListCabs(ctx context.Context) ([]Cab, error) {
 		if err := snap.DataTo(&c); err != nil {
 			return nil, err
 		}
-		c.ID = snap.Ref.ID
-		out = append(out, c)
+		out = append(out, normalizeCab(c, snap.Ref.ID))
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out, nil
 }
 
@@ -722,10 +719,14 @@ func (s *FirestoreStore) ListCabsByArcade(ctx context.Context, arcadeSlug string
 		if err := snap.DataTo(&c); err != nil {
 			return nil, err
 		}
-		c.ID = snap.Ref.ID
-		out = append(out, c)
+		out = append(out, normalizeCab(c, snap.Ref.ID))
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out, nil
 }
 
@@ -738,8 +739,8 @@ func (s *FirestoreStore) DeleteCab(ctx context.Context, cabID string) error {
 		return err
 	}
 
-	// Clean up replays subcollection documents so no orphaned subcollection remains.
-	it := ref.Collection("replays").Documents(ctx)
+	// Clean up members subcollection documents so no orphaned membership rows remain.
+	it := ref.Collection("members").Documents(ctx)
 	defer it.Stop()
 	for {
 		snap, err := it.Next()
@@ -754,20 +755,37 @@ func (s *FirestoreStore) DeleteCab(ctx context.Context, cabID string) error {
 		}
 	}
 
+	// Clean up timeline document.
+	if _, err := s.client.Collection("cab_timelines").Doc(cabID).Delete(ctx); err != nil && !isNotFoundErr(err) {
+		return err
+	}
+
 	if _, err := ref.Delete(ctx); err != nil && !isNotFoundErr(err) {
 		return err
 	}
 	return nil
 }
 
-func (s *FirestoreStore) UpdateCabHeartbeat(ctx context.Context, cabID string, obsConnected, replayActive bool, obsVersion, daemonVersion string, seenAt time.Time) error {
+func (s *FirestoreStore) UpdateCabHeartbeat(ctx context.Context, cabID string, hb CabHeartbeat) error {
+	seen := hb.SeenAt.UTC()
+	if hb.SeenAt.IsZero() {
+		seen = time.Now().UTC()
+	}
 	_, err := s.client.Collection("cabs").Doc(cabID).Update(ctx, []firestore.Update{
-		{Path: "obs_connected", Value: obsConnected},
-		{Path: "replay_buffer_active", Value: replayActive},
-		{Path: "obs_version", Value: obsVersion},
-		{Path: "daemon_version", Value: daemonVersion},
-		{Path: "last_seen_at", Value: seenAt.UTC()},
+		{Path: "obs_connected", Value: hb.OBSConnected},
+		{Path: "recording_active", Value: hb.RecordingActive},
+		{Path: "split_supported", Value: hb.SplitSupported},
+		{Path: "recording_error", Value: hb.RecordingError},
+		{Path: "dvr_retention_hours", Value: hb.DVRRetentionHours},
+		{Path: "dvr_chunk_count", Value: hb.DVRChunkCount},
+		{Path: "dvr_span_sec", Value: hb.DVRSpanSec},
+		{Path: "obs_version", Value: hb.OBSVersion},
+		{Path: "daemon_version", Value: hb.DaemonVersion},
+		{Path: "last_seen_at", Value: seen},
 	})
+	if isNotFoundErr(err) {
+		return ErrNotFound
+	}
 	return err
 }
 
@@ -775,44 +793,97 @@ func (s *FirestoreStore) TouchCabActivity(ctx context.Context, cabID string, act
 	_, err := s.client.Collection("cabs").Doc(cabID).Update(ctx, []firestore.Update{
 		{Path: "active_until", Value: activeUntil.UTC()},
 	})
-	return err
-}
-
-func (s *FirestoreStore) UpsertReplay(ctx context.Context, r ReplayMeta) error {
-	if r.CreatedAt.IsZero() {
-		r.CreatedAt = time.Now().UTC()
-	}
-	_, err := s.client.Collection("cabs").Doc(r.CabID).Collection("replays").Doc(r.ID).Set(ctx, r)
-	return err
-}
-
-func (s *FirestoreStore) GetReplay(ctx context.Context, cabID, replayID string) (ReplayMeta, error) {
-	snap, err := s.client.Collection("cabs").Doc(cabID).Collection("replays").Doc(replayID).Get(ctx)
 	if isNotFoundErr(err) {
-		return ReplayMeta{}, ErrNotFound
+		return ErrNotFound
+	}
+	return err
+}
+
+func (s *FirestoreStore) TouchCabSplit(ctx context.Context, cabID string, splitAt time.Time) error {
+	_, err := s.client.Collection("cabs").Doc(cabID).Update(ctx, []firestore.Update{
+		{Path: "last_split_at", Value: splitAt.UTC()},
+	})
+	if isNotFoundErr(err) {
+		return ErrNotFound
+	}
+	return err
+}
+
+func normalizeCab(c Cab, id string) Cab {
+	c.ID = id
+	if !c.LastSeenAt.IsZero() {
+		c.LastSeenAt = c.LastSeenAt.UTC()
+	}
+	if !c.ActiveUntil.IsZero() {
+		c.ActiveUntil = c.ActiveUntil.UTC()
+	}
+	if !c.LastSplitAt.IsZero() {
+		c.LastSplitAt = c.LastSplitAt.UTC()
+	}
+	if !c.CreatedAt.IsZero() {
+		c.CreatedAt = c.CreatedAt.UTC()
+	}
+	if !c.UpdatedAt.IsZero() {
+		c.UpdatedAt = c.UpdatedAt.UTC()
+	}
+	return c
+}
+
+// --- Cab members ---
+
+func (s *FirestoreStore) UpsertCabMember(ctx context.Context, m CabMember) error {
+	m.CabID = strings.TrimSpace(m.CabID)
+	m.UserSub = strings.TrimSpace(m.UserSub)
+	if m.CabID == "" || m.UserSub == "" {
+		return errors.New("cab_id and user_sub are required")
+	}
+	now := time.Now().UTC()
+	if m.CreatedAt.IsZero() {
+		if existing, err := s.GetCabMember(ctx, m.CabID, m.UserSub); err == nil {
+			m.CreatedAt = existing.CreatedAt
+		} else if !errors.Is(err, ErrNotFound) {
+			return err
+		} else {
+			m.CreatedAt = now
+		}
+	}
+	if m.Status == "" {
+		m.Status = MemberPending
+	}
+	if m.Role == "" {
+		m.Role = RoleMember
+	}
+	m.CreatedAt = m.CreatedAt.UTC()
+	m.UpdatedAt = now
+	_, err := s.client.Collection("cabs").Doc(m.CabID).Collection("members").Doc(m.UserSub).Set(ctx, m)
+	return err
+}
+
+func (s *FirestoreStore) GetCabMember(ctx context.Context, cabID, userSub string) (CabMember, error) {
+	cabID = strings.TrimSpace(cabID)
+	userSub = strings.TrimSpace(userSub)
+	if cabID == "" || userSub == "" {
+		return CabMember{}, ErrNotFound
+	}
+	snap, err := s.client.Collection("cabs").Doc(cabID).Collection("members").Doc(userSub).Get(ctx)
+	if isNotFoundErr(err) {
+		return CabMember{}, ErrNotFound
 	}
 	if err != nil {
-		return ReplayMeta{}, err
+		return CabMember{}, err
 	}
-	var r ReplayMeta
-	if err := snap.DataTo(&r); err != nil {
-		return ReplayMeta{}, err
+	var m CabMember
+	if err := snap.DataTo(&m); err != nil {
+		return CabMember{}, err
 	}
-	return r, nil
+	return normalizeCabMember(m), nil
 }
 
-func (s *FirestoreStore) ListReplaysByCab(ctx context.Context, cabID string, maxAge time.Duration, limit int) ([]ReplayMeta, error) {
-	if limit <= 0 {
-		limit = 20
-	}
-	cutoff := time.Now().UTC().Add(-maxAge)
-	it := s.client.Collection("cabs").Doc(cabID).Collection("replays").
-		OrderBy("recorded_at", firestore.Desc).
-		Limit(limit).
-		Documents(ctx)
+func (s *FirestoreStore) ListCabMembers(ctx context.Context, cabID string) ([]CabMember, error) {
+	it := s.client.Collection("cabs").Doc(cabID).Collection("members").Documents(ctx)
 	defer it.Stop()
 
-	var out []ReplayMeta
+	var out []CabMember
 	for {
 		snap, err := it.Next()
 		if errors.Is(err, iterator.Done) {
@@ -821,17 +892,233 @@ func (s *FirestoreStore) ListReplaysByCab(ctx context.Context, cabID string, max
 		if err != nil {
 			return nil, err
 		}
-		var r ReplayMeta
-		if err := snap.DataTo(&r); err != nil {
+		var m CabMember
+		if err := snap.DataTo(&m); err != nil {
 			return nil, err
 		}
-		if maxAge > 0 && r.RecordedAt.Before(cutoff) {
+		out = append(out, normalizeCabMember(m))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].UserSub < out[j].UserSub
+	})
+	return out, nil
+}
+
+func (s *FirestoreStore) ListCabMembershipsByUserAndArcade(ctx context.Context, userSub, arcadeSlug string) ([]CabMember, error) {
+	userSub = strings.TrimSpace(userSub)
+	if userSub == "" {
+		return nil, nil
+	}
+	cabs, err := s.ListCabsByArcade(ctx, arcadeSlug)
+	if err != nil {
+		return nil, err
+	}
+	var out []CabMember
+	for _, c := range cabs {
+		m, err := s.GetCabMember(ctx, c.ID, userSub)
+		if errors.Is(err, ErrNotFound) {
 			continue
 		}
-		out = append(out, r)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CabID < out[j].CabID })
+	return out, nil
+}
+
+func (s *FirestoreStore) DeleteCabMember(ctx context.Context, cabID, userSub string) error {
+	cabID = strings.TrimSpace(cabID)
+	userSub = strings.TrimSpace(userSub)
+	if cabID == "" || userSub == "" {
+		return ErrNotFound
+	}
+	ref := s.client.Collection("cabs").Doc(cabID).Collection("members").Doc(userSub)
+	if _, err := ref.Get(ctx); err != nil {
+		if isNotFoundErr(err) {
+			return ErrNotFound
+		}
+		return err
+	}
+	_, err := ref.Delete(ctx)
+	if isNotFoundErr(err) {
+		return ErrNotFound
+	}
+	return err
+}
+
+func normalizeCabMember(m CabMember) CabMember {
+	if !m.CreatedAt.IsZero() {
+		m.CreatedAt = m.CreatedAt.UTC()
+	}
+	if !m.UpdatedAt.IsZero() {
+		m.UpdatedAt = m.UpdatedAt.UTC()
+	}
+	return m
+}
+
+// --- Cab timelines ---
+
+func (s *FirestoreStore) UpsertCabTimeline(ctx context.Context, tl CabTimeline) error {
+	tl.CabID = strings.TrimSpace(tl.CabID)
+	if tl.CabID == "" {
+		return errors.New("cab_id is required")
+	}
+	chunks := make([]DVRChunkMeta, len(tl.Chunks))
+	for i, ch := range tl.Chunks {
+		if !ch.StartTime.IsZero() {
+			ch.StartTime = ch.StartTime.UTC()
+		}
+		if !ch.EndTime.IsZero() {
+			ch.EndTime = ch.EndTime.UTC()
+		}
+		chunks[i] = ch
+	}
+	tl.Chunks = chunks
+	tl.UpdatedAt = time.Now().UTC()
+	_, err := s.client.Collection("cab_timelines").Doc(tl.CabID).Set(ctx, tl)
+	return err
+}
+
+func (s *FirestoreStore) GetCabTimeline(ctx context.Context, cabID string) (CabTimeline, error) {
+	cabID = strings.TrimSpace(cabID)
+	if cabID == "" {
+		return CabTimeline{}, ErrNotFound
+	}
+	snap, err := s.client.Collection("cab_timelines").Doc(cabID).Get(ctx)
+	if isNotFoundErr(err) {
+		return CabTimeline{}, ErrNotFound
+	}
+	if err != nil {
+		return CabTimeline{}, err
+	}
+	var tl CabTimeline
+	if err := snap.DataTo(&tl); err != nil {
+		return CabTimeline{}, err
+	}
+	if tl.CabID == "" {
+		tl.CabID = snap.Ref.ID
+	}
+	if tl.Chunks == nil {
+		tl.Chunks = []DVRChunkMeta{}
+	}
+	for i := range tl.Chunks {
+		if !tl.Chunks[i].StartTime.IsZero() {
+			tl.Chunks[i].StartTime = tl.Chunks[i].StartTime.UTC()
+		}
+		if !tl.Chunks[i].EndTime.IsZero() {
+			tl.Chunks[i].EndTime = tl.Chunks[i].EndTime.UTC()
+		}
+	}
+	if !tl.UpdatedAt.IsZero() {
+		tl.UpdatedAt = tl.UpdatedAt.UTC()
+	}
+	return tl, nil
+}
+
+// --- Clips ---
+
+func (s *FirestoreStore) CreateClip(ctx context.Context, c Clip) error {
+	now := time.Now().UTC()
+	if c.CreatedAt.IsZero() {
+		c.CreatedAt = now
+	}
+	if c.Status == "" {
+		c.Status = ClipStatusQueued
+	}
+	c.UpdatedAt = now
+	_, err := s.client.Collection("clips").Doc(c.ID).Set(ctx, toFSClip(c))
+	return err
+}
+
+func (s *FirestoreStore) UpdateClip(ctx context.Context, c Clip) error {
+	c.UpdatedAt = time.Now().UTC()
+	_, err := s.client.Collection("clips").Doc(c.ID).Set(ctx, toFSClip(c))
+	return err
+}
+
+func (s *FirestoreStore) GetClip(ctx context.Context, clipID string) (Clip, error) {
+	if strings.TrimSpace(clipID) == "" {
+		return Clip{}, ErrNotFound
+	}
+	snap, err := s.client.Collection("clips").Doc(clipID).Get(ctx)
+	if isNotFoundErr(err) {
+		return Clip{}, ErrNotFound
+	}
+	if err != nil {
+		return Clip{}, err
+	}
+	var doc fsClipDoc
+	if err := snap.DataTo(&doc); err != nil {
+		return Clip{}, err
+	}
+	return fromFSClip(doc), nil
+}
+
+func (s *FirestoreStore) ListClipsByUserAndArcade(ctx context.Context, userSub, arcadeSlug string, limit int) ([]Clip, error) {
+	if limit <= 0 {
+		limit = 25
+	}
+	it := s.client.Collection("clips").Where("user_sub", "==", userSub).Documents(ctx)
+	defer it.Stop()
+
+	var out []Clip
+	for {
+		snap, err := it.Next()
+		if errors.Is(err, iterator.Done) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		var doc fsClipDoc
+		if err := snap.DataTo(&doc); err != nil {
+			return nil, err
+		}
+		if doc.ArcadeSlug != arcadeSlug {
+			continue
+		}
+		out = append(out, fromFSClip(doc))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	if len(out) > limit {
+		out = out[:limit]
 	}
 	return out, nil
 }
+
+func (s *FirestoreStore) ListPendingClipsByCab(ctx context.Context, cabID string, limit int) ([]Clip, error) {
+	if limit <= 0 {
+		limit = 5
+	}
+	key := cabID + ":" + string(ClipStatusQueued)
+	it := s.client.Collection("clips").Where("cab_status_key", "==", key).Limit(limit).Documents(ctx)
+	defer it.Stop()
+
+	var out []Clip
+	for {
+		snap, err := it.Next()
+		if errors.Is(err, iterator.Done) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		var doc fsClipDoc
+		if err := snap.DataTo(&doc); err != nil {
+			return nil, err
+		}
+		out = append(out, fromFSClip(doc))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out, nil
+}
+
+// --- Upload jobs ---
 
 func (s *FirestoreStore) CreateJob(ctx context.Context, j Job) error {
 	now := time.Now().UTC()
@@ -850,6 +1137,9 @@ func (s *FirestoreStore) UpdateJob(ctx context.Context, j Job) error {
 }
 
 func (s *FirestoreStore) GetJob(ctx context.Context, jobID string) (Job, error) {
+	if strings.TrimSpace(jobID) == "" {
+		return Job{}, ErrNotFound
+	}
 	snap, err := s.client.Collection("jobs").Doc(jobID).Get(ctx)
 	if isNotFoundErr(err) {
 		return Job{}, ErrNotFound
@@ -862,35 +1152,6 @@ func (s *FirestoreStore) GetJob(ctx context.Context, jobID string) (Job, error) 
 		return Job{}, err
 	}
 	return fromFSJob(doc), nil
-}
-
-func (s *FirestoreStore) ListJobsByUser(ctx context.Context, userSub string, limit int) ([]Job, error) {
-	if limit <= 0 {
-		limit = 25
-	}
-	it := s.client.Collection("jobs").Where("user_sub", "==", userSub).Documents(ctx)
-	defer it.Stop()
-
-	var out []Job
-	for {
-		snap, err := it.Next()
-		if errors.Is(err, iterator.Done) {
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
-		var doc fsJobDoc
-		if err := snap.DataTo(&doc); err != nil {
-			return nil, err
-		}
-		out = append(out, fromFSJob(doc))
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
-	if len(out) > limit {
-		out = out[:limit]
-	}
-	return out, nil
 }
 
 func (s *FirestoreStore) ListJobsByUserAndArcade(ctx context.Context, userSub, arcadeSlug string, limit int) ([]Job, error) {
@@ -952,6 +1213,8 @@ func (s *FirestoreStore) ListPendingJobsByCab(ctx context.Context, cabID string,
 	return out, nil
 }
 
+// --- Commands ---
+
 func (s *FirestoreStore) CreateCommand(ctx context.Context, cmd Command) error {
 	now := time.Now().UTC()
 	if cmd.CreatedAt.IsZero() {
@@ -963,6 +1226,9 @@ func (s *FirestoreStore) CreateCommand(ctx context.Context, cmd Command) error {
 }
 
 func (s *FirestoreStore) GetCommand(ctx context.Context, cmdID string) (Command, error) {
+	if strings.TrimSpace(cmdID) == "" {
+		return Command{}, ErrNotFound
+	}
 	snap, err := s.client.Collection("commands").Doc(cmdID).Get(ctx)
 	if isNotFoundErr(err) {
 		return Command{}, ErrNotFound
@@ -1005,7 +1271,7 @@ func (s *FirestoreStore) ListPendingCommandsByCab(ctx context.Context, cabID str
 		if !cmd.ExpiresAt.IsZero() && now.After(cmd.ExpiresAt) {
 			cmd.Status = CommandFailed
 			cmd.ErrorMessage = "Timed out waiting for cab daemon"
-			cmd.StatusDetail = cmd.ErrorMessage
+			cmd.StatusDetail = "Timed out waiting for cab daemon"
 			_ = s.UpdateCommand(ctx, cmd)
 			continue
 		}
@@ -1015,6 +1281,61 @@ func (s *FirestoreStore) ListPendingCommandsByCab(ctx context.Context, cabID str
 	return out, nil
 }
 
+func toFSClip(c Clip) fsClipDoc {
+	var exp time.Time
+	if !c.ExpiresAt.IsZero() {
+		exp = c.ExpiresAt.UTC()
+	}
+	return fsClipDoc{
+		ID:            c.ID,
+		ArcadeSlug:    c.ArcadeSlug,
+		CabID:         c.CabID,
+		CabName:       c.CabName,
+		CabStatusKey:  c.CabID + ":" + string(c.Status),
+		UserSub:       c.UserSub,
+		Title:         c.Title,
+		StartTime:     c.StartTime.UTC(),
+		EndTime:       c.EndTime.UTC(),
+		DurationSec:   c.DurationSec,
+		SizeBytes:     c.SizeBytes,
+		BytesUploaded: c.BytesUploaded,
+		Status:        string(c.Status),
+		StatusDetail:  c.StatusDetail,
+		VideoBlobKey:  c.VideoBlobKey,
+		ErrorMessage:  c.ErrorMessage,
+		CreatedAt:     c.CreatedAt.UTC(),
+		UpdatedAt:     c.UpdatedAt.UTC(),
+		ExpiresAt:     exp,
+	}
+}
+
+func fromFSClip(d fsClipDoc) Clip {
+	var exp time.Time
+	if !d.ExpiresAt.IsZero() {
+		exp = d.ExpiresAt.UTC()
+	}
+	return Clip{
+		ID:            d.ID,
+		ArcadeSlug:    d.ArcadeSlug,
+		CabID:         d.CabID,
+		CabName:       d.CabName,
+		UserSub:       d.UserSub,
+		Title:         d.Title,
+		StartTime:     d.StartTime.UTC(),
+		EndTime:       d.EndTime.UTC(),
+		DurationSec:   d.DurationSec,
+		SizeBytes:     d.SizeBytes,
+		BytesUploaded: d.BytesUploaded,
+		Status:        ClipStatus(d.Status),
+		StatusDetail:  d.StatusDetail,
+		VideoBlobKey:  d.VideoBlobKey,
+		ErrorMessage:  d.ErrorMessage,
+		CreatedAt:     d.CreatedAt.UTC(),
+		UpdatedAt:     d.UpdatedAt.UTC(),
+		ExpiresAt:     exp,
+	}
+}
+
 func toFSJob(j Job) fsJobDoc {
 	return fsJobDoc{
 		ID:             j.ID,
@@ -1022,15 +1343,13 @@ func toFSJob(j Job) fsJobDoc {
 		CabID:          j.CabID,
 		CabName:        j.CabName,
 		CabStatusKey:   j.CabID + ":" + string(j.Status),
-		ReplayID:       j.ReplayID,
+		ClipID:         j.ClipID,
 		UserSub:        j.UserSub,
-		UserEmail:      j.UserEmail,
 		Title:          j.Title,
 		Status:         string(j.Status),
 		StatusDetail:   j.StatusDetail,
 		BytesUploaded:  j.BytesUploaded,
 		BytesTotal:     j.BytesTotal,
-		Trimmed:        j.Trimmed,
 		DurationSec:    j.DurationSec,
 		YouTubeVideoID: j.YouTubeVideoID,
 		ErrorCode:      j.ErrorCode,
@@ -1046,15 +1365,13 @@ func fromFSJob(d fsJobDoc) Job {
 		ArcadeSlug:     d.ArcadeSlug,
 		CabID:          d.CabID,
 		CabName:        d.CabName,
-		ReplayID:       d.ReplayID,
+		ClipID:         d.ClipID,
 		UserSub:        d.UserSub,
-		UserEmail:      d.UserEmail,
 		Title:          d.Title,
 		Status:         JobStatus(d.Status),
 		StatusDetail:   d.StatusDetail,
 		BytesUploaded:  d.BytesUploaded,
 		BytesTotal:     d.BytesTotal,
-		Trimmed:        d.Trimmed,
 		DurationSec:    d.DurationSec,
 		YouTubeVideoID: d.YouTubeVideoID,
 		ErrorCode:      d.ErrorCode,
@@ -1067,36 +1384,42 @@ func fromFSJob(d fsJobDoc) Job {
 }
 
 func toFSCommand(c Command) fsCommandDoc {
+	var exp time.Time
+	if !c.ExpiresAt.IsZero() {
+		exp = c.ExpiresAt.UTC()
+	}
 	return fsCommandDoc{
 		ID:             c.ID,
 		ArcadeSlug:     c.ArcadeSlug,
 		CabID:          c.CabID,
 		CabStatusKey:   c.CabID + ":" + string(c.Status),
 		Type:           c.Type,
-		RequestedBy:    c.RequestedBy,
+		RequestedBySub: c.RequestedBySub,
 		Status:         string(c.Status),
 		StatusDetail:   c.StatusDetail,
-		ResultReplayID: c.ResultReplayID,
 		ErrorMessage:   c.ErrorMessage,
 		CreatedAt:      c.CreatedAt.UTC(),
 		UpdatedAt:      c.UpdatedAt.UTC(),
-		ExpiresAt:      c.ExpiresAt.UTC(),
+		ExpiresAt:      exp,
 	}
 }
 
 func fromFSCommand(d fsCommandDoc) Command {
+	var exp time.Time
+	if !d.ExpiresAt.IsZero() {
+		exp = d.ExpiresAt.UTC()
+	}
 	return Command{
 		ID:             d.ID,
 		ArcadeSlug:     d.ArcadeSlug,
 		CabID:          d.CabID,
 		Type:           d.Type,
-		RequestedBy:    d.RequestedBy,
+		RequestedBySub: d.RequestedBySub,
 		Status:         CommandStatus(d.Status),
 		StatusDetail:   d.StatusDetail,
-		ResultReplayID: d.ResultReplayID,
 		ErrorMessage:   d.ErrorMessage,
 		CreatedAt:      d.CreatedAt.UTC(),
 		UpdatedAt:      d.UpdatedAt.UTC(),
-		ExpiresAt:      d.ExpiresAt.UTC(),
+		ExpiresAt:      exp,
 	}
 }

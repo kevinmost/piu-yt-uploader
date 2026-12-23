@@ -64,10 +64,8 @@ Project: ${PROJECT_ID}
      - Application privacy policy link: ${BASE_URL}/privacy
      - Application terms of service:    ${BASE_URL}/terms
 
-   Data Access scopes (add ONLY these four):
+   Data Access scopes (add ONLY these two — do NOT add email or profile; zero Google PII is requested):
      - openid
-     - email
-     - profile
      - https://www.googleapis.com/auth/youtube.upload
 
 2. Publish App on the Audience screen:

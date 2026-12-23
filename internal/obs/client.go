@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,22 +26,24 @@ const (
 	opRequest         = 6
 	opRequestResponse = 7
 
-	// EventSubscriptionOutputs (1 << 6) covers ReplayBufferStateChanged and ReplayBufferSaved.
+	// EventSubscriptionOutputs (1 << 6) covers RecordStateChanged and RecordFileChanged.
 	eventSubscriptionOutputs = 1 << 6
 )
 
-// Status describes the live read-only state of OBS and its Replay Buffer.
+// Status describes the live state of OBS and its continuous recording output.
 type Status struct {
-	Connected          bool   `json:"connected"`
-	ReplayBufferActive bool   `json:"replay_buffer_active"`
-	OBSVersion         string `json:"obs_version,omitempty"`
-	RecordDirectory    string `json:"-"`
-	Error              string `json:"error,omitempty"`
+	Connected         bool   `json:"connected"`
+	RecordingActive   bool   `json:"recording_active"`
+	OBSVersion        string `json:"obs_version,omitempty"`
+	RecordDirectory   string `json:"-"`
+	CurrentRecordPath string `json:"-"`
+	Error             string `json:"error,omitempty"`
 }
 
 // Client maintains a persistent OBS WebSocket v5 connection.
-// It auto-detects OBS's recording directory, listens for physical-button ReplayBufferSaved events,
-// and supports serialized SaveReplayBuffer calls when triggered by authorized server commands.
+// It auto-detects OBS's recording directory, tracks active recording files across
+// SplitRecordFile / RecordFileChanged rollovers, optionally auto-starts recording on connect,
+// and notifies listeners when a recording chunk closes.
 type Client struct {
 	url      string
 	password string
@@ -48,19 +51,20 @@ type Client struct {
 
 	saveMu sync.Mutex
 
-	mu            sync.RWMutex
-	conn          *websocket.Conn
-	writeMu       sync.Mutex
-	status        Status
-	pendingReqs   map[string]chan requestResponseData
-	saveWaiter    chan string
-	onStatus      func(Status)
-	onRecordDir   func(string)
-	onReplaySaved func(string)
-	reqSeq        atomic.Uint64
+	mu                 sync.RWMutex
+	conn               *websocket.Conn
+	writeMu            sync.Mutex
+	status             Status
+	autoStartRecording bool
+	pendingReqs        map[string]chan requestResponseData
+	splitWaiter        chan string
+	onStatus           func(Status)
+	onRecordDir        func(string)
+	onChunkClosed      func(string)
+	reqSeq             atomic.Uint64
 }
 
-// NewClient constructs a read-only OBS WebSocket v5 client. Call Run(ctx) in a goroutine to connect.
+// NewClient constructs an OBS WebSocket v5 client. Call Run(ctx) in a goroutine to connect.
 func NewClient(wsURL, password string, logger *slog.Logger) *Client {
 	if logger == nil {
 		logger = slog.Default()
@@ -73,7 +77,14 @@ func NewClient(wsURL, password string, logger *slog.Logger) *Client {
 	}
 }
 
-// OnStatusChange registers a callback invoked whenever the OBS connection or Replay Buffer status changes.
+// SetAutoStartRecording configures whether the client starts recording on connect if idle.
+func (c *Client) SetAutoStartRecording(enabled bool) {
+	c.mu.Lock()
+	c.autoStartRecording = enabled
+	c.mu.Unlock()
+}
+
+// OnStatusChange registers a callback invoked whenever the OBS connection or recording status changes.
 func (c *Client) OnStatusChange(fn func(Status)) {
 	c.mu.Lock()
 	c.onStatus = fn
@@ -87,10 +98,11 @@ func (c *Client) OnRecordDirectory(fn func(string)) {
 	c.mu.Unlock()
 }
 
-// OnReplaySaved registers a callback invoked whenever the physical cab button saves a new replay file.
-func (c *Client) OnReplaySaved(fn func(string)) {
+// OnRecordChunkClosed registers a callback invoked when a recording chunk closes
+// due to a RecordFileChanged rollover or recording stop.
+func (c *Client) OnRecordChunkClosed(fn func(string)) {
 	c.mu.Lock()
-	c.onReplaySaved = fn
+	c.onChunkClosed = fn
 	c.mu.Unlock()
 }
 
@@ -139,7 +151,8 @@ func (c *Client) Run(ctx context.Context) {
 		}
 		c.updateStatus(func(s *Status) {
 			s.Connected = false
-			s.ReplayBufferActive = false
+			s.RecordingActive = false
+			s.CurrentRecordPath = ""
 			s.Error = errMsg
 		})
 
@@ -276,7 +289,7 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 		s.Error = ""
 	})
 
-	// Query initial Replay Buffer status and recording directory asynchronously.
+	// Query initial recording status and recording directory asynchronously.
 	go c.syncInitialState(ctx)
 
 	// Main read loop.
@@ -312,29 +325,40 @@ func (c *Client) syncInitialState(ctx context.Context) {
 	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	// 1. Replay buffer status
-	if resp, err := c.sendRequest(reqCtx, "GetReplayBufferStatus", nil); err != nil {
-		c.logger.Warn("GetReplayBufferStatus failed", "err", err)
+	gotStatus := false
+	outputActive := false
+
+	// 1. Recording status.
+	if resp, err := c.sendRequest(reqCtx, "GetRecordStatus", nil); err != nil {
+		c.logger.Warn("GetRecordStatus failed", "err", err)
 	} else if !resp.RequestStatus.Result {
 		c.updateStatus(func(s *Status) {
-			s.ReplayBufferActive = false
+			s.RecordingActive = false
+			s.CurrentRecordPath = ""
 			if resp.RequestStatus.Comment != "" {
 				s.Error = resp.RequestStatus.Comment
 			}
 		})
 	} else {
 		var payload struct {
-			OutputActive bool `json:"outputActive"`
+			OutputActive bool   `json:"outputActive"`
+			OutputPath   string `json:"outputPath"`
 		}
 		if err := json.Unmarshal(resp.ResponseData, &payload); err == nil {
+			gotStatus = true
+			outputActive = payload.OutputActive
 			c.updateStatus(func(s *Status) {
-				s.ReplayBufferActive = payload.OutputActive
+				s.RecordingActive = payload.OutputActive
+				s.CurrentRecordPath = payload.OutputPath
 				s.Error = ""
 			})
+			if payload.OutputPath != "" {
+				c.setRecordDirectory(parentDir(payload.OutputPath))
+			}
 		}
 	}
 
-	// 2. Recording / replay output directory
+	// 2. Recording output directory.
 	if resp, err := c.sendRequest(reqCtx, "GetRecordDirectory", nil); err != nil {
 		c.logger.Warn("GetRecordDirectory failed", "err", err)
 	} else if resp.RequestStatus.Result {
@@ -343,6 +367,20 @@ func (c *Client) syncInitialState(ctx context.Context) {
 		}
 		if err := json.Unmarshal(resp.ResponseData, &payload); err == nil && payload.RecordDirectory != "" {
 			c.setRecordDirectory(payload.RecordDirectory)
+		}
+	}
+
+	// 3. Auto-start recording when configured and idle.
+	c.mu.RLock()
+	autoStart := c.autoStartRecording
+	c.mu.RUnlock()
+	if gotStatus && autoStart && !outputActive {
+		c.logger.Info("OBS recording is not active; auto-starting recording")
+		if err := c.StartRecord(reqCtx); err != nil {
+			c.logger.Warn("Auto-start OBS recording failed", "err", err)
+			c.updateStatus(func(s *Status) {
+				s.Error = err.Error()
+			})
 		}
 	}
 }
@@ -367,50 +405,112 @@ func (c *Client) setRecordDirectory(dir string) {
 
 func (c *Client) handleEvent(ev eventData) {
 	switch ev.EventType {
-	case "ReplayBufferStateChanged":
+	case "RecordStateChanged":
 		var payload struct {
 			OutputActive bool   `json:"outputActive"`
 			OutputState  string `json:"outputState"`
+			OutputPath   string `json:"outputPath"`
 		}
-		if err := json.Unmarshal(ev.EventData, &payload); err == nil {
-			c.logger.Info("OBS ReplayBufferStateChanged", "active", payload.OutputActive, "state", payload.OutputState)
-			c.updateStatus(func(s *Status) {
-				s.ReplayBufferActive = payload.OutputActive
-			})
+		if err := json.Unmarshal(ev.EventData, &payload); err != nil {
+			return
 		}
-	case "ReplayBufferSaved":
-		var payload struct {
-			SavedReplayPath string `json:"savedReplayPath"`
+		c.logger.Info("OBS RecordStateChanged", "active", payload.OutputActive, "state", payload.OutputState, "path", payload.OutputPath)
+		if payload.OutputPath != "" {
+			c.setRecordDirectory(parentDir(payload.OutputPath))
 		}
-		if err := json.Unmarshal(ev.EventData, &payload); err == nil && payload.SavedReplayPath != "" {
-			c.logger.Info("OBS ReplayBufferSaved detected", "path", payload.SavedReplayPath)
-			if dir := filepath.Dir(payload.SavedReplayPath); dir != "" && dir != "." {
-				c.setRecordDirectory(dir)
-			}
-			c.mu.Lock()
-			waiter := c.saveWaiter
-			if waiter != nil {
-				c.saveWaiter = nil
-			}
-			cb := c.onReplaySaved
-			c.mu.Unlock()
 
-			if waiter != nil {
-				select {
-				case waiter <- payload.SavedReplayPath:
-				default:
-				}
+		var (
+			closedPath string
+			statusCB   func(Status)
+			closedCB   func(string)
+			prevStatus Status
+			currStatus Status
+		)
+		isStopping := payload.OutputState == "OBS_WEBSOCKET_OUTPUT_STOPPING"
+
+		c.mu.Lock()
+		prevStatus = c.status
+		prevPath := c.status.CurrentRecordPath
+		c.status.RecordingActive = payload.OutputActive
+		if payload.OutputActive {
+			c.status.Error = ""
+			if payload.OutputPath != "" {
+				c.status.CurrentRecordPath = payload.OutputPath
 			}
-			if cb != nil {
-				cb(payload.SavedReplayPath)
+		} else if !isStopping {
+			closedPath = payload.OutputPath
+			if closedPath == "" {
+				closedPath = prevPath
 			}
+			c.status.CurrentRecordPath = ""
+			closedCB = c.onChunkClosed
+		}
+		currStatus = c.status
+		statusCB = c.onStatus
+		c.mu.Unlock()
+
+		if prevStatus != currStatus && statusCB != nil {
+			statusCB(currStatus)
+		}
+		if closedPath != "" && closedCB != nil {
+			closedCB(closedPath)
+		}
+
+	case "RecordFileChanged":
+		var payload struct {
+			NewOutputPath string `json:"newOutputPath"`
+		}
+		if err := json.Unmarshal(ev.EventData, &payload); err != nil || payload.NewOutputPath == "" {
+			return
+		}
+		c.logger.Info("OBS RecordFileChanged", "new_path", payload.NewOutputPath)
+		c.setRecordDirectory(parentDir(payload.NewOutputPath))
+
+		c.mu.Lock()
+		prevStatus := c.status
+		prevPath := c.status.CurrentRecordPath
+		c.status.CurrentRecordPath = payload.NewOutputPath
+		c.status.RecordingActive = true
+		c.status.Error = ""
+		currStatus := c.status
+		statusCB := c.onStatus
+		waiter := c.splitWaiter
+		if waiter != nil {
+			c.splitWaiter = nil
+		}
+		closedCB := c.onChunkClosed
+		c.mu.Unlock()
+
+		if prevStatus != currStatus && statusCB != nil {
+			statusCB(currStatus)
+		}
+		if waiter != nil {
+			select {
+			case waiter <- prevPath:
+			default:
+			}
+		}
+		if prevPath != "" && closedCB != nil {
+			closedCB(prevPath)
 		}
 	}
 }
 
-// SaveReplayBuffer triggers OBS to save the active replay buffer to disk and returns the saved file path.
-// Only called when an authorized user in cab.trigger_emails requests a remote save.
-func (c *Client) SaveReplayBuffer(ctx context.Context) (string, error) {
+// StartRecord sends an OBS StartRecord request and verifies the request status.
+func (c *Client) StartRecord(ctx context.Context) error {
+	resp, err := c.sendRequest(ctx, "StartRecord", nil)
+	if err != nil {
+		return fmt.Errorf("send StartRecord: %w", err)
+	}
+	if !resp.RequestStatus.Result {
+		return fmt.Errorf("OBS StartRecord failed (code %d): %s", resp.RequestStatus.Code, resp.RequestStatus.Comment)
+	}
+	return nil
+}
+
+// SplitRecordFile requests OBS to finalize the current recording chunk and start a new file.
+// It waits up to 15 seconds for RecordFileChanged and returns the previous chunk path.
+func (c *Client) SplitRecordFile(ctx context.Context) (string, error) {
 	c.saveMu.Lock()
 	defer c.saveMu.Unlock()
 
@@ -418,38 +518,38 @@ func (c *Client) SaveReplayBuffer(ctx context.Context) (string, error) {
 	if !st.Connected {
 		return "", errors.New("OBS is not connected")
 	}
-	if !st.ReplayBufferActive {
-		return "", errors.New("OBS Replay Buffer is not running")
+	if !st.RecordingActive {
+		return "", errors.New("OBS recording is not active")
 	}
 
-	waitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	waitCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
 	waiter := make(chan string, 1)
 	c.mu.Lock()
-	c.saveWaiter = waiter
+	c.splitWaiter = waiter
 	c.mu.Unlock()
 	defer func() {
 		c.mu.Lock()
-		if c.saveWaiter == waiter {
-			c.saveWaiter = nil
+		if c.splitWaiter == waiter {
+			c.splitWaiter = nil
 		}
 		c.mu.Unlock()
 	}()
 
-	resp, err := c.sendRequest(waitCtx, "SaveReplayBuffer", nil)
+	resp, err := c.sendRequest(waitCtx, "SplitRecordFile", nil)
 	if err != nil {
-		return "", fmt.Errorf("send SaveReplayBuffer: %w", err)
+		return "", fmt.Errorf("send SplitRecordFile: %w", err)
 	}
 	if !resp.RequestStatus.Result {
-		return "", fmt.Errorf("OBS SaveReplayBuffer failed (code %d): %s", resp.RequestStatus.Code, resp.RequestStatus.Comment)
+		return "", fmt.Errorf("OBS SplitRecordFile failed (code %d): %s", resp.RequestStatus.Code, resp.RequestStatus.Comment)
 	}
 
 	select {
-	case path := <-waiter:
-		return path, nil
+	case closedPath := <-waiter:
+		return closedPath, nil
 	case <-waitCtx.Done():
-		return "", fmt.Errorf("timed out waiting for OBS ReplayBufferSaved: %w", waitCtx.Err())
+		return "", fmt.Errorf("timed out waiting for OBS RecordFileChanged: %w", waitCtx.Err())
 	}
 }
 
@@ -496,6 +596,23 @@ func (c *Client) sendRequest(ctx context.Context, reqType string, data map[strin
 		}
 		return resp, nil
 	}
+}
+
+// parentDir extracts the directory component of either POSIX or Windows paths.
+func parentDir(p string) string {
+	if p == "" {
+		return ""
+	}
+	if d := filepath.Dir(p); d != "" && d != "." {
+		return d
+	}
+	if idx := strings.LastIndex(p, `\`); idx > 0 {
+		if idx == 2 && p[1] == ':' {
+			return p[:3]
+		}
+		return p[:idx]
+	}
+	return ""
 }
 
 // computeOBSAuth computes the OBS WebSocket v5 auth string:

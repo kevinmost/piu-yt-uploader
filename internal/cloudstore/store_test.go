@@ -2,9 +2,12 @@ package cloudstore
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,46 +32,139 @@ func openTestSQLite(t *testing.T) *SQLiteStore {
 	return st
 }
 
-func TestSQLitePlatformConfig(t *testing.T) {
-	ctx := context.Background()
-	st := openTestSQLite(t)
-
-	cfg, err := st.GetPlatformConfig(ctx)
-	if err != nil {
-		t.Fatalf("GetPlatformConfig empty: %v", err)
+func TestNormalizeIDs(t *testing.T) {
+	got := NormalizeIDs([]string{" sub-A ", "sub-a", "sub-A", "", "   ", "sub-B"})
+	want := []string{"sub-A", "sub-a", "sub-B"}
+	if len(got) != len(want) {
+		t.Fatalf("NormalizeIDs = %v, want %v", got, want)
 	}
-	if len(cfg.ApprovedCreators) != 0 {
-		t.Fatalf("ApprovedCreators = %v, want empty", cfg.ApprovedCreators)
-	}
-
-	if err := st.SetApprovedCreators(ctx, []string{"  Alice@Example.com ", "bob@example.com", "alice@example.com", ""}); err != nil {
-		t.Fatalf("SetApprovedCreators: %v", err)
-	}
-	cfg, err = st.GetPlatformConfig(ctx)
-	if err != nil {
-		t.Fatalf("GetPlatformConfig: %v", err)
-	}
-	if len(cfg.ApprovedCreators) != 2 || cfg.ApprovedCreators[0] != "alice@example.com" || cfg.ApprovedCreators[1] != "bob@example.com" {
-		t.Fatalf("ApprovedCreators = %v, want [alice@example.com bob@example.com]", cfg.ApprovedCreators)
-	}
-	if cfg.UpdatedAt.IsZero() {
-		t.Fatal("UpdatedAt is zero")
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("NormalizeIDs[%d] = %q, want %q", i, got[i], want[i])
+		}
 	}
 }
 
-func TestSQLiteArcadesAndSecretEncryption(t *testing.T) {
+func TestSQLiteInviteCodes(t *testing.T) {
+	ctx := context.Background()
+	st := openTestSQLite(t)
+
+	now := time.Now().UTC()
+	invCreate := InviteCode{
+		Code:         "  ab12-cd34  ",
+		Kind:         InviteArcadeCreate,
+		Label:        "First Operator",
+		CreatedBySub: "super-1",
+		CreatedAt:    now,
+		ExpiresAt:    now.Add(time.Hour),
+	}
+	if err := st.CreateInviteCode(ctx, invCreate); err != nil {
+		t.Fatalf("CreateInviteCode: %v", err)
+	}
+	if err := st.CreateInviteCode(ctx, InviteCode{Code: "AB12-CD34", Kind: InviteArcadeCreate}); !errors.Is(err, ErrAlreadyExists) {
+		t.Fatalf("duplicate CreateInviteCode = %v, want ErrAlreadyExists", err)
+	}
+
+	got, err := st.GetInviteCode(ctx, "ab12-cd34")
+	if err != nil {
+		t.Fatalf("GetInviteCode: %v", err)
+	}
+	if got.Code != "AB12-CD34" || got.Kind != InviteArcadeCreate {
+		t.Fatalf("unexpected invite code: %+v", got)
+	}
+
+	// Wrong kind rejected.
+	if _, err := st.RedeemInviteCode(ctx, "ab12-cd34", "sub-1", InviteArcadeCoAdmin, "my-arcade"); !errors.Is(err, ErrInviteInvalid) {
+		t.Fatalf("wrong kind redeem = %v, want ErrInviteInvalid", err)
+	}
+
+	// Concurrent redemption: strictly one succeeds.
+	var wins, fails atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		sub := "sub-" + string(rune('a'+i))
+		go func() {
+			defer wg.Done()
+			if _, err := st.RedeemInviteCode(ctx, "ab12-cd34", sub, InviteArcadeCreate, ""); err == nil {
+				wins.Add(1)
+			} else if errors.Is(err, ErrInviteInvalid) {
+				fails.Add(1)
+			} else {
+				t.Errorf("unexpected redeem error: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if wins.Load() != 1 || fails.Load() != 5 {
+		t.Fatalf("concurrent redeem wins=%d fails=%d, want 1 and 5", wins.Load(), fails.Load())
+	}
+
+	// Double redeem rejected.
+	if _, err := st.RedeemInviteCode(ctx, "AB12-CD34", "sub-late", InviteArcadeCreate, ""); !errors.Is(err, ErrInviteInvalid) {
+		t.Fatalf("double redeem = %v, want ErrInviteInvalid", err)
+	}
+
+	// Co-admin invite scoped to arcade slug.
+	if err := st.CreateInviteCode(ctx, InviteCode{
+		Code:       "COAD-1111",
+		Kind:       InviteArcadeCoAdmin,
+		ArcadeSlug: "Round1",
+		CreatedAt:  now.Add(time.Second),
+		ExpiresAt:  now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("CreateInviteCode coadmin: %v", err)
+	}
+	if _, err := st.RedeemInviteCode(ctx, "coad-1111", "sub-co", InviteArcadeCoAdmin, "other-arcade"); !errors.Is(err, ErrInviteInvalid) {
+		t.Fatalf("wrong slug redeem = %v, want ErrInviteInvalid", err)
+	}
+	redeemed, err := st.RedeemInviteCode(ctx, "coad-1111", "sub-co", InviteArcadeCoAdmin, "round1")
+	if err != nil || redeemed.RedeemedBySub != "sub-co" || redeemed.RedeemedAt.IsZero() {
+		t.Fatalf("valid coadmin redeem = (%+v, %v)", redeemed, err)
+	}
+
+	// Expired invite rejected.
+	if err := st.CreateInviteCode(ctx, InviteCode{
+		Code:      "EXPD-0000",
+		Kind:      InviteArcadeCreate,
+		CreatedAt: now.Add(-2 * time.Hour),
+		ExpiresAt: now.Add(-time.Minute),
+	}); err != nil {
+		t.Fatalf("CreateInviteCode expired: %v", err)
+	}
+	if _, err := st.RedeemInviteCode(ctx, "EXPD-0000", "sub-x", InviteArcadeCreate, ""); !errors.Is(err, ErrInviteInvalid) {
+		t.Fatalf("expired redeem = %v, want ErrInviteInvalid", err)
+	}
+
+	// Listing filters by kind and arcade slug.
+	allCreate, err := st.ListInviteCodes(ctx, InviteArcadeCreate, "")
+	if err != nil || len(allCreate) != 2 {
+		t.Fatalf("ListInviteCodes(create) = (%d, %v), want 2", len(allCreate), err)
+	}
+	coList, err := st.ListInviteCodes(ctx, InviteArcadeCoAdmin, "ROUND1")
+	if err != nil || len(coList) != 1 || coList[0].Code != "COAD-1111" {
+		t.Fatalf("ListInviteCodes(coadmin, ROUND1) = (%+v, %v)", coList, err)
+	}
+
+	if err := st.DeleteInviteCode(ctx, "expd-0000"); err != nil {
+		t.Fatalf("DeleteInviteCode: %v", err)
+	}
+	if err := st.DeleteInviteCode(ctx, "expd-0000"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("DeleteInviteCode missing = %v, want ErrNotFound", err)
+	}
+}
+
+func TestSQLiteArcadesUsersAndSessions(t *testing.T) {
 	ctx := context.Background()
 	st := openTestSQLite(t)
 
 	a := Arcade{
-		Slug:              "Round1-Burbank",
-		Name:              "Round1 Burbank",
-		OwnerEmails:       []string{"Owner@Example.com", "owner@example.com"},
-		AdminEmails:       []string{"Staff@Example.com"},
-		Timezone:          "America/Los_Angeles",
-		TitlePrefix:       "R1B",
-		OAuthClientID:     "client-123.apps.googleusercontent.com",
-		OAuthClientSecret: "super-secret-value",
+		Slug:        "Round1-Burbank",
+		Name:        "Round1 Burbank",
+		OwnerSub:    "owner-sub",
+		AdminSubs:   []string{"staff-sub", "staff-sub", "  "},
+		Timezone:    "America/Los_Angeles",
+		TitlePrefix: "R1B",
 	}
 	if err := st.CreateArcade(ctx, a); err != nil {
 		t.Fatalf("CreateArcade: %v", err)
@@ -80,67 +176,34 @@ func TestSQLiteArcadesAndSecretEncryption(t *testing.T) {
 		t.Fatal("CreateArcade with reserved slug succeeded, want error")
 	}
 
-	// Verify OAuth client secret is encrypted at rest in SQLite.
-	var storedEnc string
-	if err := st.db.QueryRowContext(ctx, `SELECT oauth_client_secret_enc FROM arcades WHERE slug = ?`, "round1-burbank").Scan(&storedEnc); err != nil {
-		t.Fatalf("query raw secret: %v", err)
-	}
-	if storedEnc == "" || strings.Contains(storedEnc, "super-secret-value") {
-		t.Fatalf("oauth_client_secret_enc not encrypted properly: %q", storedEnc)
-	}
-
 	got, err := st.GetArcade(ctx, "round1-burbank")
 	if err != nil {
 		t.Fatalf("GetArcade: %v", err)
 	}
-	if got.OAuthClientSecret != "super-secret-value" {
-		t.Fatalf("decrypted secret = %q, want super-secret-value", got.OAuthClientSecret)
+	if !got.IsOwner("owner-sub", nil) || !got.IsOwner("super-sub", []string{"super-sub"}) || got.IsOwner("staff-sub", nil) {
+		t.Fatalf("IsOwner unexpected for %+v", got)
 	}
-	if !got.HasCustomOAuth() || got.OAuthScopeKey() != "round1-burbank" {
-		t.Fatalf("custom OAuth helpers unexpected: has=%v scope=%q", got.HasCustomOAuth(), got.OAuthScopeKey())
-	}
-	if !got.CanAdmin("owner@example.com", nil) || !got.CanAdmin("staff@example.com", nil) || !got.CanAdmin("super@example.com", []string{"super@example.com"}) {
+	if !got.CanAdmin("owner-sub", nil) || !got.CanAdmin("staff-sub", nil) || !got.CanAdmin("super-sub", []string{"super-sub"}) {
 		t.Fatal("CanAdmin failed for authorized user")
 	}
-	if got.CanAdmin("nobody@example.com", nil) {
-		t.Fatal("CanAdmin allowed unauthorized user")
-	}
-	admins := got.EffectiveAdmins()
-	if len(admins) != 2 {
-		t.Fatalf("EffectiveAdmins = %v, want 2 entries", admins)
+	if got.CanAdmin("nobody", nil) || got.CanAdmin("OWNER-SUB", nil) {
+		t.Fatal("CanAdmin must be case-sensitive and deny unauthorized users")
 	}
 
-	// Upsert with empty secret must clear oauth_client_secret_enc.
-	got.OAuthClientID = ""
-	got.OAuthClientSecret = ""
 	got.Name = "Round1 Burbank Updated"
 	if err := st.UpsertArcade(ctx, got); err != nil {
-		t.Fatalf("UpsertArcade clear secret: %v", err)
+		t.Fatalf("UpsertArcade: %v", err)
 	}
-	after, err := st.GetArcade(ctx, "round1-burbank")
-	if err != nil {
-		t.Fatalf("GetArcade after upsert: %v", err)
-	}
-	if after.OAuthClientSecret != "" || after.HasCustomOAuth() || after.OAuthScopeKey() != "shared" {
-		t.Fatalf("expected cleared OAuth secret and shared scope, got %+v", after)
-	}
-	if err := st.db.QueryRowContext(ctx, `SELECT oauth_client_secret_enc FROM arcades WHERE slug = ?`, "round1-burbank").Scan(&storedEnc); err != nil {
-		t.Fatalf("query cleared secret: %v", err)
-	}
-	if storedEnc != "" {
-		t.Fatalf("expected empty oauth_client_secret_enc, got %q", storedEnc)
-	}
-
-	if err := st.CreateArcade(ctx, Arcade{Slug: "dave-busters", Name: "Dave & Buster's", OwnerEmails: []string{"other@example.com"}}); err != nil {
+	if err := st.CreateArcade(ctx, Arcade{Slug: "dave-busters", Name: "Dave & Buster's", OwnerSub: "other-sub"}); err != nil {
 		t.Fatalf("CreateArcade second: %v", err)
 	}
-	all, err := st.ListArcades(ctx)
-	if err != nil || len(all) != 2 {
-		t.Fatalf("ListArcades = (%d, %v), want (2, nil)", len(all), err)
-	}
-	byAdmin, err := st.ListArcadesByAdmin(ctx, "STAFF@example.com")
+	byAdmin, err := st.ListArcadesByAdminSub(ctx, "staff-sub")
 	if err != nil || len(byAdmin) != 1 || byAdmin[0].Slug != "round1-burbank" {
-		t.Fatalf("ListArcadesByAdmin = (%+v, %v), want [round1-burbank]", byAdmin, err)
+		t.Fatalf("ListArcadesByAdminSub = (%+v, %v)", byAdmin, err)
+	}
+	byOwner, err := st.ListArcadesByAdminSub(ctx, "owner-sub")
+	if err != nil || len(byOwner) != 1 || byOwner[0].Slug != "round1-burbank" {
+		t.Fatalf("ListArcadesByAdminSub owner = (%+v, %v)", byOwner, err)
 	}
 
 	if err := st.DeleteArcade(ctx, "dave-busters"); err != nil {
@@ -149,86 +212,64 @@ func TestSQLiteArcadesAndSecretEncryption(t *testing.T) {
 	if err := st.DeleteArcade(ctx, "dave-busters"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("DeleteArcade missing = %v, want ErrNotFound", err)
 	}
-}
 
-func TestSQLiteUserOAuthTokensScoped(t *testing.T) {
-	ctx := context.Background()
-	st := openTestSQLite(t)
-
-	exp1 := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
-	if err := st.UpsertUserOAuthToken(ctx, UserOAuthToken{
+	// Users (encrypted tokens, zero PII) & sessions
+	exp := time.Now().UTC().Add(time.Hour)
+	if err := st.UpsertUser(ctx, User{
 		GoogleSub:    "sub-1",
-		ScopeKey:     "shared",
-		RefreshToken: "refresh-shared",
-		AccessToken:  "access-shared",
-		TokenExpiry:  exp1,
+		RefreshToken: "refresh-secret",
+		AccessToken:  "access-secret",
+		TokenExpiry:  exp,
 	}); err != nil {
-		t.Fatalf("Upsert shared token: %v", err)
+		t.Fatalf("UpsertUser: %v", err)
 	}
-	if err := st.UpsertUserOAuthToken(ctx, UserOAuthToken{
-		GoogleSub:    "sub-1",
-		ScopeKey:     "custom-arcade",
-		RefreshToken: "refresh-custom",
-		AccessToken:  "access-custom",
-		TokenExpiry:  exp1,
-	}); err != nil {
-		t.Fatalf("Upsert custom token: %v", err)
-	}
-
-	// Verify encryption at rest.
 	var rawRefresh, rawAccess string
-	if err := st.db.QueryRowContext(ctx, `SELECT refresh_token_enc, access_token_enc FROM user_oauth_tokens WHERE google_sub='sub-1' AND scope_key='shared'`).Scan(&rawRefresh, &rawAccess); err != nil {
+	if err := st.db.QueryRowContext(ctx, `SELECT refresh_token_enc, access_token_enc FROM users WHERE google_sub='sub-1'`).Scan(&rawRefresh, &rawAccess); err != nil {
 		t.Fatalf("query raw tokens: %v", err)
 	}
-	if strings.Contains(rawRefresh, "refresh-shared") || strings.Contains(rawAccess, "access-shared") {
-		t.Fatalf("tokens stored in plaintext: %q / %q", rawRefresh, rawAccess)
+	if strings.Contains(rawRefresh, "refresh-secret") || strings.Contains(rawAccess, "access-secret") {
+		t.Fatalf("tokens stored in plaintext")
 	}
 
-	// Updating with empty RefreshToken preserves the existing RefreshToken.
-	exp2 := exp1.Add(time.Hour)
-	if err := st.UpsertUserOAuthToken(ctx, UserOAuthToken{
-		GoogleSub:   "sub-1",
-		ScopeKey:    "shared",
-		AccessToken: "access-shared-v2",
-		TokenExpiry: exp2,
-	}); err != nil {
-		t.Fatalf("Upsert refresh-preserve: %v", err)
+	// UpsertUser with empty RefreshToken preserves existing RefreshToken.
+	if err := st.UpsertUser(ctx, User{GoogleSub: "sub-1", AccessToken: "access-2", TokenExpiry: exp}); err != nil {
+		t.Fatalf("UpsertUser preserve refresh: %v", err)
+	}
+	u, err := st.GetUser(ctx, "sub-1")
+	if err != nil || u.RefreshToken != "refresh-secret" || u.AccessToken != "access-2" {
+		t.Fatalf("GetUser unexpected: %+v, err=%v", u, err)
 	}
 
-	sharedTok, err := st.GetUserOAuthToken(ctx, "sub-1", "shared")
+	tok, err := st.CreateSession(ctx, "sub-1", time.Hour)
 	if err != nil {
-		t.Fatalf("GetUserOAuthToken shared: %v", err)
+		t.Fatalf("CreateSession: %v", err)
 	}
-	if sharedTok.RefreshToken != "refresh-shared" || sharedTok.AccessToken != "access-shared-v2" || !sharedTok.TokenExpiry.Equal(exp2) {
-		t.Fatalf("unexpected shared token: %+v", sharedTok)
+	su, err := st.GetUserBySession(ctx, tok, time.Hour)
+	if err != nil || su.GoogleSub != "sub-1" {
+		t.Fatalf("GetUserBySession = (%+v, %v)", su, err)
 	}
-
-	// Clearing shared token must not affect custom-arcade scope.
-	if err := st.ClearUserOAuthToken(ctx, "sub-1", "shared"); err != nil {
-		t.Fatalf("ClearUserOAuthToken shared: %v", err)
+	if err := st.DeleteSession(ctx, tok); err != nil {
+		t.Fatalf("DeleteSession: %v", err)
 	}
-	sharedCleared, err := st.GetUserOAuthToken(ctx, "sub-1", "shared")
-	if err != nil {
-		t.Fatalf("GetUserOAuthToken cleared: %v", err)
-	}
-	if sharedCleared.RefreshToken != "" || sharedCleared.AccessToken != "" || !sharedCleared.TokenExpiry.IsZero() {
-		t.Fatalf("expected cleared shared token, got %+v", sharedCleared)
+	if _, err := st.GetUserBySession(ctx, tok, time.Hour); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetUserBySession after delete = %v, want ErrNotFound", err)
 	}
 
-	customTok, err := st.GetUserOAuthToken(ctx, "sub-1", "custom-arcade")
-	if err != nil {
-		t.Fatalf("GetUserOAuthToken custom: %v", err)
-	}
-	if customTok.RefreshToken != "refresh-custom" || customTok.AccessToken != "access-custom" {
-		t.Fatalf("custom scope token was affected by clearing shared: %+v", customTok)
+	// Confirm legacy tables do not exist in fresh schema.
+	for _, legacy := range []string{"platform_config", "user_oauth_tokens", "replays"} {
+		var name string
+		err := st.db.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name=?`, legacy).Scan(&name)
+		if err == nil {
+			t.Fatalf("legacy table %q unexpectedly exists", legacy)
+		}
 	}
 }
 
-func TestSQLiteCabsAndJobsByArcade(t *testing.T) {
+func TestSQLiteCabsMembersAndTimeline(t *testing.T) {
 	ctx := context.Background()
 	st := openTestSQLite(t)
 
-	c1 := Cab{ID: "cab-1", ArcadeSlug: "arcade-a", Name: "Cab A1", DaemonTokenHash: "hash-1"}
+	c1 := Cab{ID: "cab-1", ArcadeSlug: "arcade-a", Name: "Cab A1", DaemonTokenHash: "hash-1", JoinPINHash: "pinhash-1"}
 	c2 := Cab{ID: "cab-2", ArcadeSlug: "arcade-b", Name: "Cab B1", DaemonTokenHash: "hash-2"}
 	if err := st.UpsertCab(ctx, c1); err != nil {
 		t.Fatalf("UpsertCab c1: %v", err)
@@ -237,63 +278,223 @@ func TestSQLiteCabsAndJobsByArcade(t *testing.T) {
 		t.Fatalf("UpsertCab c2: %v", err)
 	}
 
-	cabsA, err := st.ListCabsByArcade(ctx, "arcade-a")
-	if err != nil || len(cabsA) != 1 || cabsA[0].ID != "cab-1" || cabsA[0].ArcadeSlug != "arcade-a" {
-		t.Fatalf("ListCabsByArcade(arcade-a) = (%+v, %v)", cabsA, err)
+	got1, err := st.GetCabByTokenHash(ctx, "hash-1")
+	if err != nil || !got1.HasJoinPIN() {
+		t.Fatalf("GetCabByTokenHash = (%+v, %v), want HasJoinPIN=true", got1, err)
+	}
+	got2, err := st.GetCab(ctx, "cab-2")
+	if err != nil || got2.HasJoinPIN() {
+		t.Fatalf("GetCab cab-2 = (%+v, %v), want HasJoinPIN=false", got2, err)
 	}
 
-	base := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	now := time.Now().UTC()
+	hb := CabHeartbeat{
+		OBSConnected:      true,
+		RecordingActive:   true,
+		SplitSupported:    true,
+		DVRRetentionHours: 6,
+		DVRChunkCount:     12,
+		DVRSpanSec:        3600.5,
+		OBSVersion:        "31.0.0",
+		DaemonVersion:     "0.6.0",
+		SeenAt:            now,
+	}
+	if err := st.UpdateCabHeartbeat(ctx, "cab-1", hb); err != nil {
+		t.Fatalf("UpdateCabHeartbeat: %v", err)
+	}
+	splitAt := now.Add(-10 * time.Second)
+	if err := st.TouchCabSplit(ctx, "cab-1", splitAt); err != nil {
+		t.Fatalf("TouchCabSplit: %v", err)
+	}
+	if err := st.TouchCabActivity(ctx, "cab-1", now.Add(time.Minute)); err != nil {
+		t.Fatalf("TouchCabActivity: %v", err)
+	}
+	got1, err = st.GetCab(ctx, "cab-1")
+	if err != nil {
+		t.Fatalf("GetCab after heartbeat: %v", err)
+	}
+	if !got1.Online(now) || !got1.OBSConnected || !got1.RecordingActive || !got1.SplitSupported ||
+		got1.DVRRetentionHours != 6 || got1.DVRChunkCount != 12 || got1.DVRSpanSec != 3600.5 ||
+		got1.OBSVersion != "31.0.0" || got1.DaemonVersion != "0.6.0" || !got1.LastSplitAt.Equal(splitAt) {
+		t.Fatalf("unexpected cab after heartbeat/split: %+v", got1)
+	}
+
+	// UpsertCab updates metadata without wiping live heartbeat fields.
+	got1.Name = "Cab A1 Renamed"
+	if err := st.UpsertCab(ctx, got1); err != nil {
+		t.Fatalf("UpsertCab rename: %v", err)
+	}
+	got1, err = st.GetCab(ctx, "cab-1")
+	if err != nil || got1.Name != "Cab A1 Renamed" || !got1.RecordingActive {
+		t.Fatalf("UpsertCab disturbed heartbeat: %+v, err=%v", got1, err)
+	}
+
+	// Cab members CRUD & arcade membership listing.
+	if err := st.UpsertCabMember(ctx, CabMember{
+		CabID: "cab-1", ArcadeSlug: "arcade-a", UserSub: "u1", DisplayName: "Kevin", Status: MemberPending, Role: RoleMember,
+	}); err != nil {
+		t.Fatalf("UpsertCabMember u1: %v", err)
+	}
+	if err := st.UpsertCabMember(ctx, CabMember{
+		CabID: "cab-1", ArcadeSlug: "arcade-a", UserSub: "u2", DisplayName: "Alex", Status: MemberApproved, Role: RoleAdmin,
+	}); err != nil {
+		t.Fatalf("UpsertCabMember u2: %v", err)
+	}
+	if err := st.UpsertCabMember(ctx, CabMember{
+		CabID: "cab-2", ArcadeSlug: "arcade-b", UserSub: "u1", DisplayName: "KevinB", Status: MemberApproved, Role: RoleMember,
+	}); err != nil {
+		t.Fatalf("UpsertCabMember u1 cab-2: %v", err)
+	}
+	m, err := st.GetCabMember(ctx, "cab-1", "u1")
+	if err != nil || m.Status != MemberPending || m.Role != RoleMember || m.DisplayName != "Kevin" {
+		t.Fatalf("GetCabMember u1 = (%+v, %v)", m, err)
+	}
+	m.Status = MemberApproved
+	m.Role = RoleAdmin
+	if err := st.UpsertCabMember(ctx, m); err != nil {
+		t.Fatalf("UpsertCabMember promote: %v", err)
+	}
+	members, err := st.ListCabMembers(ctx, "cab-1")
+	if err != nil || len(members) != 2 {
+		t.Fatalf("ListCabMembers = (%+v, %v)", members, err)
+	}
+	mineA, err := st.ListCabMembershipsByUserAndArcade(ctx, "u1", "arcade-a")
+	if err != nil || len(mineA) != 1 || mineA[0].CabID != "cab-1" || mineA[0].Role != RoleAdmin {
+		t.Fatalf("ListCabMembershipsByUserAndArcade = (%+v, %v)", mineA, err)
+	}
+
+	// Timeline upsert/get preserves SpriteBlobKey internally while hiding it from JSON.
+	tl := CabTimeline{
+		CabID:      "cab-1",
+		ArcadeSlug: "arcade-a",
+		Chunks: []DVRChunkMeta{{
+			ID:                "chunk-1",
+			Filename:          "2026-12-23.mkv",
+			StartTime:         now.Add(-5 * time.Minute),
+			EndTime:           now,
+			DurationSec:       300,
+			SizeBytes:         50_000_000,
+			SpriteBlobKey:     "arcade-a/cab-1/sprites/chunk-1.jpg",
+			SpriteCols:        10,
+			SpriteRows:        6,
+			SpriteTileW:       240,
+			SpriteTileH:       135,
+			SpriteIntervalSec: 5,
+			SpriteFrames:      60,
+		}},
+	}
+	if err := st.UpsertCabTimeline(ctx, tl); err != nil {
+		t.Fatalf("UpsertCabTimeline: %v", err)
+	}
+	gotTL, err := st.GetCabTimeline(ctx, "cab-1")
+	if err != nil || len(gotTL.Chunks) != 1 || gotTL.Chunks[0].SpriteBlobKey != "arcade-a/cab-1/sprites/chunk-1.jpg" {
+		t.Fatalf("GetCabTimeline = (%+v, %v)", gotTL, err)
+	}
+	rawJSON, _ := json.Marshal(gotTL)
+	if strings.Contains(string(rawJSON), "sprite_blob_key") || strings.Contains(string(rawJSON), "sprites/chunk-1.jpg") {
+		t.Fatalf("SpriteBlobKey leaked into JSON: %s", rawJSON)
+	}
+
+	// DeleteCabMember & DeleteCab cascade.
+	if err := st.DeleteCabMember(ctx, "cab-1", "u2"); err != nil {
+		t.Fatalf("DeleteCabMember: %v", err)
+	}
+	if err := st.DeleteCab(ctx, "cab-1"); err != nil {
+		t.Fatalf("DeleteCab: %v", err)
+	}
+	if _, err := st.GetCabTimeline(ctx, "cab-1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected cascaded timeline delete, got %v", err)
+	}
+	if _, err := st.GetCabMember(ctx, "cab-1", "u1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected cascaded member delete, got %v", err)
+	}
+}
+
+func TestSQLiteClipsJobsAndCommands(t *testing.T) {
+	ctx := context.Background()
+	st := openTestSQLite(t)
+
+	base := time.Now().UTC().Add(-time.Hour)
+	for _, c := range []Clip{
+		{ID: "clip-1", ArcadeSlug: "arcade-a", CabID: "cab-1", CabName: "Cab 1", UserSub: "u1", Title: "Clip 1", StartTime: base, EndTime: base.Add(2 * time.Minute), DurationSec: 120, Status: ClipStatusQueued, VideoBlobKey: "arcade-a/cab-1/clips/clip-1.mp4", CreatedAt: base, ExpiresAt: base.Add(24 * time.Hour)},
+		{ID: "clip-2", ArcadeSlug: "arcade-b", CabID: "cab-2", UserSub: "u1", Title: "Clip B", Status: ClipStatusReady, CreatedAt: base.Add(time.Minute)},
+		{ID: "clip-3", ArcadeSlug: "arcade-a", CabID: "cab-1", UserSub: "u1", Title: "Clip 3", Status: ClipStatusReady, CreatedAt: base.Add(2 * time.Minute)},
+	} {
+		if err := st.CreateClip(ctx, c); err != nil {
+			t.Fatalf("CreateClip %s: %v", c.ID, err)
+		}
+	}
+
+	pendingClips, err := st.ListPendingClipsByCab(ctx, "cab-1", 10)
+	if err != nil || len(pendingClips) != 1 || pendingClips[0].ID != "clip-1" {
+		t.Fatalf("ListPendingClipsByCab = (%+v, %v)", pendingClips, err)
+	}
+	clipsA, err := st.ListClipsByUserAndArcade(ctx, "u1", "arcade-a", 10)
+	if err != nil || len(clipsA) != 2 || clipsA[0].ID != "clip-3" || clipsA[1].ID != "clip-1" {
+		t.Fatalf("ListClipsByUserAndArcade = (%+v, %v)", clipsA, err)
+	}
+	c1 := pendingClips[0]
+	c1.Status = ClipStatusReady
+	c1.SizeBytes = 123456
+	c1.BytesUploaded = 123456
+	c1.StatusDetail = "Ready"
+	if err := st.UpdateClip(ctx, c1); err != nil {
+		t.Fatalf("UpdateClip: %v", err)
+	}
+	c1Got, err := st.GetClip(ctx, "clip-1")
+	if err != nil || c1Got.Status != ClipStatusReady || c1Got.VideoBlobKey != "arcade-a/cab-1/clips/clip-1.mp4" {
+		t.Fatalf("GetClip = (%+v, %v)", c1Got, err)
+	}
+	clipJSON, _ := json.Marshal(c1Got)
+	if strings.Contains(string(clipJSON), "video_blob_key") || strings.Contains(string(clipJSON), "clips/clip-1.mp4") {
+		t.Fatalf("VideoBlobKey leaked into JSON: %s", clipJSON)
+	}
+
+	// Jobs CRUD + pending + CanRetry.
 	for _, j := range []Job{
-		{ID: "job-1", ArcadeSlug: "arcade-a", CabID: "cab-1", ReplayID: "r1", UserSub: "u1", Title: "A1", Status: JobStatusQueued, CreatedAt: base},
-		{ID: "job-2", ArcadeSlug: "arcade-b", CabID: "cab-2", ReplayID: "r2", UserSub: "u1", Title: "B1", Status: JobStatusDone, CreatedAt: base.Add(time.Minute)},
-		{ID: "job-3", ArcadeSlug: "arcade-a", CabID: "cab-1", ReplayID: "r3", UserSub: "u1", Title: "A2", Status: JobStatusDone, CreatedAt: base.Add(2 * time.Minute)},
-		{ID: "job-4", ArcadeSlug: "arcade-a", CabID: "cab-1", ReplayID: "r4", UserSub: "u2", Title: "OtherUser", Status: JobStatusDone, CreatedAt: base.Add(3 * time.Minute)},
+		{ID: "job-1", ArcadeSlug: "arcade-a", CabID: "cab-1", ClipID: "clip-1", UserSub: "u1", Title: "A1", Status: JobStatusQueued, CreatedAt: base},
+		{ID: "job-2", ArcadeSlug: "arcade-b", CabID: "cab-2", ClipID: "clip-2", UserSub: "u1", Title: "B1", Status: JobStatusDone, CreatedAt: base.Add(time.Minute)},
+		{ID: "job-3", ArcadeSlug: "arcade-a", CabID: "cab-1", ClipID: "clip-3", UserSub: "u1", Title: "A2", Status: JobStatusFailed, ErrorMessage: "boom", CreatedAt: base.Add(2 * time.Minute)},
 	} {
 		if err := st.CreateJob(ctx, j); err != nil {
 			t.Fatalf("CreateJob %s: %v", j.ID, err)
 		}
 	}
-
+	pendingJobs, err := st.ListPendingJobsByCab(ctx, "cab-1", 5)
+	if err != nil || len(pendingJobs) != 1 || pendingJobs[0].ID != "job-1" {
+		t.Fatalf("ListPendingJobsByCab = (%+v, %v)", pendingJobs, err)
+	}
 	jobsA, err := st.ListJobsByUserAndArcade(ctx, "u1", "arcade-a", 10)
-	if err != nil {
-		t.Fatalf("ListJobsByUserAndArcade: %v", err)
-	}
-	if len(jobsA) != 2 || jobsA[0].ID != "job-3" || jobsA[1].ID != "job-1" {
-		t.Fatalf("ListJobsByUserAndArcade = %+v, want [job-3 job-1]", jobsA)
+	if err != nil || len(jobsA) != 2 || jobsA[0].ID != "job-3" || !jobsA[0].CanRetry || jobsA[1].CanRetry {
+		t.Fatalf("ListJobsByUserAndArcade = (%+v, %v)", jobsA, err)
 	}
 
-	limited, err := st.ListJobsByUserAndArcade(ctx, "u1", "arcade-a", 1)
-	if err != nil || len(limited) != 1 || limited[0].ID != "job-3" {
-		t.Fatalf("ListJobsByUserAndArcade limit=1 = (%+v, %v)", limited, err)
-	}
-
-	// Verify ReplayMeta and Command preserve ArcadeSlug round-trip.
-	if err := st.UpsertReplay(ctx, ReplayMeta{
-		ID: "r1", ArcadeSlug: "arcade-a", CabID: "cab-1", Filename: "r1.mkv", RecordedAt: base,
-	}); err != nil {
-		t.Fatalf("UpsertReplay: %v", err)
-	}
-	rep, err := st.GetReplay(ctx, "cab-1", "r1")
-	if err != nil || rep.ArcadeSlug != "arcade-a" {
-		t.Fatalf("GetReplay = (%+v, %v), want arcade_slug=arcade-a", rep, err)
-	}
-
+	// Commands CRUD + expiry timeout (no SQLite deadlock).
+	now := time.Now().UTC()
 	if err := st.CreateCommand(ctx, Command{
-		ID: "cmd-1", ArcadeSlug: "arcade-a", CabID: "cab-1", Type: "save_replay", Status: CommandPending, StatusDetail: "Queued — waiting for cab daemon…", ExpiresAt: time.Now().UTC().Add(time.Minute),
+		ID: "cmd-expired", ArcadeSlug: "arcade-a", CabID: "cab-1", Type: "split_file", RequestedBySub: "u1",
+		Status: CommandPending, StatusDetail: "Queued", CreatedAt: now.Add(-time.Minute), ExpiresAt: now.Add(-time.Second),
 	}); err != nil {
-		t.Fatalf("CreateCommand: %v", err)
+		t.Fatalf("CreateCommand expired: %v", err)
 	}
-	cmd, err := st.GetCommand(ctx, "cmd-1")
-	if err != nil || cmd.ArcadeSlug != "arcade-a" || cmd.StatusDetail != "Queued — waiting for cab daemon…" {
-		t.Fatalf("GetCommand = (%+v, %v), want arcade_slug=arcade-a and status_detail", cmd, err)
+	if err := st.CreateCommand(ctx, Command{
+		ID: "cmd-live", ArcadeSlug: "arcade-a", CabID: "cab-1", Type: "split_file", RequestedBySub: "u1",
+		Status: CommandPending, StatusDetail: "Queued", CreatedAt: now, ExpiresAt: now.Add(time.Minute),
+	}); err != nil {
+		t.Fatalf("CreateCommand live: %v", err)
 	}
-	cmd.Status = CommandRunning
-	cmd.StatusDetail = "Generating 5-min time-lapse preview…"
-	if err := st.UpdateCommand(ctx, cmd); err != nil {
-		t.Fatalf("UpdateCommand: %v", err)
+	pendingCmds, err := st.ListPendingCommandsByCab(ctx, "cab-1", now)
+	if err != nil {
+		t.Fatalf("ListPendingCommandsByCab: %v", err)
 	}
-	cmd, err = st.GetCommand(ctx, "cmd-1")
-	if err != nil || cmd.Status != CommandRunning || cmd.StatusDetail != "Generating 5-min time-lapse preview…" {
-		t.Fatalf("GetCommand after update = (%+v, %v), want running with updated status_detail", cmd, err)
+	if len(pendingCmds) != 1 || pendingCmds[0].ID != "cmd-live" {
+		t.Fatalf("ListPendingCommandsByCab = %+v, want [cmd-live]", pendingCmds)
+	}
+	expired, err := st.GetCommand(ctx, "cmd-expired")
+	if err != nil {
+		t.Fatalf("GetCommand expired: %v", err)
+	}
+	if expired.Status != CommandFailed || expired.ErrorMessage != "Timed out waiting for cab daemon" || expired.StatusDetail != "Timed out waiting for cab daemon" {
+		t.Fatalf("expired command not properly timed out: %+v", expired)
 	}
 }

@@ -1,29 +1,37 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { APIError, type ArcadeAPI } from "../lib/api";
 import {
   arcadeLoginURL,
   formatBytes,
+  formatClockTime,
   formatDuration,
-  formatRecordedAt,
-  formatRelativeTime,
+  formatExpiresIn,
+  formatSpanDuration,
 } from "../lib/hub";
-import type { CabView, JobItem, ReplayItem } from "../types";
+import type { CabView, ClipItem, DVRChunkItem, JobItem } from "../types";
+import { DvrTimeline, type SplitBannerStatus } from "./DvrTimeline";
 
 export interface PlayerViewProps {
   api: ArcadeAPI;
   slug: string;
+  timezone: string;
   cabs: CabView[];
+  clips: ClipItem[];
   jobs: JobItem[];
   youtubeConnected: boolean;
   needsReconnect?: boolean;
+  onClipsUpdated: (updater: ClipItem[] | ((prev: ClipItem[]) => ClipItem[])) => void;
   onJobsUpdated: (updater: JobItem[] | ((prev: JobItem[]) => JobItem[])) => void;
   onCabsUpdated?: (updater: (prev: CabView[]) => CabView[]) => void;
   onNeedsReconnect: () => void;
+  onRefreshMe: () => Promise<void>;
   onAlert: (msg: string) => void;
 }
 
-const TRIGGER_POLL_INTERVAL_MS = 750;
-const TRIGGER_TIMEOUT_MS = 90_000;
+const TIMELINE_POLL_INTERVAL_MS = 30_000;
+const SPLIT_POLL_INTERVAL_MS = 750;
+const SPLIT_TIMEOUT_MS = 90_000;
+const YOUTUBE_UNVERIFIED_LIMIT_SEC = 895;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
@@ -49,51 +57,29 @@ function writeStoredCabID(slug: string, cabID: string): void {
   }
 }
 
-function upsertJob(list: JobItem[], next: JobItem): JobItem[] {
-  const idx = list.findIndex((j) => j.id === next.id);
+function upsertByID<T extends { id: string }>(list: T[], next: T): T[] {
+  const idx = list.findIndex((item) => item.id === next.id);
   if (idx === -1) return [next, ...list];
   const copy = list.slice();
   copy[idx] = next;
   return copy;
 }
 
-function jobBadge(job: JobItem): { label: string; className: string } {
-  switch (job.status) {
-    case "queued":
-      return {
-        label: "Queued",
-        className: "border-border-strong bg-elevated text-muted",
-      };
-    case "trimming":
-      return {
-        label: "Trimming",
-        className: "border-warn/35 bg-warn/15 text-amber-200",
-      };
-    case "uploading": {
-      const pct =
-        job.bytes_total > 0
-          ? ` ${Math.min(99, Math.round((job.bytes_uploaded / job.bytes_total) * 100))}%`
-          : "";
-      return {
-        label: `Uploading${pct}`,
-        className: "border-accent/40 bg-accent/15 text-indigo-200",
-      };
-    }
-    case "done":
-      return {
-        label: "Unlisted ✓",
-        className: "border-ok/35 bg-ok/15 text-emerald-200",
-      };
-    case "failed":
-      return {
-        label: "Failed",
-        className: "border-danger/35 bg-danger/15 text-red-200",
-      };
+function isCabApproved(cab: CabView): boolean {
+  return cab.membership_status === "approved" || cab.can_admin;
+}
+
+function cabOptionSuffix(cab: CabView): string {
+  if (cab.can_admin) return " · Admin";
+  switch (cab.membership_status) {
+    case "approved":
+      return " · Approved";
+    case "pending":
+      return " · Pending";
+    case "blocked":
+      return " · Blocked";
     default:
-      return {
-        label: job.status,
-        className: "border-border-strong bg-elevated text-muted",
-      };
+      return cab.has_join_pin ? " · 🔒 PIN" : " · Request Access";
   }
 }
 
@@ -104,7 +90,7 @@ function cabStatusDisplay(cab: CabView): {
 } {
   if (!cab.online) {
     return {
-      label: "Cab Offline · Showing synced replays",
+      label: "Cab Offline",
       pillClass: "border-border bg-elevated text-muted",
       dotClass: "bg-subtle",
     };
@@ -116,155 +102,77 @@ function cabStatusDisplay(cab: CabView): {
       dotClass: "bg-warn",
     };
   }
-  if (!cab.replay_buffer_active) {
+  if (!cab.recording_active) {
     return {
-      label: "Cab Online · OBS Replay Buffer OFF",
+      label: "Cab Online · Recording OFF",
       pillClass: "border-warn/35 bg-warn/12 text-amber-200",
       dotClass: "bg-warn",
     };
   }
+  const spanLabel = cab.dvr_span_sec > 0 ? ` · ${formatSpanDuration(cab.dvr_span_sec)} buffered` : "";
   return {
-    label: "Cab Online · OBS Replay Buffer Ready",
+    label: `Cab Online · Recording Active${spanLabel}`,
     pillClass: "border-ok/35 bg-ok/12 text-emerald-200",
     dotClass: "bg-ok animate-pulse-dot",
   };
 }
 
-interface ReplayCardProps {
-  slug: string;
-  cabID: string;
-  replay: ReplayItem;
-  busy: boolean;
-  uploadDisabled: boolean;
-  onUpload: (cabID: string, replayID: string) => void;
-  /** Optional slot for future in-browser trim controls. */
-  extraActions?: React.ReactNode;
+function clipBadge(clip: ClipItem): { label: string; className: string } {
+  switch (clip.status) {
+    case "queued":
+      return { label: "Queued", className: "border-border-strong bg-elevated text-muted" };
+    case "extracting":
+      return { label: "Extracting", className: "border-warn/35 bg-warn/15 text-amber-200" };
+    case "uploading": {
+      const pct =
+        clip.size_bytes > 0
+          ? ` ${Math.min(99, Math.round((clip.bytes_uploaded / clip.size_bytes) * 100))}%`
+          : "";
+      return { label: `Uploading${pct}`, className: "border-accent/40 bg-accent/15 text-indigo-200" };
+    }
+    case "ready":
+      return { label: "Ready · 24h", className: "border-ok/35 bg-ok/15 text-emerald-200" };
+    case "failed":
+      return { label: "Failed", className: "border-danger/35 bg-danger/15 text-red-200" };
+    default:
+      return { label: clip.status, className: "border-border-strong bg-elevated text-muted" };
+  }
 }
 
-function ReplayCard({
-  slug,
-  cabID,
-  replay,
-  busy,
-  uploadDisabled,
-  onUpload,
-  extraActions,
-}: ReplayCardProps) {
-  const [playing, setPlaying] = useState(false);
-
-  const fallbackBase = `/api/arcades/${encodeURIComponent(slug)}/cabs/${encodeURIComponent(cabID)}/replays/${encodeURIComponent(replay.id)}`;
-  const thumbSrc = replay.thumb_url || `${fallbackBase}/thumb`;
-  const timelapseSrc = replay.timelapse_url || `${fallbackBase}/timelapse`;
-
-  return (
-    <article className="overflow-hidden rounded-2xl border border-border bg-surface shadow-lg shadow-black/25 transition hover:border-border-strong">
-      <div className="relative aspect-video w-full overflow-hidden bg-black/70">
-        {playing && replay.has_timelapse ? (
-          <video
-            className="h-full w-full bg-black object-contain"
-            src={timelapseSrc}
-            poster={replay.has_thumb ? thumbSrc : undefined}
-            controls
-            playsInline
-            muted
-            loop
-            autoPlay
-            preload="auto"
-          />
-        ) : replay.has_timelapse ? (
-          <button
-            type="button"
-            onClick={() => setPlaying(true)}
-            aria-label={`Play 5-minute time-lapse from ${formatRecordedAt(replay.recorded_at)}`}
-            className="group relative block h-full w-full text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
-          >
-            {replay.has_thumb ? (
-              <img
-                src={thumbSrc}
-                alt="Replay thumbnail"
-                loading="lazy"
-                className="h-full w-full object-cover transition duration-300 group-hover:scale-[1.02]"
-              />
-            ) : (
-              <div className="flex h-full w-full items-center justify-center px-4 text-center text-sm text-muted">
-                Tap to play 5-min time-lapse
-              </div>
-            )}
-            <div className="absolute inset-0 flex items-center justify-center bg-black/25 transition group-hover:bg-black/35">
-              <div className="flex h-12 w-12 items-center justify-center rounded-full border border-white/30 bg-black/60 shadow-lg backdrop-blur-xs transition group-hover:scale-105 group-hover:bg-accent/85">
-                <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
-                  <polygon points="6,4 20,12 6,20" fill="#ffffff" />
-                </svg>
-              </div>
-            </div>
-            <span className="pointer-events-none absolute top-2.5 left-2.5 rounded-md border border-white/15 bg-black/70 px-2 py-0.5 text-[11px] font-medium text-ink backdrop-blur-xs">
-              5-min time-lapse
-            </span>
-            {replay.duration_sec > 0 ? (
-              <span className="pointer-events-none absolute right-2.5 bottom-2.5 rounded-md bg-black/75 px-2 py-0.5 font-mono text-[11px] font-medium text-ink">
-                {formatDuration(replay.duration_sec)}
-              </span>
-            ) : null}
-          </button>
-        ) : (
-          <div className="relative h-full w-full">
-            {replay.has_thumb ? (
-              <img
-                src={thumbSrc}
-                alt="Replay thumbnail"
-                loading="lazy"
-                className="h-full w-full object-cover"
-              />
-            ) : (
-              <div className="flex h-full w-full items-center justify-center text-sm text-muted">
-                Saved replay
-              </div>
-            )}
-            {replay.duration_sec > 0 ? (
-              <span className="pointer-events-none absolute right-2.5 bottom-2.5 rounded-md bg-black/75 px-2 py-0.5 font-mono text-[11px] font-medium text-ink">
-                {formatDuration(replay.duration_sec)}
-              </span>
-            ) : null}
-          </div>
-        )}
-      </div>
-
-      <div className="flex flex-col gap-3 p-4">
-        <div className="min-w-0">
-          <div className="truncate text-sm font-semibold text-ink">
-            {formatRecordedAt(replay.recorded_at)}
-          </div>
-          <div className="mt-0.5 text-xs text-muted">
-            {formatRelativeTime(replay.recorded_at)} · {formatBytes(replay.size_bytes)}
-          </div>
-        </div>
-
-        <div className="flex flex-col gap-2">
-          <button
-            type="button"
-            disabled={uploadDisabled || busy}
-            onClick={() => onUpload(cabID, replay.id)}
-            className="w-full rounded-xl bg-accent px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {busy ? "Queueing Upload…" : "Upload to YouTube"}
-          </button>
-          {extraActions}
-        </div>
-      </div>
-    </article>
-  );
+function jobBadge(job: JobItem): { label: string; className: string } {
+  switch (job.status) {
+    case "queued":
+      return { label: "Queued", className: "border-border-strong bg-elevated text-muted" };
+    case "uploading": {
+      const pct =
+        job.bytes_total > 0
+          ? ` ${Math.min(99, Math.round((job.bytes_uploaded / job.bytes_total) * 100))}%`
+          : "";
+      return { label: `Uploading${pct}`, className: "border-accent/40 bg-accent/15 text-indigo-200" };
+    }
+    case "done":
+      return { label: "Unlisted ✓", className: "border-ok/35 bg-ok/15 text-emerald-200" };
+    case "failed":
+      return { label: "Failed", className: "border-danger/35 bg-danger/15 text-red-200" };
+    default:
+      return { label: job.status, className: "border-border-strong bg-elevated text-muted" };
+  }
 }
 
 export function PlayerView({
   api,
   slug,
+  timezone,
   cabs,
+  clips,
   jobs,
   youtubeConnected,
   needsReconnect = false,
+  onClipsUpdated,
   onJobsUpdated,
   onCabsUpdated,
   onNeedsReconnect,
+  onRefreshMe,
   onAlert,
 }: PlayerViewProps) {
   const [selectedCabID, setSelectedCabID] = useState<string>(() => {
@@ -272,27 +180,37 @@ export function PlayerView({
     if (saved && cabs.some((c) => c.id === saved)) return saved;
     return cabs[0]?.id || "";
   });
-  const [replays, setReplays] = useState<ReplayItem[]>([]);
-  const [loadingReplays, setLoadingReplays] = useState(false);
-  const [triggerBusy, setTriggerBusy] = useState(false);
-  const [triggerStatus, setTriggerStatus] = useState<{
-    kind: "pending" | "ok";
-    message: string;
-  } | null>(null);
-  const [uploadingIDs, setUploadingIDs] = useState<Set<string>>(() => new Set());
-  const [retryingIDs, setRetryingIDs] = useState<Set<string>>(() => new Set());
+
+  // Join request form state
+  const [displayName, setDisplayName] = useState("");
+  const [joinPin, setJoinPin] = useState("");
+  const [joining, setJoining] = useState(false);
+  const [joinError, setJoinError] = useState("");
+
+  // Timeline state
+  const [chunks, setChunks] = useState<DVRChunkItem[]>([]);
+  const [loadingTimeline, setLoadingTimeline] = useState(false);
+  const [extracting, setExtracting] = useState(false);
+  const [splitting, setSplitting] = useState(false);
+  const [splitStatus, setSplitStatus] = useState<SplitBannerStatus | null>(null);
+
+  // Clip / job action state
+  const [uploadingClipIDs, setUploadingClipIDs] = useState<Set<string>>(() => new Set());
+  const [retryingJobIDs, setRetryingJobIDs] = useState<Set<string>>(() => new Set());
 
   const mountedRef = useRef(true);
-  const replayReqSeqRef = useRef(0);
+  const timelineReqSeqRef = useRef(0);
+  const selectedCabIDRef = useRef<string>("");
+  const clipsSectionRef = useRef<HTMLElement | null>(null);
   const uploadsSectionRef = useRef<HTMLElement | null>(null);
-  const triggerResetTimerRef = useRef<number | null>(null);
+  const splitResetTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      if (triggerResetTimerRef.current !== null) {
-        window.clearTimeout(triggerResetTimerRef.current);
+      if (splitResetTimerRef.current !== null) {
+        window.clearTimeout(splitResetTimerRef.current);
       }
     };
   }, []);
@@ -313,6 +231,19 @@ export function PlayerView({
     () => cabs.find((c) => c.id === selectedCabID) || cabs[0] || null,
     [cabs, selectedCabID],
   );
+  const approvedForSelected = selectedCab ? isCabApproved(selectedCab) : false;
+
+  useEffect(() => {
+    selectedCabIDRef.current = selectedCab?.id || "";
+  }, [selectedCab?.id]);
+
+  const sortedClips = useMemo(
+    () =>
+      clips
+        .slice()
+        .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()),
+    [clips],
+  );
 
   const sortedJobs = useMemo(
     () =>
@@ -322,76 +253,134 @@ export function PlayerView({
     [jobs],
   );
 
-  const loadReplays = useCallback(
-    async (cabID: string) => {
+  const loadTimeline = useCallback(
+    async (cabID: string, silent = false) => {
       if (!cabID) return;
-      const reqID = ++replayReqSeqRef.current;
-      setLoadingReplays(true);
+      const reqID = ++timelineReqSeqRef.current;
+      if (!silent) setLoadingTimeline(true);
       try {
-        const data = await api.getReplays(cabID);
-        if (!mountedRef.current || reqID !== replayReqSeqRef.current) return;
-        setReplays(data.replays || []);
+        const data = await api.getTimeline(cabID);
+        if (!mountedRef.current || reqID !== timelineReqSeqRef.current) return;
+        if (selectedCabIDRef.current === cabID) {
+          setChunks(data.chunks || []);
+        }
         if (data.cab && onCabsUpdated) {
           onCabsUpdated((prev) => prev.map((c) => (c.id === data.cab.id ? data.cab : c)));
         }
       } catch (err) {
-        if (!mountedRef.current || reqID !== replayReqSeqRef.current) return;
-        onAlert(err instanceof Error ? err.message : "Could not load replays.");
+        if (!mountedRef.current || reqID !== timelineReqSeqRef.current) return;
+        if (!silent && selectedCabIDRef.current === cabID) {
+          onAlert(err instanceof Error ? err.message : "Could not load DVR timeline.");
+        }
       } finally {
-        if (mountedRef.current && reqID === replayReqSeqRef.current) {
-          setLoadingReplays(false);
+        if (mountedRef.current && reqID === timelineReqSeqRef.current && !silent) {
+          setLoadingTimeline(false);
         }
       }
     },
     [api, onAlert, onCabsUpdated],
   );
 
+  // Fetch timeline on cab switch when approved/admin, and auto-refresh every 30s.
   useEffect(() => {
-    if (!selectedCab?.id) {
-      setReplays([]);
+    if (!selectedCab?.id || !approvedForSelected) {
+      setChunks([]);
       return;
     }
-    void loadReplays(selectedCab.id);
-  }, [selectedCab?.id, loadReplays]);
+    void loadTimeline(selectedCab.id, false);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void loadTimeline(selectedCab.id, true);
+      }
+    }, TIMELINE_POLL_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [approvedForSelected, loadTimeline, selectedCab?.id]);
 
   const handleCabChange = (cabID: string) => {
-    if (triggerResetTimerRef.current !== null) {
-      window.clearTimeout(triggerResetTimerRef.current);
-      triggerResetTimerRef.current = null;
+    if (splitResetTimerRef.current !== null) {
+      window.clearTimeout(splitResetTimerRef.current);
+      splitResetTimerRef.current = null;
     }
-    setTriggerStatus(null);
+    setSplitStatus(null);
+    setJoinError("");
+    setJoinPin("");
     setSelectedCabID(cabID);
     writeStoredCabID(slug, cabID);
   };
 
-  const handleTriggerSave = async () => {
-    if (!selectedCab || triggerBusy) return;
-    if (triggerResetTimerRef.current !== null) {
-      window.clearTimeout(triggerResetTimerRef.current);
-      triggerResetTimerRef.current = null;
+  const handleJoinCab = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!selectedCab || joining) return;
+    setJoinError("");
+    const cleanName = displayName.trim();
+    if (!cleanName) {
+      setJoinError("Enter a display name (1–40 characters).");
+      return;
     }
-    onAlert("");
-    setTriggerBusy(true);
-    setTriggerStatus({ kind: "pending", message: "Sending save command…" });
+    setJoining(true);
     try {
-      const { command } = await api.triggerSave(selectedCab.id);
+      const { membership } = await api.joinCab(selectedCab.id, {
+        display_name: cleanName,
+        pin: joinPin.trim(),
+      });
+      if (!mountedRef.current) return;
+      if (onCabsUpdated && membership) {
+        onCabsUpdated((prev) =>
+          prev.map((c) =>
+            c.id === selectedCab.id
+              ? {
+                  ...c,
+                  membership_status: membership.status,
+                  membership_role: membership.role,
+                  display_name: membership.display_name,
+                }
+              : c,
+          ),
+        );
+      }
+      setJoinPin("");
+      await onRefreshMe();
+    } catch (err) {
+      if (mountedRef.current) {
+        setJoinError(err instanceof Error ? err.message : "Could not submit access request.");
+      }
+    } finally {
+      if (mountedRef.current) setJoining(false);
+    }
+  };
+
+  const handleFlushLive = async () => {
+    if (!selectedCab || splitting) return;
+    const cabID = selectedCab.id;
+    const isSameCab = () => mountedRef.current && selectedCabIDRef.current === cabID;
+    if (splitResetTimerRef.current !== null) {
+      window.clearTimeout(splitResetTimerRef.current);
+      splitResetTimerRef.current = null;
+    }
+    setSplitting(true);
+    setSplitStatus({ kind: "pending", message: "Requesting live recording split…" });
+    try {
+      const { command } = await api.splitDVR(cabID);
       if (!command?.id) {
-        setTriggerStatus(null);
+        if (isSameCab()) {
+          setSplitStatus({ kind: "err", message: "Server did not return a command ID." });
+        }
         return;
       }
 
-      if (mountedRef.current) {
-        setTriggerStatus({
+      if (isSameCab()) {
+        setSplitStatus({
           kind: "pending",
           message: command.status_detail || "Queued — waiting for cab daemon…",
         });
       }
 
-      const deadline = Date.now() + TRIGGER_TIMEOUT_MS;
+      const deadline = Date.now() + SPLIT_TIMEOUT_MS;
       let finished = false;
       let transientErrors = 0;
+
       while (mountedRef.current && Date.now() < deadline) {
-        await sleep(TRIGGER_POLL_INTERVAL_MS);
+        await sleep(SPLIT_POLL_INTERVAL_MS);
         if (!mountedRef.current) return;
         let updated;
         try {
@@ -407,58 +396,110 @@ export function PlayerView({
           }
           throw pollErr;
         }
+
         if (updated.status === "pending" || updated.status === "running") {
-          setTriggerStatus({
-            kind: "pending",
-            message:
-              updated.status_detail ||
-              (updated.status === "running"
-                ? "Cab daemon is saving replay…"
-                : "Queued — waiting for cab daemon…"),
-          });
+          if (isSameCab()) {
+            setSplitStatus({
+              kind: "pending",
+              message:
+                updated.status_detail ||
+                (updated.status === "running"
+                  ? "Splitting OBS recording and generating sprite sheet…"
+                  : "Queued — waiting for cab daemon…"),
+            });
+          }
           continue;
         }
+
         if (updated.status === "done") {
           finished = true;
-          setTriggerStatus({
-            kind: "ok",
-            message: updated.status_detail || "Replay saved & synced!",
-          });
-          triggerResetTimerRef.current = window.setTimeout(() => {
-            if (mountedRef.current) setTriggerStatus(null);
-          }, 8000);
-          await loadReplays(selectedCab.id);
+          if (isSameCab()) {
+            setSplitStatus({
+              kind: "ok",
+              message: updated.status_detail || "Live chunk flushed & synced to timeline!",
+            });
+            splitResetTimerRef.current = window.setTimeout(() => {
+              if (isSameCab()) setSplitStatus(null);
+            }, 8000);
+            await loadTimeline(cabID, false);
+          }
           break;
         }
+
         if (updated.status === "failed") {
           finished = true;
-          setTriggerStatus(null);
-          onAlert(updated.error_message || "Cab failed to save replay.");
+          if (isSameCab()) {
+            setSplitStatus({
+              kind: "err",
+              message: updated.error_message || "Failed to flush live recording chunk.",
+            });
+          }
           break;
         }
       }
-      if (!finished && mountedRef.current) {
-        setTriggerStatus(null);
-        onAlert("Timed out waiting for cab to save the replay.");
+
+      if (!finished && isSameCab()) {
+        setSplitStatus({
+          kind: "err",
+          message: "Timed out waiting for cab daemon to flush live recording.",
+        });
       }
     } catch (err) {
-      if (mountedRef.current) {
-        setTriggerStatus(null);
-        onAlert(err instanceof Error ? err.message : "Could not trigger replay save.");
+      if (isSameCab()) {
+        // Cleanly display HTTP 429 cooldown or any API error inline on the timeline card.
+        const message =
+          err instanceof APIError && err.status === 429
+            ? err.message || "Cooldown active — please wait a moment before flushing again."
+            : err instanceof Error
+              ? err.message
+              : "Could not flush live recording.";
+        setSplitStatus({ kind: "err", message });
       }
     } finally {
-      if (mountedRef.current) setTriggerBusy(false);
+      if (mountedRef.current) setSplitting(false);
     }
   };
 
-  const handleUploadReplay = async (cabID: string, replayID: string) => {
+  const handleExtractClip = async (payload: {
+    startTime: string;
+    endTime: string;
+    title: string;
+  }): Promise<boolean> => {
+    if (!selectedCab || extracting) return false;
     onAlert("");
-    setUploadingIDs((prev) => new Set(prev).add(replayID));
+    setExtracting(true);
     try {
-      const { job } = await api.uploadReplay(cabID, replayID);
+      const { clip } = await api.extractClip(selectedCab.id, {
+        start_time: payload.startTime,
+        end_time: payload.endTime,
+        title: payload.title,
+      });
+      if (!mountedRef.current) return false;
+      if (clip) {
+        onClipsUpdated((prev) => upsertByID(prev, clip));
+        window.requestAnimationFrame(() => {
+          clipsSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        });
+      }
+      return true;
+    } catch (err) {
+      if (mountedRef.current) {
+        onAlert(err instanceof Error ? err.message : "Failed to queue clip extraction.");
+      }
+      return false;
+    } finally {
+      if (mountedRef.current) setExtracting(false);
+    }
+  };
+
+  const handleUploadClip = async (clip: ClipItem) => {
+    onAlert("");
+    setUploadingClipIDs((prev) => new Set(prev).add(clip.id));
+    try {
+      const { job } = await api.uploadClip(clip.id, clip.title || undefined);
       if (!mountedRef.current) return;
       if (job) {
-        onJobsUpdated((prev) => upsertJob(prev, job));
+        onJobsUpdated((prev) => upsertByID(prev, job));
         window.requestAnimationFrame(() => {
           uploadsSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
         });
@@ -471,12 +512,12 @@ export function PlayerView({
       ) {
         onNeedsReconnect();
       }
-      onAlert(err instanceof Error ? err.message : "Failed to queue upload.");
+      onAlert(err instanceof Error ? err.message : "Failed to queue YouTube upload.");
     } finally {
       if (mountedRef.current) {
-        setUploadingIDs((prev) => {
+        setUploadingClipIDs((prev) => {
           const next = new Set(prev);
-          next.delete(replayID);
+          next.delete(clip.id);
           return next;
         });
       }
@@ -485,12 +526,12 @@ export function PlayerView({
 
   const handleRetryJob = async (jobID: string) => {
     onAlert("");
-    setRetryingIDs((prev) => new Set(prev).add(jobID));
+    setRetryingJobIDs((prev) => new Set(prev).add(jobID));
     try {
       const { job } = await api.retryJob(jobID);
       if (!mountedRef.current) return;
       if (job) {
-        onJobsUpdated((prev) => upsertJob(prev, job));
+        onJobsUpdated((prev) => upsertByID(prev, job));
       }
     } catch (err) {
       if (!mountedRef.current) return;
@@ -503,7 +544,7 @@ export function PlayerView({
       onAlert(err instanceof Error ? err.message : "Retry failed.");
     } finally {
       if (mountedRef.current) {
-        setRetryingIDs((prev) => {
+        setRetryingJobIDs((prev) => {
           const next = new Set(prev);
           next.delete(jobID);
           return next;
@@ -515,33 +556,11 @@ export function PlayerView({
   if (!selectedCab) return null;
 
   const status = cabStatusDisplay(selectedCab);
-  const canTriggerNow =
-    selectedCab.online &&
-    selectedCab.obs_connected &&
-    selectedCab.replay_buffer_active &&
-    !triggerBusy;
   const connectYouTubeRequired = !youtubeConnected || needsReconnect;
   const connectHref = arcadeLoginURL(slug, `/${encodeURIComponent(slug)}`, "youtube");
 
   return (
     <div className="space-y-6">
-      {/* YouTube connection CTA banner */}
-      {connectYouTubeRequired ? (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-warn/35 bg-warn/10 px-4 py-3.5 text-sm text-amber-200">
-          <span>
-            {needsReconnect
-              ? "Your Google YouTube upload permission needs to be refreshed before uploading."
-              : "Connect your YouTube channel once to upload replays as unlisted videos."}
-          </span>
-          <a
-            href={connectHref}
-            className="shrink-0 rounded-xl bg-accent px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-accent-hover"
-          >
-            Connect YouTube to Upload
-          </a>
-        </div>
-      ) : null}
-
       {/* Cab selector & live status */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         {cabs.length > 1 ? (
@@ -549,15 +568,25 @@ export function PlayerView({
             aria-label="Select cab"
             value={selectedCab.id}
             onChange={(e) => handleCabChange(e.target.value)}
-            className="rounded-xl border border-border bg-surface px-3.5 py-2 text-sm font-medium text-ink shadow-sm focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
+            className="rounded-xl border border-border-strong bg-surface px-3.5 py-2 text-sm font-medium text-ink shadow-sm focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
           >
             {cabs.map((c) => (
               <option key={c.id} value={c.id}>
                 {c.name}
+                {cabOptionSuffix(c)}
               </option>
             ))}
           </select>
-        ) : null}
+        ) : (
+          <div className="flex items-center gap-2">
+            <span className="text-sm font-semibold text-ink">{selectedCab.name}</span>
+            {selectedCab.has_join_pin && !approvedForSelected ? (
+              <span className="rounded-full border border-border-strong bg-elevated px-2 py-0.5 text-[10px] font-medium text-muted">
+                🔒 PIN
+              </span>
+            ) : null}
+          </div>
+        )}
 
         <div
           role="status"
@@ -568,59 +597,292 @@ export function PlayerView({
         </div>
       </div>
 
-      {/* Gated remote trigger */}
-      {selectedCab.can_trigger ? (
-        <div className="space-y-2.5">
-          <button
-            type="button"
-            disabled={!canTriggerNow}
-            onClick={() => void handleTriggerSave()}
-            className="flex w-full flex-col items-center justify-center rounded-2xl border border-indigo-400/35 bg-gradient-to-r from-indigo-600 to-indigo-500 px-5 py-4 text-center text-white shadow-lg shadow-indigo-950/50 transition hover:from-indigo-500 hover:to-indigo-400 disabled:cursor-not-allowed disabled:border-border disabled:from-surface disabled:to-surface disabled:text-muted disabled:shadow-none"
-          >
-            <span className="text-base font-bold">
-              {triggerBusy ? "Saving Replay on Cab…" : "Save Replay Now"}
-            </span>
-            <span
-              className={`mt-0.5 text-xs ${
-                canTriggerNow || triggerBusy ? "text-indigo-100/85" : "text-subtle"
-              }`}
-            >
-              {triggerBusy
-                ? triggerStatus?.message || "Waiting for OBS + 5-min time-lapse generation"
-                : canTriggerNow
-                  ? `Triggers OBS Replay Buffer on ${selectedCab.name}`
-                  : "Waiting for cab daemon & OBS Replay Buffer"}
-            </span>
-          </button>
-          {triggerStatus ? (
+      {/* Per-cab membership gate */}
+      {!approvedForSelected && selectedCab.membership_status === "none" ? (
+        <section className="rounded-2xl border border-border bg-surface p-5 shadow-xl shadow-black/25 sm:p-6">
+          <h2 className="text-lg font-semibold text-ink">
+            Request Access to {selectedCab.name}
+          </h2>
+          <p className="mt-1.5 text-sm leading-relaxed text-muted">
+            Choose a display name for this cabinet (visible only to its admins — Stream Cab never
+            shares your Google email, name, or photo).
+          </p>
+
+          {joinError ? (
             <div
-              role="status"
-              className={`flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs ${
-                triggerStatus.kind === "ok"
-                  ? "border-ok/35 bg-ok/10 text-emerald-200"
-                  : "border-accent/35 bg-accent/10 text-indigo-200"
-              }`}
+              role="alert"
+              className="mt-4 rounded-xl border border-danger/35 bg-danger/10 px-3.5 py-2.5 text-xs text-red-200"
             >
-              {triggerStatus.kind === "pending" ? (
-                <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-indigo-400" aria-hidden="true" />
-              ) : null}
-              <span>{triggerStatus.kind === "ok" ? `✓ ${triggerStatus.message}` : triggerStatus.message}</span>
+              {joinError}
             </div>
           ) : null}
-        </div>
+
+          <form onSubmit={(e) => void handleJoinCab(e)} className="mt-4 max-w-md space-y-4">
+            <label className="block space-y-1.5">
+              <span className="text-xs font-medium text-muted">Display Name</span>
+              <input
+                type="text"
+                required
+                minLength={1}
+                maxLength={40}
+                value={displayName}
+                onChange={(e) => setDisplayName(e.target.value)}
+                placeholder="Your handle or nickname (1–40 chars)"
+                autoComplete="nickname"
+                className="w-full rounded-xl border border-border-strong bg-bg px-3.5 py-2.5 text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
+              />
+            </label>
+
+            {selectedCab.has_join_pin ? (
+              <label className="block space-y-1.5">
+                <span className="text-xs font-medium text-muted">Cab Join PIN</span>
+                <input
+                  type="text"
+                  value={joinPin}
+                  onChange={(e) => setJoinPin(e.target.value)}
+                  placeholder="Enter the PIN posted on the cabinet"
+                  autoComplete="off"
+                  className="w-full rounded-xl border border-border-strong bg-bg px-3.5 py-2.5 font-mono text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
+                />
+                <span className="block text-[11px] text-subtle">
+                  This cabinet is PIN-protected. Enter the PIN posted on the machine or ask a cab
+                  admin.
+                </span>
+              </label>
+            ) : null}
+
+            <button
+              type="submit"
+              disabled={joining}
+              className="inline-flex items-center justify-center rounded-xl bg-accent px-5 py-2.5 text-sm font-semibold text-white shadow-sm shadow-accent/25 transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-55"
+            >
+              {joining ? "Submitting…" : "Request Access"}
+            </button>
+          </form>
+        </section>
+      ) : !approvedForSelected && selectedCab.membership_status === "pending" ? (
+        <section className="rounded-2xl border border-warn/35 bg-warn/10 p-5 shadow-lg shadow-black/20 sm:p-6">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h2 className="text-base font-semibold text-amber-100">Access Request Pending</h2>
+              <p className="mt-1.5 text-sm text-amber-100/85">
+                Your request for{" "}
+                <strong className="font-semibold text-white">{selectedCab.name}</strong>
+                {selectedCab.display_name ? (
+                  <>
+                    {" "}
+                    as{" "}
+                    <strong className="font-semibold text-white">
+                      {selectedCab.display_name}
+                    </strong>
+                  </>
+                ) : null}{" "}
+                is waiting for a cab admin to approve it. This page auto-refreshes every 3 seconds.
+              </p>
+            </div>
+            <span
+              className="mt-1 h-2.5 w-2.5 shrink-0 animate-pulse-dot rounded-full bg-warn"
+              aria-hidden="true"
+            />
+          </div>
+          <button
+            type="button"
+            onClick={() => void onRefreshMe()}
+            className="mt-4 rounded-xl border border-warn/40 bg-bg/50 px-3.5 py-1.5 text-xs font-semibold text-amber-100 transition hover:bg-bg/80"
+          >
+            Check Status Now
+          </button>
+        </section>
+      ) : !approvedForSelected && selectedCab.membership_status === "blocked" ? (
+        <section className="rounded-2xl border border-danger/35 bg-danger/10 p-5 shadow-lg shadow-black/20 sm:p-6">
+          <h2 className="text-base font-semibold text-red-100">Access Blocked</h2>
+          <p className="mt-1.5 text-sm text-red-100/85">
+            Your access to <strong className="font-semibold text-white">{selectedCab.name}</strong>{" "}
+            has been blocked by a cabinet administrator. Contact the arcade operator if you believe
+            this is a mistake.
+          </p>
+        </section>
+      ) : (
+        /* Approved or Admin: Interactive DVR Timeline */
+        <DvrTimeline
+          cab={selectedCab}
+          chunks={chunks}
+          timezone={timezone}
+          loading={loadingTimeline}
+          extracting={extracting}
+          splitting={splitting}
+          splitStatus={splitStatus}
+          onFlushLive={() => void handleFlushLive()}
+          onRefresh={() => void loadTimeline(selectedCab.id, false)}
+          onExtract={handleExtractClip}
+        />
+      )}
+
+      {/* Your Clips (Private · 24h) */}
+      {approvedForSelected || sortedClips.length > 0 ? (
+        <section ref={clipsSectionRef} className="space-y-3">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <h2 className="text-base font-semibold text-ink">Your Clips (Private · 24h)</h2>
+            <span className="text-xs text-subtle">
+              Only visible to you · automatically deleted after 24 hours
+            </span>
+          </div>
+
+          {sortedClips.length === 0 ? (
+            <div className="rounded-2xl border border-border bg-surface p-6 text-center text-sm text-muted">
+              No extracted clips yet. Select a window on the timeline above and click{" "}
+              <strong className="font-semibold text-ink">Extract Clip</strong> to preview or
+              download a private MP4.
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {sortedClips.map((clip) => {
+                const badge = clipBadge(clip);
+                const isActive =
+                  clip.status === "queued" ||
+                  clip.status === "extracting" ||
+                  clip.status === "uploading";
+                const pct =
+                  clip.size_bytes > 0
+                    ? Math.min(100, Math.round((clip.bytes_uploaded / clip.size_bytes) * 100))
+                    : 0;
+                const expiryLabel = formatExpiresIn(clip.expires_at);
+                const isUploadingToYT = uploadingClipIDs.has(clip.id);
+                const windowLabel = `${formatClockTime(clip.start_time, timezone, true)} – ${formatClockTime(clip.end_time, timezone, true)}`;
+                const metaParts = [
+                  clip.cab_name || "",
+                  windowLabel,
+                  clip.duration_sec > 0 ? formatDuration(clip.duration_sec) : "",
+                  clip.size_bytes > 0 ? formatBytes(clip.size_bytes) : "",
+                  expiryLabel ? (expiryLabel === "Expired" ? "Expired" : `Expires ${expiryLabel}`) : "",
+                ].filter(Boolean);
+                const clipOverLimit = clip.duration_sec > YOUTUBE_UNVERIFIED_LIMIT_SEC;
+
+                return (
+                  <article
+                    key={clip.id}
+                    className="overflow-hidden rounded-2xl border border-border bg-surface shadow-lg shadow-black/20"
+                  >
+                    {clip.status === "ready" && clip.video_url ? (
+                      <div className="aspect-video w-full bg-black">
+                        <video
+                          controls
+                          playsInline
+                          preload="metadata"
+                          src={clip.video_url}
+                          className="h-full w-full bg-black object-contain"
+                        />
+                      </div>
+                    ) : null}
+
+                    <div className="space-y-3 p-4">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="truncate text-sm font-semibold text-ink">
+                            {clip.title || "Untitled Clip"}
+                          </div>
+                          {metaParts.length > 0 ? (
+                            <div className="mt-0.5 text-xs text-muted">{metaParts.join(" · ")}</div>
+                          ) : null}
+                        </div>
+                        <span
+                          className={`shrink-0 rounded-full border px-2.5 py-0.5 text-xs font-medium ${badge.className}`}
+                        >
+                          {badge.label}
+                        </span>
+                      </div>
+
+                      {isActive ? (
+                        <div className="space-y-1.5">
+                          <div className="h-2 w-full overflow-hidden rounded-full bg-elevated">
+                            {clip.status === "uploading" && clip.size_bytes > 0 ? (
+                              <div
+                                className="h-full rounded-full bg-accent transition-all duration-300"
+                                style={{ width: `${pct}%` }}
+                              />
+                            ) : (
+                              <div className="h-full w-2/5 animate-pulse rounded-full bg-accent/80" />
+                            )}
+                          </div>
+                          <div className="text-xs text-muted">
+                            {clip.status === "uploading" && clip.size_bytes > 0
+                              ? `${pct}% · ${formatBytes(clip.bytes_uploaded)} / ${formatBytes(clip.size_bytes)} — ${clip.status_detail || "Uploading clip…"}`
+                              : clip.status_detail || "Working…"}
+                          </div>
+                        </div>
+                      ) : null}
+
+                      {clip.status === "ready" ? (
+                        <div className="space-y-2">
+                          <div className="flex flex-wrap gap-2">
+                            {clip.download_url ? (
+                              <a
+                                href={clip.download_url}
+                                download
+                                className="inline-flex items-center rounded-xl border border-border-strong bg-elevated px-4 py-2 text-xs font-semibold text-ink transition hover:bg-border"
+                              >
+                                Download MP4
+                              </a>
+                            ) : null}
+
+                            {connectYouTubeRequired ? (
+                              <a
+                                href={connectHref}
+                                className="inline-flex items-center rounded-xl bg-accent px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-accent-hover"
+                              >
+                                Connect YouTube to Upload
+                              </a>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={isUploadingToYT}
+                                onClick={() => void handleUploadClip(clip)}
+                                className="inline-flex items-center rounded-xl bg-accent px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-55"
+                              >
+                                {isUploadingToYT ? "Queueing Upload…" : "Upload to YouTube"}
+                              </button>
+                            )}
+                          </div>
+
+                          {clipOverLimit ? (
+                            <p className="text-[11px] text-amber-200/90">
+                              Over 15:00 — uploading to YouTube requires a verified channel (
+                              <a
+                                href="https://www.youtube.com/verify"
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="underline hover:text-white"
+                              >
+                                youtube.com/verify
+                              </a>
+                              ).
+                            </p>
+                          ) : null}
+                        </div>
+                      ) : null}
+
+                      {clip.status === "failed" ? (
+                        <div className="rounded-xl border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-red-200">
+                          {clip.error_message || "Clip extraction failed."}
+                        </div>
+                      ) : null}
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </section>
       ) : null}
 
-      {/* Recent uploads */}
+      {/* Your YouTube Uploads */}
       {sortedJobs.length > 0 ? (
         <section ref={uploadsSectionRef} className="space-y-3">
-          <h2 className="text-base font-semibold text-ink">Your Recent Uploads</h2>
+          <h2 className="text-base font-semibold text-ink">Your YouTube Uploads</h2>
           <div className="space-y-3">
             {sortedJobs.map((job) => {
               const badge = jobBadge(job);
-              const isActive =
-                job.status === "queued" ||
-                job.status === "trimming" ||
-                job.status === "uploading";
+              const isActive = job.status === "queued" || job.status === "uploading";
               const pct =
                 job.bytes_total > 0
                   ? Math.min(100, Math.round((job.bytes_uploaded / job.bytes_total) * 100))
@@ -628,7 +890,6 @@ export function PlayerView({
               const metaParts = [
                 job.cab_name || "",
                 job.duration_sec > 0 ? formatDuration(job.duration_sec) : "",
-                job.trimmed ? "start-trimmed" : "",
                 job.bytes_total > 0 ? formatBytes(job.bytes_total) : "",
               ].filter(Boolean);
               const needsReauth =
@@ -636,7 +897,8 @@ export function PlayerView({
                 job.error_code === "youtube_not_connected" ||
                 job.error_code === "authError" ||
                 job.error_code === "forbidden";
-              const isRetrying = retryingIDs.has(job.id);
+              const isVideoTooLong = job.error_code === "videoTooLong";
+              const isRetrying = retryingJobIDs.has(job.id);
 
               return (
                 <article
@@ -703,8 +965,18 @@ export function PlayerView({
                       <div className="rounded-xl border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-red-200">
                         {job.error_message || "Upload failed."}
                       </div>
-                      {needsReauth || job.can_retry ? (
+                      {needsReauth || isVideoTooLong || job.can_retry ? (
                         <div className="flex flex-wrap gap-2">
+                          {isVideoTooLong ? (
+                            <a
+                              href="https://www.youtube.com/verify"
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center rounded-xl border border-warn/40 bg-warn/15 px-3.5 py-1.5 text-xs font-semibold text-amber-100 transition hover:bg-warn/25"
+                            >
+                              Verify YouTube Account →
+                            </a>
+                          ) : null}
                           {needsReauth ? (
                             <a
                               href={connectHref}
@@ -733,43 +1005,6 @@ export function PlayerView({
           </div>
         </section>
       ) : null}
-
-      {/* Saved Replays */}
-      <section className="space-y-3">
-        <div className="flex items-center justify-between gap-3">
-          <h2 className="text-base font-semibold text-ink">Saved Replays</h2>
-          <button
-            type="button"
-            disabled={loadingReplays}
-            onClick={() => void loadReplays(selectedCab.id)}
-            className="rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {loadingReplays ? "Refreshing…" : "Refresh"}
-          </button>
-        </div>
-
-        {replays.length === 0 ? (
-          <div className="rounded-2xl border border-border bg-surface p-6 text-center text-sm text-muted">
-            {loadingReplays
-              ? "Loading saved replays…"
-              : `No saved replays from the last 48 hours for ${selectedCab.name}. Press the cab's replay button after your set and it will sync here automatically.`}
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            {replays.map((replay) => (
-              <ReplayCard
-                key={`${selectedCab.id}:${replay.id}`}
-                slug={slug}
-                cabID={selectedCab.id}
-                replay={replay}
-                busy={uploadingIDs.has(replay.id)}
-                uploadDisabled={connectYouTubeRequired}
-                onUpload={(cabID, replayID) => void handleUploadReplay(cabID, replayID)}
-              />
-            ))}
-          </div>
-        )}
-      </section>
     </div>
   );
 }
