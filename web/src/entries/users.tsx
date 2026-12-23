@@ -40,10 +40,10 @@ function UsersApp() {
         name: entry.name || entry.slug,
       });
       setRecents(next);
-      window.location.href = `/${encodeURIComponent(entry.slug)}`;
+      window.location.href = `/a/${encodeURIComponent(entry.slug)}`;
     } catch (err) {
       if (err instanceof APIError) {
-        setError(err.message || `No arcade found at /${slug}.`);
+        setError(err.message || `No arcade found at /a/${slug}.`);
       } else {
         setError("Could not look up that arcade right now. Please try again.");
       }
@@ -82,7 +82,7 @@ function UsersApp() {
         <form onSubmit={handleSubmit} className="mt-5 space-y-4">
           <div className="flex flex-col overflow-hidden rounded-xl border border-border-strong bg-elevated transition focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/25 sm:flex-row sm:items-center">
             <span className="shrink-0 border-b border-border bg-bg/50 px-3.5 py-2.5 font-mono text-xs text-subtle sm:border-r sm:border-b-0 sm:py-3 sm:text-sm">
-              {cfg.host} /
+              {cfg.host} /a/
             </span>
             <input
               type="text"
@@ -127,12 +127,12 @@ function UsersApp() {
                     {item.name || item.slug}
                   </div>
                   <div className="truncate font-mono text-xs text-subtle">
-                    {cfg.host}/{item.slug}
+                    {cfg.host}/a/{item.slug}
                   </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-2">
                   <a
-                    href={`/${encodeURIComponent(item.slug)}`}
+                    href={`/a/${encodeURIComponent(item.slug)}`}
                     className="inline-flex items-center justify-center rounded-lg border border-border-strong bg-elevated px-3.5 py-1.5 text-xs font-medium text-ink transition hover:border-accent/60 hover:bg-elevated/80"
                   >
                     Open

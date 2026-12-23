@@ -257,7 +257,7 @@ func (s *Server) registerRoutes() {
 		}
 		s.serveHTMLWithConfig(w, r, sub, "index.html", s.arcadePageConfig(r, arcade, "admin"))
 	})
-	s.mux.HandleFunc("GET /{slug}", func(w http.ResponseWriter, r *http.Request) {
+	serveArcadePlayer := func(w http.ResponseWriter, r *http.Request) {
 		slug := strings.ToLower(strings.TrimSpace(r.PathValue("slug")))
 		if cloudstore.IsReservedSlug(slug) {
 			s.serveNotFound(w, slug)
@@ -269,7 +269,11 @@ func (s *Server) registerRoutes() {
 			return
 		}
 		s.serveHTMLWithConfig(w, r, sub, "index.html", s.arcadePageConfig(r, arcade, "player"))
-	})
+	}
+	s.mux.HandleFunc("GET /a/{slug}", serveArcadePlayer)
+	s.mux.HandleFunc("GET /a/{slug}/{$}", serveArcadePlayer)
+	s.mux.HandleFunc("GET /arcade/{slug}", serveArcadePlayer)
+	s.mux.HandleFunc("GET /arcade/{slug}/{$}", serveArcadePlayer)
 	s.mux.HandleFunc("GET /privacy", func(w http.ResponseWriter, r *http.Request) {
 		s.serveHTMLWithConfig(w, r, sub, "privacy.html", s.hubPageConfig(r))
 	})
@@ -490,7 +494,7 @@ func (s *Server) serveNotFound(w http.ResponseWriter, slug string) {
   <body>
     <main class="card">
       <h1>Arcade not found</h1>
-      <p>No arcade is registered at <code>/%s</code>. Double-check the link with your arcade organizer.</p>
+      <p>No arcade is registered at <code>/a/%s</code>. Double-check the link with your arcade organizer.</p>
       <a class="btn" href="/">Find your arcade</a>
     </main>
   </body>
@@ -794,9 +798,15 @@ func (s *Server) handleGoogleLogin(w http.ResponseWriter, r *http.Request) {
 		arcadeSlug = strings.ToLower(strings.TrimSpace(q.Get("arcade")))
 		if arcadeSlug == "" {
 			if uParsed, parseErr := url.Parse(returnTo); parseErr == nil {
-				trimmed := strings.TrimPrefix(uParsed.Path, "/")
-				if seg, _, _ := strings.Cut(trimmed, "/"); seg != "" && !cloudstore.IsReservedSlug(strings.ToLower(seg)) {
-					arcadeSlug = strings.ToLower(seg)
+				parts := strings.Split(strings.Trim(uParsed.Path, "/"), "/")
+				if len(parts) >= 2 && (parts[0] == "a" || parts[0] == "arcade" || parts[0] == "admin") {
+					if cand := strings.ToLower(strings.TrimSpace(parts[1])); cand != "" && !cloudstore.IsReservedSlug(cand) {
+						arcadeSlug = cand
+					}
+				} else if len(parts) >= 1 {
+					if cand := strings.ToLower(strings.TrimSpace(parts[0])); cand != "" && !cloudstore.IsReservedSlug(cand) {
+						arcadeSlug = cand
+					}
 				}
 			}
 		}

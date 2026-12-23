@@ -67,10 +67,10 @@ function ArcadeApp() {
   const cfg = useMemo(() => parseHubPageConfig(), []);
   const slug = cfg.slug;
   const api = useMemo(() => createArcadeAPI(slug), [slug]);
-  const returnTo = useMemo(() => window.location.pathname || `/${slug}`, [slug]);
+  const returnTo = useMemo(() => window.location.pathname || `/a/${slug}`, [slug]);
   const authHref = useMemo(() => arcadeLoginURL(slug, returnTo, "signin"), [returnTo, slug]);
   const adminLink = slug ? `/admin/${encodeURIComponent(slug)}` : "/admin";
-  const playerLink = slug ? `/${encodeURIComponent(slug)}` : "/";
+  const playerLink = slug ? `/a/${encodeURIComponent(slug)}` : "/";
 
   const [loading, setLoading] = useState(true);
   const [alertMsg, setAlertMsg] = useState("");

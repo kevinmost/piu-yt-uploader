@@ -81,7 +81,7 @@ export function ArcadeCard({
       <div className="min-w-0">
         <div className="truncate text-sm font-semibold text-ink">{arcade.name || arcade.slug}</div>
         <div className="mt-0.5 truncate font-mono text-xs text-subtle">
-          {host}/{arcade.slug}
+          {host}/a/{arcade.slug}
           {arcade.timezone ? ` · ${arcade.timezone}` : ""}
         </div>
       </div>
@@ -94,7 +94,7 @@ export function ArcadeCard({
           Open Admin
         </a>
         <a
-          href={`/${encodeURIComponent(arcade.slug)}`}
+          href={`/a/${encodeURIComponent(arcade.slug)}`}
           className="inline-flex items-center justify-center rounded-lg border border-border-strong bg-elevated px-3 py-1.5 text-xs font-medium text-ink transition hover:border-accent/60 hover:bg-border"
         >
           Open Player
@@ -296,7 +296,7 @@ export function CreateArcadeForm({
           <span className="text-xs font-medium text-muted">URL Slug</span>
           <div className="flex items-center overflow-hidden rounded-xl border border-border-strong bg-elevated focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/25">
             <span className="shrink-0 border-r border-border bg-bg/50 px-2.5 py-2.5 font-mono text-xs text-subtle">
-              /
+              /a/
             </span>
             <input
               type="text"
@@ -315,7 +315,7 @@ export function CreateArcadeForm({
             <span className="block text-[11px] text-subtle">Checking availability…</span>
           ) : slugStatus.state === "available" ? (
             <span className="block text-[11px] text-emerald-300">
-              Available: {host}/{slugStatus.slug}
+              Available: {host}/a/{slugStatus.slug}
             </span>
           ) : slugStatus.state === "unavailable" ? (
             <span className="block text-[11px] text-red-300">{slugStatus.message}</span>

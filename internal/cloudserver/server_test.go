@@ -1047,7 +1047,8 @@ func TestPublicPagesLegalRoutesAndSecurityHeaders(t *testing.T) {
 		{"/", `<script id="stream-cab-config" type="application/json">`},
 		{"/admin", `<script id="stream-cab-config" type="application/json">`},
 		{"/admin/", `<script id="stream-cab-config" type="application/json">`},
-		{"/neon-arcade", `"mode":"player"`},
+		{"/a/neon-arcade", `"mode":"player"`},
+		{"/arcade/neon-arcade", `"mode":"player"`},
 		{"/admin/neon-arcade", `"mode":"admin"`},
 	} {
 		resp, err := noRedirect.Get(ts.URL + tc.path)
@@ -2088,5 +2089,75 @@ func TestArchiveUploadJobs(t *testing.T) {
 	j3, _ := st.GetJob(ctx, "job-uploading")
 	if !j1.Archived || !j2.Archived || j3.Archived {
 		t.Fatalf("unexpected archived flags: done1=%v done2=%v uploading=%v", j1.Archived, j2.Archived, j3.Archived)
+	}
+}
+
+func TestArcadeRouteAliases(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	key, _ := crypto.LoadOrCreateKey("", filepath.Join(dir, "secret.key"))
+	box, _ := crypto.NewBox(key)
+	st, err := cloudstore.OpenSQLite(filepath.Join(dir, "cloud.db"), box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	blobs, err := cloudstore.OpenDiskBlobStore(filepath.Join(dir, "blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blobs.Close()
+
+	if err := st.CreateArcade(ctx, cloudstore.Arcade{
+		Slug:     "alias-arc",
+		Name:     "Alias Arcade",
+		OwnerSub: "sub-owner-a",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := New(st, blobs, nil, Config{
+		PublicBaseURL: "http://cloud.local",
+		SessionTTL:    24 * time.Hour,
+	})
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	if !cloudstore.IsReservedSlug("arcade") || !cloudstore.IsReservedSlug("a") {
+		t.Fatal("expected both 'a' and 'arcade' to be reserved slugs")
+	}
+
+	var firstBody string
+	for _, path := range []string{"/a/alias-arc", "/a/alias-arc/", "/arcade/alias-arc", "/arcade/alias-arc/"} {
+		resp, err := http.Get(ts.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", path, resp.StatusCode)
+		}
+		if !strings.Contains(string(b), `"slug":"alias-arc"`) {
+			t.Fatalf("GET %s missing arcade config slug", path)
+		}
+		if firstBody == "" {
+			firstBody = string(b)
+		} else if string(b) != firstBody {
+			t.Fatalf("GET %s body differed from /a/alias-arc", path)
+		}
+	}
+
+	// Root /{slug} is no longer matched as an arcade, freeing top-level paths.
+	for _, path := range []string{"/alias-arc", "/a/missing-arc", "/arcade/missing-arc"} {
+		resp, err := http.Get(ts.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET %s status = %d, want 404", path, resp.StatusCode)
+		}
 	}
 }

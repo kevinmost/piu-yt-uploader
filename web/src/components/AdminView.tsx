@@ -276,7 +276,7 @@ export function AdminView({
   }, [loadOverview]);
 
   const effectivePublicURL = trimTrailingSlash(publicURL || baseUrl || window.location.origin);
-  const shareablePlayerURL = `${effectivePublicURL}/${encodeURIComponent(slug)}`;
+  const shareablePlayerURL = `${effectivePublicURL}/a/${encodeURIComponent(slug)}`;
   const installCommand = `irm https://raw.githubusercontent.com/${githubRepo || "kevinmost/stream-cab"}/main/scripts/install-daemon.ps1 | iex`;
 
   const flashCopy = async (text: string, setFlag: (v: boolean) => void) => {
@@ -683,7 +683,7 @@ export function AdminView({
     const displayName = arcade?.name || slug;
     if (
       !window.confirm(
-        `Permanently delete arcade "${displayName}" (${slug}) and all of its cabs? Players will no longer be able to open /${slug}.`,
+        `Permanently delete arcade "${displayName}" (${slug}) and all of its cabs? Players will no longer be able to open /a/${slug}.`,
       )
     ) {
       return;
@@ -847,7 +847,7 @@ export function AdminView({
           <div className="text-sm font-semibold text-ink">Player Link</div>
           <div className="flex items-center gap-2">
             <a
-              href={`/${encodeURIComponent(slug)}`}
+              href={`/a/${encodeURIComponent(slug)}`}
               className="rounded-lg border border-border bg-bg px-3 py-1 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink"
             >
               Open Player View
@@ -1695,7 +1695,7 @@ export function AdminView({
               <h2 className="text-base font-semibold text-red-200">Delete Arcade</h2>
               <p className="text-xs leading-relaxed text-muted">
                 Permanently delete <strong className="font-semibold text-ink">{arcade?.name || slug}</strong>{" "}
-                (<code className="font-mono text-[11px] text-subtle">/{slug}</code>) and all of its cabs.
+                (<code className="font-mono text-[11px] text-subtle">/a/{slug}</code>) and all of its cabs.
                 Players will no longer be able to access this arcade, and daemon tokens will stop working.
               </p>
             </div>

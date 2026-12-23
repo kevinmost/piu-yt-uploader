@@ -27,6 +27,7 @@ var (
 		"favicon.ico": {},
 		"favicon.svg": {},
 		"a":           {},
+		"arcade":      {},
 		"manage":      {},
 		"daemon":      {},
 	}

@@ -282,7 +282,7 @@ function SuperAdminApp() {
   async function handleDeleteArcade(arcade: PlatformArcadeSummary) {
     if (
       !window.confirm(
-        `Permanently delete arcade "${arcade.name || arcade.slug}" (${arcade.slug})? Its configuration will be removed and players will no longer be able to open /${arcade.slug}.`,
+        `Permanently delete arcade "${arcade.name || arcade.slug}" (${arcade.slug})? Its configuration will be removed and players will no longer be able to open /a/${arcade.slug}.`,
       )
     ) {
       return;
@@ -568,7 +568,7 @@ function SuperAdminApp() {
                       if (msg) setStatus("");
                     }}
                     onCreated={(arcade) => {
-                      setStatus(`Created arcade "${arcade.name || arcade.slug}" (/${arcade.slug}).`);
+                      setStatus(`Created arcade "${arcade.name || arcade.slug}" (/a/${arcade.slug}).`);
                       void loadMe();
                     }}
                   />

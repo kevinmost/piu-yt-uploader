@@ -721,7 +721,11 @@ export function PlayerView({
 
   const status = cabStatusDisplay(selectedCab);
   const connectYouTubeRequired = !youtubeConnected || needsReconnect;
-  const connectHref = arcadeLoginURL(slug, `/${encodeURIComponent(slug)}`, "youtube");
+  const connectHref = arcadeLoginURL(
+    slug,
+    window.location.pathname || `/a/${encodeURIComponent(slug)}`,
+    "youtube",
+  );
 
   return (
     <div className="space-y-6">
