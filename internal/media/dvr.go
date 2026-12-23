@@ -536,7 +536,8 @@ func (m *DVRManager) PruneCaches(maxClipAge time.Duration) {
 		return strings.HasSuffix(strings.ToLower(name), ".mp4")
 	})
 	pruneMatchingFiles(m.spritesDir, now.Add(-(m.retention + 2*time.Hour)), func(name string) bool {
-		return strings.HasSuffix(strings.ToLower(name), ".jpg")
+		lower := strings.ToLower(name)
+		return strings.HasSuffix(lower, ".jpg") || strings.HasSuffix(lower, ".wave")
 	})
 	pruneMatchingFiles(m.tempDir, now.Add(-1*time.Hour), func(name string) bool {
 		lower := strings.ToLower(name)

@@ -166,6 +166,8 @@ export interface DVRChunkItem {
   sprite_tile_h: number;
   sprite_interval_sec: number;
   sprite_frames: number;
+  waveform_peaks?: string;
+  waveform_interval_ms?: number;
 }
 
 export interface CabTimelineResponse {

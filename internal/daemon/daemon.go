@@ -83,6 +83,8 @@ type Daemon struct {
 	mu                sync.Mutex
 	spriteCache       map[string]uploadedSprite
 	spriteFailUntil   map[string]time.Time
+	waveformCache     map[string]media.WaveformResult
+	waveformFailUntil map[string]time.Time
 	activeClips       map[string]struct{}
 	activeJobs        map[string]struct{}
 	activeCmds        map[string]struct{}
@@ -146,6 +148,8 @@ func New(cfg Config, obsCtrl OBSController, dvr *media.DVRManager, uploader *you
 		multipartRetryBackoff: time.Second,
 		spriteCache:           make(map[string]uploadedSprite),
 		spriteFailUntil:       make(map[string]time.Time),
+		waveformCache:         make(map[string]media.WaveformResult),
+		waveformFailUntil:     make(map[string]time.Time),
 		activeClips:           make(map[string]struct{}),
 		activeJobs:            make(map[string]struct{}),
 		activeCmds:            make(map[string]struct{}),
@@ -338,23 +342,25 @@ type spritePresignResponse struct {
 }
 
 type timelineChunkPayload struct {
-	ID                string    `json:"id"`
-	Filename          string    `json:"filename"`
-	StartTime         time.Time `json:"start_time"`
-	EndTime           time.Time `json:"end_time"`
-	DurationSec       float64   `json:"duration_sec"`
-	SizeBytes         int64     `json:"size_bytes"`
-	SpriteBlobKey     string    `json:"sprite_blob_key"`
-	SpriteCols        int       `json:"sprite_cols"`
-	SpriteRows        int       `json:"sprite_rows"`
-	SpriteTileW       int       `json:"sprite_tile_w"`
-	SpriteTileH       int       `json:"sprite_tile_h"`
-	SpriteIntervalSec int       `json:"sprite_interval_sec"`
-	SpriteFrames      int       `json:"sprite_frames"`
+	ID                 string    `json:"id"`
+	Filename           string    `json:"filename"`
+	StartTime          time.Time `json:"start_time"`
+	EndTime            time.Time `json:"end_time"`
+	DurationSec        float64   `json:"duration_sec"`
+	SizeBytes          int64     `json:"size_bytes"`
+	SpriteBlobKey      string    `json:"sprite_blob_key"`
+	SpriteCols         int       `json:"sprite_cols"`
+	SpriteRows         int       `json:"sprite_rows"`
+	SpriteTileW        int       `json:"sprite_tile_w"`
+	SpriteTileH        int       `json:"sprite_tile_h"`
+	SpriteIntervalSec  int       `json:"sprite_interval_sec"`
+	SpriteFrames       int       `json:"sprite_frames"`
+	WaveformPeaks      string    `json:"waveform_peaks,omitempty"`
+	WaveformIntervalMs int       `json:"waveform_interval_ms,omitempty"`
 }
 
-// SyncDVR scans finalized local DVR chunks, generates/uploads missing 5-second JPEG sprite sheets,
-// and pushes the full rolling chunk manifest to Cloud Run.
+// SyncDVR scans finalized local DVR chunks, generates/uploads missing 5-second JPEG sprite sheets
+// and compact audio waveform peaks, and pushes the full rolling chunk manifest to Cloud Run.
 func (d *Daemon) SyncDVR(ctx context.Context) {
 	if d.dvr == nil {
 		return
@@ -393,6 +399,8 @@ func (d *Daemon) SyncDVR(ctx context.Context) {
 		d.mu.Lock()
 		sp, cached := d.spriteCache[chunk.ID]
 		failUntil := d.spriteFailUntil[chunk.ID]
+		wf, wfCached := d.waveformCache[chunk.ID]
+		wfFailUntil := d.waveformFailUntil[chunk.ID]
 		d.mu.Unlock()
 
 		if !cached && (failUntil.IsZero() || !time.Now().Before(failUntil)) {
@@ -426,20 +434,38 @@ func (d *Daemon) SyncDVR(ctx context.Context) {
 			}
 		}
 
+		if !wfCached && (wfFailUntil.IsZero() || !time.Now().Before(wfFailUntil)) {
+			extracted, wfErr := d.dvr.EnsureWaveform(ctx, chunk)
+			if wfErr != nil {
+				d.mu.Lock()
+				d.waveformFailUntil[chunk.ID] = time.Now().Add(spriteFailureCooldown)
+				d.mu.Unlock()
+				d.logger.Debug("Failed to generate chunk audio waveform", "chunk_id", chunk.ID, "file", chunk.Filename, "retry_in", spriteFailureCooldown.String(), "err", wfErr)
+			} else {
+				wf = extracted
+				d.mu.Lock()
+				delete(d.waveformFailUntil, chunk.ID)
+				d.waveformCache[chunk.ID] = wf
+				d.mu.Unlock()
+			}
+		}
+
 		manifest = append(manifest, timelineChunkPayload{
-			ID:                chunk.ID,
-			Filename:          chunk.Filename,
-			StartTime:         chunk.StartTime.UTC(),
-			EndTime:           chunk.EndTime.UTC(),
-			DurationSec:       chunk.DurationSec,
-			SizeBytes:         chunk.SizeBytes,
-			SpriteBlobKey:     sp.blobKey,
-			SpriteCols:        sp.cols,
-			SpriteRows:        sp.rows,
-			SpriteTileW:       sp.tileW,
-			SpriteTileH:       sp.tileH,
-			SpriteIntervalSec: sp.intervalSec,
-			SpriteFrames:      sp.frames,
+			ID:                 chunk.ID,
+			Filename:           chunk.Filename,
+			StartTime:          chunk.StartTime.UTC(),
+			EndTime:            chunk.EndTime.UTC(),
+			DurationSec:        chunk.DurationSec,
+			SizeBytes:          chunk.SizeBytes,
+			SpriteBlobKey:      sp.blobKey,
+			SpriteCols:         sp.cols,
+			SpriteRows:         sp.rows,
+			SpriteTileW:        sp.tileW,
+			SpriteTileH:        sp.tileH,
+			SpriteIntervalSec:  sp.intervalSec,
+			SpriteFrames:       sp.frames,
+			WaveformPeaks:      wf.PeaksBase64,
+			WaveformIntervalMs: wf.IntervalMs,
 		})
 	}
 
@@ -457,6 +483,16 @@ func (d *Daemon) SyncDVR(ctx context.Context) {
 	for id := range d.spriteFailUntil {
 		if _, ok := present[id]; !ok {
 			delete(d.spriteFailUntil, id)
+		}
+	}
+	for id := range d.waveformCache {
+		if _, ok := present[id]; !ok {
+			delete(d.waveformCache, id)
+		}
+	}
+	for id := range d.waveformFailUntil {
+		if _, ok := present[id]; !ok {
+			delete(d.waveformFailUntil, id)
 		}
 	}
 	d.mu.Unlock()

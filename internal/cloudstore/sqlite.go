@@ -1158,8 +1158,10 @@ type sqliteDVRChunkMeta struct {
 	SpriteRows        int       `json:"sprite_rows"`
 	SpriteTileW       int       `json:"sprite_tile_w"`
 	SpriteTileH       int       `json:"sprite_tile_h"`
-	SpriteIntervalSec int       `json:"sprite_interval_sec"`
-	SpriteFrames      int       `json:"sprite_frames"`
+	SpriteIntervalSec  int       `json:"sprite_interval_sec"`
+	SpriteFrames       int       `json:"sprite_frames"`
+	WaveformPeaks      string    `json:"waveform_peaks,omitempty"`
+	WaveformIntervalMs int       `json:"waveform_interval_ms,omitempty"`
 }
 
 func (s *SQLiteStore) UpsertCabTimeline(ctx context.Context, tl CabTimeline) error {
@@ -1170,19 +1172,21 @@ func (s *SQLiteStore) UpsertCabTimeline(ctx context.Context, tl CabTimeline) err
 	rawChunks := make([]sqliteDVRChunkMeta, len(tl.Chunks))
 	for i, ch := range tl.Chunks {
 		rawChunks[i] = sqliteDVRChunkMeta{
-			ID:                ch.ID,
-			Filename:          ch.Filename,
-			StartTime:         ch.StartTime.UTC(),
-			EndTime:           ch.EndTime.UTC(),
-			DurationSec:       ch.DurationSec,
-			SizeBytes:         ch.SizeBytes,
-			SpriteBlobKey:     ch.SpriteBlobKey,
-			SpriteCols:        ch.SpriteCols,
-			SpriteRows:        ch.SpriteRows,
-			SpriteTileW:       ch.SpriteTileW,
-			SpriteTileH:       ch.SpriteTileH,
-			SpriteIntervalSec: ch.SpriteIntervalSec,
-			SpriteFrames:      ch.SpriteFrames,
+			ID:                 ch.ID,
+			Filename:           ch.Filename,
+			StartTime:          ch.StartTime.UTC(),
+			EndTime:            ch.EndTime.UTC(),
+			DurationSec:        ch.DurationSec,
+			SizeBytes:          ch.SizeBytes,
+			SpriteBlobKey:      ch.SpriteBlobKey,
+			SpriteCols:         ch.SpriteCols,
+			SpriteRows:         ch.SpriteRows,
+			SpriteTileW:        ch.SpriteTileW,
+			SpriteTileH:        ch.SpriteTileH,
+			SpriteIntervalSec:  ch.SpriteIntervalSec,
+			SpriteFrames:       ch.SpriteFrames,
+			WaveformPeaks:      ch.WaveformPeaks,
+			WaveformIntervalMs: ch.WaveformIntervalMs,
 		}
 	}
 	chunksJSON, err := json.Marshal(rawChunks)
@@ -1225,19 +1229,21 @@ FROM cab_timelines WHERE cab_id = ?`, cabID).Scan(&tl.CabID, &tl.ArcadeSlug, &ch
 	tl.Chunks = make([]DVRChunkMeta, len(rawChunks))
 	for i, ch := range rawChunks {
 		tl.Chunks[i] = DVRChunkMeta{
-			ID:                ch.ID,
-			Filename:          ch.Filename,
-			StartTime:         ch.StartTime.UTC(),
-			EndTime:           ch.EndTime.UTC(),
-			DurationSec:       ch.DurationSec,
-			SizeBytes:         ch.SizeBytes,
-			SpriteBlobKey:     ch.SpriteBlobKey,
-			SpriteCols:        ch.SpriteCols,
-			SpriteRows:        ch.SpriteRows,
-			SpriteTileW:       ch.SpriteTileW,
-			SpriteTileH:       ch.SpriteTileH,
-			SpriteIntervalSec: ch.SpriteIntervalSec,
-			SpriteFrames:      ch.SpriteFrames,
+			ID:                 ch.ID,
+			Filename:           ch.Filename,
+			StartTime:          ch.StartTime.UTC(),
+			EndTime:            ch.EndTime.UTC(),
+			DurationSec:        ch.DurationSec,
+			SizeBytes:          ch.SizeBytes,
+			SpriteBlobKey:      ch.SpriteBlobKey,
+			SpriteCols:         ch.SpriteCols,
+			SpriteRows:         ch.SpriteRows,
+			SpriteTileW:        ch.SpriteTileW,
+			SpriteTileH:        ch.SpriteTileH,
+			SpriteIntervalSec:  ch.SpriteIntervalSec,
+			SpriteFrames:       ch.SpriteFrames,
+			WaveformPeaks:      ch.WaveformPeaks,
+			WaveformIntervalMs: ch.WaveformIntervalMs,
 		}
 	}
 	tl.UpdatedAt = fromUnixNano(updated)

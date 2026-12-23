@@ -35,10 +35,55 @@ interface ParsedChunk {
   endMs: number;
 }
 
+interface WaveformChunk {
+  startMs: number;
+  endMs: number;
+  intervalMs: number;
+  peaks: Uint8Array;
+}
+
 const MIN_CLIP_MS = 5_000;
 const NUDGE_MS = 5_000;
 const DEFAULT_SELECTION_MS = 5 * 60_000;
 const YOUTUBE_UNVERIFIED_LIMIT_SEC = 895; // 14:55
+const MAX_CANVAS_CSS_WIDTH = 8192;
+const WAVEFORM_HEIGHT_PX = 48;
+const TICK_INTERVALS_MS = [
+  30_000,
+  60_000,
+  2 * 60_000,
+  5 * 60_000,
+  10 * 60_000,
+  15 * 60_000,
+  30 * 60_000,
+  60 * 60_000,
+];
+
+function decodeWaveformBase64(b64?: string): Uint8Array | null {
+  if (!b64) return null;
+  try {
+    const bin = window.atob(b64);
+    if (bin.length === 0) return null;
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function pickTickIntervalMs(spanMs: number, trackWidthPx: number): number {
+  if (spanMs <= 0 || trackWidthPx <= 0) return 60_000;
+  const maxTicks = Math.max(2, Math.floor(trackWidthPx / 95));
+  for (const candidate of TICK_INTERVALS_MS) {
+    if (spanMs / candidate <= maxTicks) {
+      return candidate;
+    }
+  }
+  return TICK_INTERVALS_MS[TICK_INTERVALS_MS.length - 1];
+}
 
 const PRESETS: { label: string; ms: number }[] = [
   { label: "Last 2m", ms: 2 * 60_000 },
@@ -170,11 +215,49 @@ export function DvrTimeline({
   const [hoverMs, setHoverMs] = useState<number | null>(null);
   const [pinnedPreview, setPinnedPreview] = useState<"start" | "end">("end");
   const [validationError, setValidationError] = useState("");
+  const [zoom, setZoom] = useState(1);
+  const [viewportWidth, setViewportWidth] = useState(720);
+
+  const maxZoom = useMemo(
+    () => (spanMs > 0 ? clamp(Math.ceil(spanMs / (5 * 60_000)), 1, 48) : 1),
+    [spanMs],
+  );
+  const clampedZoom = clamp(zoom, 1, maxZoom);
+  const innerTrackWidthPx = Math.max(viewportWidth, Math.round(viewportWidth * clampedZoom));
 
   const initializedCabRef = useRef<string>("");
   const prevMaxEndMsRef = useRef<number>(0);
   const lastLiveSyncSeqRef = useRef<number>(liveSyncSeq);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
   const trackRef = useRef<HTMLDivElement | null>(null);
+  const waveformCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  // Observe scroll viewport width for crisp waveform canvas sizing, ruler ticks, and filmstrip tile density.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const measure = () => {
+      const w = el.clientWidth;
+      if (w > 0) setViewportWidth(w);
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [parsedChunks.length]);
+
+  const scrollToTimestamp = (targetMs: number, align: "center" | "end" = "center") => {
+    const el = scrollRef.current;
+    if (!el || spanMs <= 0 || clampedZoom <= 1) return;
+    const totalW = el.scrollWidth;
+    const viewW = el.clientWidth;
+    if (totalW <= viewW) return;
+    const ratio = clamp((targetMs - minStartMs) / spanMs, 0, 1);
+    const targetX = ratio * totalW;
+    const nextLeft = align === "end" ? targetX - viewW + 24 : targetX - viewW / 2;
+    el.scrollTo({ left: clamp(nextLeft, 0, totalW - viewW), behavior: "smooth" });
+  };
 
   // Initialize selection to the last 5 minutes when opening a cab (or when first chunks arrive),
   // snap the end scrubber to the latest captured frame when a live sync completes (or when already
@@ -186,6 +269,7 @@ export function DvrTimeline({
       lastLiveSyncSeqRef.current = liveSyncSeq;
       setStartMs(0);
       setEndMs(0);
+      setZoom(1);
       return;
     }
 
@@ -197,6 +281,7 @@ export function DvrTimeline({
       const nextStart = Math.max(minStartMs, nextEnd - DEFAULT_SELECTION_MS);
       setStartMs(nextStart);
       setEndMs(nextEnd);
+      setZoom(1);
       setPinnedPreview("end");
       setCustomTitle("");
       setValidationError("");
@@ -224,7 +309,9 @@ export function DvrTimeline({
     });
     if (liveSyncTriggered) {
       setPinnedPreview("end");
+      window.requestAnimationFrame(() => scrollToTimestamp(maxEndMs, "end"));
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cab.id, liveSyncSeq, maxEndMs, minSelectionMs, minStartMs, parsedChunks.length]);
 
   const effectiveStartMs =
@@ -233,6 +320,157 @@ export function DvrTimeline({
     parsedChunks.length > 0 ? clamp(endMs, effectiveStartMs, maxEndMs) : 0;
   const selectedSec = Math.max(0, (effectiveEndMs - effectiveStartMs) / 1000);
   const exceedsUnverifiedLimit = selectedSec > YOUTUBE_UNVERIFIED_LIMIT_SEC;
+
+  // Decode base64 waveform peaks per chunk once per manifest update.
+  const waveformData = useMemo(() => {
+    const list: WaveformChunk[] = [];
+    let maxPeak = 0;
+    for (const item of parsedChunks) {
+      const peaks = decodeWaveformBase64(item.chunk.waveform_peaks);
+      if (!peaks || peaks.length === 0) continue;
+      for (let i = 0; i < peaks.length; i += 1) {
+        if (peaks[i] > maxPeak) maxPeak = peaks[i];
+      }
+      list.push({
+        startMs: item.startMs,
+        endMs: item.endMs,
+        intervalMs:
+          item.chunk.waveform_interval_ms && item.chunk.waveform_interval_ms > 0
+            ? item.chunk.waveform_interval_ms
+            : 500,
+        peaks,
+      });
+    }
+    return {
+      chunks: list,
+      hasAny: list.length > 0,
+      normCeiling: Math.max(maxPeak, 64),
+    };
+  }, [parsedChunks]);
+
+  // Draw mirrored YouTube-style audio waveform onto the canvas spanning the zoomed track.
+  useEffect(() => {
+    const canvas = waveformCanvasRef.current;
+    if (!canvas || parsedChunks.length === 0 || spanMs <= 0) return;
+
+    const cssWidth = Math.max(1, Math.min(innerTrackWidthPx, MAX_CANVAS_CSS_WIDTH));
+    const cssHeight = WAVEFORM_HEIGHT_PX;
+    const dpr = Math.min(typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1, 2);
+
+    const targetW = Math.round(cssWidth * dpr);
+    const targetH = Math.round(cssHeight * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssWidth, cssHeight);
+
+    const midY = cssHeight / 2;
+    const maxAmp = midY - 3;
+
+    // Subtle baseline across covered chunk segments (gaps remain dark/transparent).
+    ctx.fillStyle = "rgba(148, 163, 184, 0.22)";
+    for (const item of parsedChunks) {
+      const x0 = ((item.startMs - minStartMs) / spanMs) * cssWidth;
+      const x1 = ((item.endMs - minStartMs) / spanMs) * cssWidth;
+      ctx.fillRect(x0, midY - 0.5, Math.max(1, x1 - x0), 1);
+    }
+
+    if (!waveformData.hasAny) return;
+
+    const stride = cssWidth > 3200 ? 3 : 2;
+    const barW = stride === 3 ? 2 : 1;
+    let chunkCursor = 0;
+
+    for (let x = 0; x < cssWidth; x += stride) {
+      const t0 = minStartMs + (x / cssWidth) * spanMs;
+      const t1 = minStartMs + ((x + stride) / cssWidth) * spanMs;
+
+      while (chunkCursor < waveformData.chunks.length && waveformData.chunks[chunkCursor].endMs < t0) {
+        chunkCursor += 1;
+      }
+
+      let peak = -1;
+      for (let cIdx = chunkCursor; cIdx < waveformData.chunks.length; cIdx += 1) {
+        const wc = waveformData.chunks[cIdx];
+        if (wc.startMs > t1) break;
+        const i0 = Math.max(0, Math.floor((t0 - wc.startMs) / wc.intervalMs));
+        const i1 = Math.min(wc.peaks.length - 1, Math.floor((t1 - wc.startMs) / wc.intervalMs));
+        for (let i = i0; i <= i1; i += 1) {
+          if (wc.peaks[i] > peak) peak = wc.peaks[i];
+        }
+      }
+
+      if (peak < 0) continue;
+
+      const tMid = (t0 + t1) / 2;
+      const inSelection = tMid >= effectiveStartMs && tMid <= effectiveEndMs;
+      ctx.fillStyle = inSelection ? "#a5b4fc" : "rgba(148, 163, 184, 0.42)";
+
+      const amp = Math.max(1, (peak / waveformData.normCeiling) * maxAmp);
+      ctx.fillRect(x, midY - amp, barW, amp * 2);
+    }
+  }, [effectiveEndMs, effectiveStartMs, innerTrackWidthPx, minStartMs, parsedChunks, spanMs, waveformData]);
+
+  // Pre-slice inline thumbnail filmstrip tiles using existing 5s R2 sprite sheets.
+  const filmstripTiles = useMemo(() => {
+    if (parsedChunks.length === 0 || spanMs <= 0) return [];
+    const tileCount = clamp(Math.ceil(innerTrackWidthPx / 78), 6, 160);
+    const tiles: { key: number; style: CSSProperties | undefined }[] = [];
+    for (let i = 0; i < tileCount; i += 1) {
+      const ts = minStartMs + ((i + 0.5) / tileCount) * spanMs;
+      tiles.push({ key: i, style: spriteStyle(ts, chunks) || undefined });
+    }
+    return tiles;
+  }, [chunks, innerTrackWidthPx, minStartMs, parsedChunks.length, spanMs]);
+
+  // Adaptive ruler ticks along the top edge of the inner zoomed track.
+  const rulerTicks = useMemo(() => {
+    if (parsedChunks.length === 0 || spanMs <= 0) return [];
+    const interval = pickTickIntervalMs(spanMs, innerTrackWidthPx);
+    const first = Math.ceil(minStartMs / interval) * interval;
+    const ticks: { ts: number; pct: number }[] = [];
+    for (let ts = first; ts <= maxEndMs; ts += interval) {
+      const pct = ((ts - minStartMs) / spanMs) * 100;
+      if (pct >= 0 && pct <= 100) {
+        ticks.push({ ts, pct });
+      }
+    }
+    return ticks;
+  }, [innerTrackWidthPx, maxEndMs, minStartMs, parsedChunks.length, spanMs]);
+
+  const setZoomAnchored = (nextZoomRaw: number, anchorTsOverride?: number) => {
+    const nextZoom = clamp(Math.round(nextZoomRaw * 4) / 4, 1, maxZoom);
+    if (nextZoom === clampedZoom) return;
+    const el = scrollRef.current;
+    const anchorMs =
+      anchorTsOverride !== undefined
+        ? anchorTsOverride
+        : pinnedPreview === "start"
+          ? effectiveStartMs
+          : effectiveEndMs;
+    const prevRatio = spanMs > 0 ? clamp((anchorMs - minStartMs) / spanMs, 0, 1) : 0;
+    const prevViewportOffset =
+      el && el.scrollWidth > 0 ? prevRatio * el.scrollWidth - el.scrollLeft : (el?.clientWidth ?? viewportWidth) / 2;
+
+    setZoom(nextZoom);
+    window.requestAnimationFrame(() => {
+      const node = scrollRef.current;
+      if (!node) return;
+      if (nextZoom <= 1) {
+        node.scrollLeft = 0;
+        return;
+      }
+      const nextScrollW = node.scrollWidth;
+      const nextLeft = prevRatio * nextScrollW - prevViewportOffset;
+      node.scrollLeft = clamp(nextLeft, 0, Math.max(0, nextScrollW - node.clientWidth));
+    });
+  };
 
   const canSplit =
     cab.online && cab.obs_connected && cab.recording_active && cab.split_supported && !splitting;
@@ -308,6 +546,11 @@ export function DvrTimeline({
     const target = e.target as HTMLElement | null;
     const handleAttr = target?.closest("[data-handle]")?.getAttribute("data-handle");
 
+    // When zoomed in on touch, allow single-finger horizontal pan unless grabbing a handle directly.
+    if (e.pointerType === "touch" && clampedZoom > 1 && handleAttr !== "start" && handleAttr !== "end") {
+      return;
+    }
+
     const ts = timeFromClientX(e.clientX);
     let chosen: "start" | "end";
     if (handleAttr === "start" || handleAttr === "end") {
@@ -365,6 +608,14 @@ export function DvrTimeline({
     }
   };
 
+  const handleViewportWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if ((!e.ctrlKey && !e.metaKey) || maxZoom <= 1) return;
+    e.preventDefault();
+    const anchorTs = timeFromClientX(e.clientX);
+    const factor = e.deltaY < 0 ? 1.3 : 1 / 1.3;
+    setZoomAnchored(clampedZoom * factor, anchorTs);
+  };
+
   const applyPreset = (durationMs: number) => {
     if (parsedChunks.length === 0) return;
     const nextEnd = maxEndMs;
@@ -373,6 +624,9 @@ export function DvrTimeline({
     setEndMs(nextEnd);
     setPinnedPreview("start");
     setValidationError("");
+    if (clampedZoom > 1) {
+      window.requestAnimationFrame(() => scrollToTimestamp(nextEnd, "end"));
+    }
   };
 
   const handleSubmitExtract = async () => {
@@ -394,7 +648,7 @@ export function DvrTimeline({
   const startPct = spanMs > 0 ? ((effectiveStartMs - minStartMs) / spanMs) * 100 : 0;
   const endPct = spanMs > 0 ? ((effectiveEndMs - minStartMs) / spanMs) * 100 : 100;
   const hoverPct = hoverMs !== null && spanMs > 0 ? ((hoverMs - minStartMs) / spanMs) * 100 : null;
-  const midMs = minStartMs + spanMs / 2;
+  const visibleViewSec = spanMs > 0 ? spanMs / clampedZoom / 1000 : 0;
 
   const bufferSummary =
     cab.dvr_chunk_count > 0
@@ -587,99 +841,230 @@ export function DvrTimeline({
             </button>
           </div>
 
-          {/* Interactive dual-range timeline bar */}
-          <div className="space-y-1.5 pt-1">
-            <div
-              ref={trackRef}
-              role="group"
-              aria-label="DVR timeline range selector"
-              onPointerDown={handleTrackPointerDown}
-              onPointerMove={handleTrackPointerMove}
-              onPointerUp={handleTrackPointerUp}
-              onPointerCancel={handleTrackPointerUp}
-              onPointerLeave={() => {
-                if (!activeDrag) setHoverMs(null);
-              }}
-              className="relative h-12 touch-none select-none rounded-xl border border-border-strong bg-bg px-0 py-1.5 cursor-crosshair"
-            >
-              {/* Chunk coverage segments */}
-              <div className="pointer-events-none absolute inset-x-0 top-2 bottom-2 overflow-hidden rounded-lg">
-                {parsedChunks.map((item) => {
-                  const left = spanMs > 0 ? ((item.startMs - minStartMs) / spanMs) * 100 : 0;
-                  const width =
-                    spanMs > 0 ? Math.max(0.35, ((item.endMs - item.startMs) / spanMs) * 100) : 100;
-                  return (
-                    <div
-                      key={item.chunk.id}
-                      className="absolute inset-y-0 border-r border-bg/70 bg-elevated/95"
-                      style={{ left: `${left}%`, width: `${width}%` }}
-                    />
-                  );
-                })}
+          {/* YouTube-Studio-style zoomable dual-lane scrubber (audio waveform + inline thumbnail filmstrip) */}
+          <div className="space-y-2 pt-1">
+            {/* Compact zoom toolbar */}
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted">
+              <div className="flex items-center gap-2">
+                <span className="font-mono text-ink/90">
+                  {clampedZoom <= 1
+                    ? `Full ${formatSpanDuration(spanMs / 1000)}`
+                    : `Zoom ${clampedZoom.toFixed(clampedZoom % 1 === 0 ? 0 : 1)}× · ~${formatSpanDuration(visibleViewSec)} view`}
+                </span>
+                {clampedZoom > 1 ? (
+                  <button
+                    type="button"
+                    onClick={() => setZoomAnchored(1)}
+                    className="rounded-md border border-border bg-bg px-2 py-0.5 text-[11px] font-medium text-muted transition hover:border-border-strong hover:text-ink"
+                  >
+                    Reset
+                  </button>
+                ) : null}
               </div>
 
-              {/* Selected range highlight */}
-              <div
-                className="pointer-events-none absolute top-1.5 bottom-1.5 border-y-2 border-indigo-400/90 bg-indigo-500/25"
-                style={{
-                  left: `${startPct}%`,
-                  width: `${Math.max(0.5, endPct - startPct)}%`,
-                }}
-              />
-
-              {/* Hover scrub cursor */}
-              {hoverPct !== null && !activeDrag ? (
-                <div
-                  className="pointer-events-none absolute inset-y-0 w-0.5 bg-white/75"
-                  style={{ left: `${hoverPct}%` }}
-                />
+              {maxZoom > 1 ? (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    aria-label="Zoom out timeline"
+                    disabled={clampedZoom <= 1}
+                    onClick={() => setZoomAnchored(clampedZoom / 1.5)}
+                    className="flex h-6 w-6 items-center justify-center rounded-md border border-border bg-bg text-ink transition hover:border-border-strong disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                      <circle cx="11" cy="11" r="7" />
+                      <path d="M21 21l-4.35-4.35M8 11h6" strokeLinecap="round" />
+                    </svg>
+                  </button>
+                  <input
+                    type="range"
+                    aria-label="Timeline zoom level"
+                    min={1}
+                    max={maxZoom}
+                    step={0.25}
+                    value={clampedZoom}
+                    onChange={(e) => setZoomAnchored(Number(e.target.value))}
+                    className="h-1.5 w-24 cursor-pointer accent-indigo-400 sm:w-32"
+                  />
+                  <button
+                    type="button"
+                    aria-label="Zoom in timeline"
+                    disabled={clampedZoom >= maxZoom}
+                    onClick={() => setZoomAnchored(Math.max(clampedZoom * 1.5, clampedZoom + 0.5))}
+                    className="flex h-6 w-6 items-center justify-center rounded-md border border-border bg-bg text-ink transition hover:border-border-strong disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                      <circle cx="11" cy="11" r="7" />
+                      <path d="M21 21l-4.35-4.35M11 8v6M8 11h6" strokeLinecap="round" />
+                    </svg>
+                  </button>
+                </div>
               ) : null}
+            </div>
 
-              {/* Start handle */}
+            {/* Dual-lane editor container: fixed left icon rail + scrollable zoomed track */}
+            <div className="flex overflow-hidden rounded-xl border border-border-strong bg-bg shadow-inner">
+              {/* Left fixed lane icon rail */}
               <div
-                role="slider"
-                tabIndex={0}
-                data-handle="start"
-                aria-label="Clip start time"
-                aria-valuemin={minStartMs}
-                aria-valuemax={Math.max(minStartMs, effectiveEndMs - minSelectionMs)}
-                aria-valuenow={effectiveStartMs}
-                aria-valuetext={formatClockTime(effectiveStartMs, timezone, true)}
-                onKeyDown={(e) => handleHandleKeyDown("start", e)}
-                style={{ left: `${startPct}%` }}
-                className="absolute top-0 bottom-0 z-10 flex w-6 -translate-x-1/2 items-center justify-center cursor-ew-resize focus:outline-none group"
+                aria-hidden="true"
+                className="flex w-8 shrink-0 flex-col border-r border-border bg-surface/70 select-none"
               >
-                <span className="flex h-full w-2.5 items-center justify-center rounded-full border border-white/80 bg-indigo-500 shadow-md shadow-black/50 transition group-focus-visible:ring-2 group-focus-visible:ring-white">
-                  <span className="h-4 w-0.5 rounded-full bg-white/80" aria-hidden="true" />
-                </span>
+                <div className="h-5 border-b border-border/60" />
+                <div
+                  className="flex h-12 items-center justify-center border-b border-border/60 text-subtle"
+                  title="Audio waveform"
+                >
+                  <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <path d="M9 18V5l12-2v13" strokeLinecap="round" strokeLinejoin="round" />
+                    <circle cx="6" cy="18" r="3" />
+                    <circle cx="18" cy="16" r="3" />
+                  </svg>
+                </div>
+                <div
+                  className="flex h-11 items-center justify-center text-subtle"
+                  title="Video thumbnails"
+                >
+                  <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <rect x="2" y="6" width="14" height="12" rx="2" />
+                    <path d="M16 10l6-3v10l-6-3v-4z" strokeLinejoin="round" />
+                  </svg>
+                </div>
               </div>
 
-              {/* End handle */}
+              {/* Scrollable timeline viewport */}
               <div
-                role="slider"
-                tabIndex={0}
-                data-handle="end"
-                aria-label="Clip end time"
-                aria-valuemin={Math.min(maxEndMs, effectiveStartMs + minSelectionMs)}
-                aria-valuemax={maxEndMs}
-                aria-valuenow={effectiveEndMs}
-                aria-valuetext={formatClockTime(effectiveEndMs, timezone, true)}
-                onKeyDown={(e) => handleHandleKeyDown("end", e)}
-                style={{ left: `${endPct}%` }}
-                className="absolute top-0 bottom-0 z-10 flex w-6 -translate-x-1/2 items-center justify-center cursor-ew-resize focus:outline-none group"
+                ref={scrollRef}
+                onWheel={handleViewportWheel}
+                className={`min-w-0 flex-1 overflow-x-auto overflow-y-hidden ${clampedZoom > 1 ? "touch-pan-x" : ""}`}
               >
-                <span className="flex h-full w-2.5 items-center justify-center rounded-full border border-white/80 bg-emerald-500 shadow-md shadow-black/50 transition group-focus-visible:ring-2 group-focus-visible:ring-white">
-                  <span className="h-4 w-0.5 rounded-full bg-white/80" aria-hidden="true" />
-                </span>
+                <div
+                  style={{ width: `${clampedZoom * 100}%` }}
+                  className="min-w-full select-none"
+                >
+                  {/* Adaptive time axis ruler */}
+                  <div className="relative h-5 border-b border-border/60 bg-bg/90 font-mono text-[10px] text-subtle">
+                    {rulerTicks.map((tick) => (
+                      <div
+                        key={tick.ts}
+                        className="pointer-events-none absolute top-0 bottom-0 flex items-center"
+                        style={{ left: `${tick.pct}%` }}
+                      >
+                        <span className="h-2 w-px bg-border-strong" aria-hidden="true" />
+                        <span className="ml-1 whitespace-nowrap">
+                          {formatClockTime(tick.ts, timezone, false)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Interactive dual-lane track */}
+                  <div
+                    ref={trackRef}
+                    role="group"
+                    aria-label="DVR timeline range selector"
+                    onPointerDown={handleTrackPointerDown}
+                    onPointerMove={handleTrackPointerMove}
+                    onPointerUp={handleTrackPointerUp}
+                    onPointerCancel={handleTrackPointerUp}
+                    onPointerLeave={() => {
+                      if (!activeDrag) setHoverMs(null);
+                    }}
+                    className={`relative cursor-crosshair select-none ${clampedZoom > 1 ? "touch-pan-x" : "touch-none"}`}
+                  >
+                    {/* Lane 1: Audio waveform */}
+                    <div className="relative h-12 w-full overflow-hidden border-b border-border/60 bg-bg">
+                      <canvas
+                        ref={waveformCanvasRef}
+                        aria-hidden="true"
+                        className="pointer-events-none block h-full w-full"
+                      />
+                    </div>
+
+                    {/* Lane 2: Inline thumbnail filmstrip */}
+                    <div className="pointer-events-none relative flex h-11 w-full overflow-hidden bg-black">
+                      {filmstripTiles.map((tile) => (
+                        <div
+                          key={tile.key}
+                          className="h-full min-w-0 flex-1 overflow-hidden border-r border-black/40 bg-black last:border-r-0"
+                          style={tile.style}
+                        />
+                      ))}
+                    </div>
+
+                    {/* Dimmed scrims outside selected range */}
+                    <div
+                      className="pointer-events-none absolute inset-y-0 left-0 bg-black/55"
+                      style={{ width: `${startPct}%` }}
+                    />
+                    <div
+                      className="pointer-events-none absolute inset-y-0 right-0 bg-black/55"
+                      style={{ width: `${Math.max(0, 100 - endPct)}%` }}
+                    />
+
+                    {/* Selected range border frame spanning both lanes */}
+                    <div
+                      className="pointer-events-none absolute inset-y-0 border-y-2 border-indigo-400/90"
+                      style={{
+                        left: `${startPct}%`,
+                        width: `${Math.max(0.5, endPct - startPct)}%`,
+                      }}
+                    />
+
+                    {/* Hover scrub cursor spanning both lanes */}
+                    {hoverPct !== null && !activeDrag ? (
+                      <div
+                        className="pointer-events-none absolute inset-y-0 z-10 w-0.5 bg-white/80"
+                        style={{ left: `${hoverPct}%` }}
+                      />
+                    ) : null}
+
+                    {/* Start handle */}
+                    <div
+                      role="slider"
+                      tabIndex={0}
+                      data-handle="start"
+                      aria-label="Clip start time"
+                      aria-valuemin={minStartMs}
+                      aria-valuemax={Math.max(minStartMs, effectiveEndMs - minSelectionMs)}
+                      aria-valuenow={effectiveStartMs}
+                      aria-valuetext={formatClockTime(effectiveStartMs, timezone, true)}
+                      onKeyDown={(e) => handleHandleKeyDown("start", e)}
+                      style={{ left: `${startPct}%` }}
+                      className="group absolute inset-y-0 z-20 flex w-6 -translate-x-1/2 touch-none cursor-ew-resize items-center justify-center focus:outline-none"
+                    >
+                      <span className="flex h-full w-2.5 items-center justify-center rounded-sm border border-white/85 bg-indigo-500 shadow-md shadow-black/60 transition group-focus-visible:ring-2 group-focus-visible:ring-white">
+                        <span className="h-6 w-0.5 rounded-full bg-white/85" aria-hidden="true" />
+                      </span>
+                    </div>
+
+                    {/* End handle */}
+                    <div
+                      role="slider"
+                      tabIndex={0}
+                      data-handle="end"
+                      aria-label="Clip end time"
+                      aria-valuemin={Math.min(maxEndMs, effectiveStartMs + minSelectionMs)}
+                      aria-valuemax={maxEndMs}
+                      aria-valuenow={effectiveEndMs}
+                      aria-valuetext={formatClockTime(effectiveEndMs, timezone, true)}
+                      onKeyDown={(e) => handleHandleKeyDown("end", e)}
+                      style={{ left: `${endPct}%` }}
+                      className="group absolute inset-y-0 z-20 flex w-6 -translate-x-1/2 touch-none cursor-ew-resize items-center justify-center focus:outline-none"
+                    >
+                      <span className="flex h-full w-2.5 items-center justify-center rounded-sm border border-white/85 bg-emerald-500 shadow-md shadow-black/60 transition group-focus-visible:ring-2 group-focus-visible:ring-white">
+                        <span className="h-6 w-0.5 rounded-full bg-white/85" aria-hidden="true" />
+                      </span>
+                    </div>
+                  </div>
+                </div>
               </div>
             </div>
 
-            {/* Time axis ticks */}
-            <div className="flex items-center justify-between font-mono text-[11px] text-subtle">
-              <span>{formatClockTime(minStartMs, timezone, false)}</span>
-              <span>{formatClockTime(midMs, timezone, false)}</span>
-              <span>{formatClockTime(maxEndMs, timezone, false)}</span>
-            </div>
+            {!waveformData.hasAny ? (
+              <p className="text-[11px] text-subtle">
+                Audio waveform appears automatically as new chunks finish recording.
+              </p>
+            ) : null}
           </div>
 
           {/* Fine -5s / +5s nudge controls & selected duration badge */}

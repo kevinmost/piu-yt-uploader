@@ -33,7 +33,7 @@ Windows OBS PC (stream-cab-daemon.exe)
 ## Features
 
 - **Zero Google PII:** Sign-in requests `openid` only (not `email` or `profile`). Accounts are keyed by opaque Google `sub` identifiers, and players pick a display name per cabinet.
-- **Continuous 6-hour DVR timeline:** Scrub across auto-split `.mkv` chunks using fast, low-bandwidth 5-second JPEG sprite sheets. Tap **Flush Live Now** to split and index a set that just ended.
+- **Continuous 6-hour DVR timeline:** Scrub across auto-split `.mkv` chunks using a zoomable dual-lane editor with a mirrored **audio waveform** (spotting song intros and gaps at a glance) and an inline **thumbnail filmstrip** built from 5-second JPEG sprite sheets. Tap **Flush Live Now** to split and index a set that just ended.
 - **Private 24-hour MP4 clips:** Drag Start/End handles (or tap **Last 2m / 5m / 15m / 30m** presets) to extract a lossless MP4 clip stored privately in Cloudflare R2 with automatic 24-hour expiration.
 - **No length cap:** Extract and download clips of any length inside your cab's retention window; the UI shows an amber warning above `14:55` because unverified YouTube accounts cap uploads at 15 minutes.
 - **Optional direct YouTube upload:** Connect `youtube.upload` only when you want to send a clip directly to your channel as `unlisted`. Raw video streams directly from the arcade PC to YouTube using a short-lived upload token minted per job.

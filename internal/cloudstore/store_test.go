@@ -445,8 +445,10 @@ func TestSQLiteCabsMembersAndTimeline(t *testing.T) {
 			SpriteRows:        6,
 			SpriteTileW:       240,
 			SpriteTileH:       135,
-			SpriteIntervalSec: 5,
-			SpriteFrames:      60,
+			SpriteIntervalSec:  5,
+			SpriteFrames:       60,
+			WaveformPeaks:      "AP8AgA==",
+			WaveformIntervalMs: 500,
 		}},
 	}
 	if err := st.UpsertCabTimeline(ctx, tl); err != nil {
@@ -455,6 +457,9 @@ func TestSQLiteCabsMembersAndTimeline(t *testing.T) {
 	gotTL, err := st.GetCabTimeline(ctx, "cab-1")
 	if err != nil || len(gotTL.Chunks) != 1 || gotTL.Chunks[0].SpriteBlobKey != "arcade-a/cab-1/sprites/chunk-1.jpg" {
 		t.Fatalf("GetCabTimeline = (%+v, %v)", gotTL, err)
+	}
+	if gotTL.Chunks[0].WaveformPeaks != "AP8AgA==" || gotTL.Chunks[0].WaveformIntervalMs != 500 {
+		t.Fatalf("waveform round-trip mismatch: %+v", gotTL.Chunks[0])
 	}
 	rawJSON, _ := json.Marshal(gotTL)
 	if strings.Contains(string(rawJSON), "sprite_blob_key") || strings.Contains(string(rawJSON), "sprites/chunk-1.jpg") {

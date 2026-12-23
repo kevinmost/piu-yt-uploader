@@ -211,8 +211,10 @@ type DVRChunkMeta struct {
 	SpriteRows        int       `json:"sprite_rows" firestore:"sprite_rows"`
 	SpriteTileW       int       `json:"sprite_tile_w" firestore:"sprite_tile_w"`
 	SpriteTileH       int       `json:"sprite_tile_h" firestore:"sprite_tile_h"`
-	SpriteIntervalSec int       `json:"sprite_interval_sec" firestore:"sprite_interval_sec"`
-	SpriteFrames      int       `json:"sprite_frames" firestore:"sprite_frames"`
+	SpriteIntervalSec  int       `json:"sprite_interval_sec" firestore:"sprite_interval_sec"`
+	SpriteFrames       int       `json:"sprite_frames" firestore:"sprite_frames"`
+	WaveformPeaks      string    `json:"waveform_peaks,omitempty" firestore:"waveform_peaks,omitempty"`
+	WaveformIntervalMs int       `json:"waveform_interval_ms,omitempty" firestore:"waveform_interval_ms,omitempty"`
 }
 
 // CabTimeline holds the latest rolling DVR chunk manifest synced by a cab daemon.

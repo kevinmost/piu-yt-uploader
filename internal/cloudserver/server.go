@@ -3356,8 +3356,10 @@ type daemonChunkInput struct {
 	SpriteRows        int       `json:"sprite_rows"`
 	SpriteTileW       int       `json:"sprite_tile_w"`
 	SpriteTileH       int       `json:"sprite_tile_h"`
-	SpriteIntervalSec int       `json:"sprite_interval_sec"`
-	SpriteFrames      int       `json:"sprite_frames"`
+	SpriteIntervalSec  int       `json:"sprite_interval_sec"`
+	SpriteFrames       int       `json:"sprite_frames"`
+	WaveformPeaks      string    `json:"waveform_peaks,omitempty"`
+	WaveformIntervalMs int       `json:"waveform_interval_ms,omitempty"`
 }
 
 func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Request) {
@@ -3387,20 +3389,30 @@ func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Re
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid sprite_blob_key prefix."})
 			return
 		}
+		waveformPeaks := strings.TrimSpace(in.WaveformPeaks)
+		waveformIntervalMs := in.WaveformIntervalMs
+		if len(waveformPeaks) > 8192 {
+			waveformPeaks = ""
+			waveformIntervalMs = 0
+		} else if waveformPeaks != "" && waveformIntervalMs <= 0 {
+			waveformIntervalMs = 500
+		}
 		chunks = append(chunks, cloudstore.DVRChunkMeta{
-			ID:                id,
-			Filename:          in.Filename,
-			StartTime:         in.StartTime.UTC(),
-			EndTime:           in.EndTime.UTC(),
-			DurationSec:       in.DurationSec,
-			SizeBytes:         in.SizeBytes,
-			SpriteBlobKey:     spriteKey,
-			SpriteCols:        in.SpriteCols,
-			SpriteRows:        in.SpriteRows,
-			SpriteTileW:       in.SpriteTileW,
-			SpriteTileH:       in.SpriteTileH,
-			SpriteIntervalSec: in.SpriteIntervalSec,
-			SpriteFrames:      in.SpriteFrames,
+			ID:                 id,
+			Filename:           in.Filename,
+			StartTime:          in.StartTime.UTC(),
+			EndTime:            in.EndTime.UTC(),
+			DurationSec:        in.DurationSec,
+			SizeBytes:          in.SizeBytes,
+			SpriteBlobKey:      spriteKey,
+			SpriteCols:         in.SpriteCols,
+			SpriteRows:         in.SpriteRows,
+			SpriteTileW:        in.SpriteTileW,
+			SpriteTileH:        in.SpriteTileH,
+			SpriteIntervalSec:  in.SpriteIntervalSec,
+			SpriteFrames:       in.SpriteFrames,
+			WaveformPeaks:      waveformPeaks,
+			WaveformIntervalMs: waveformIntervalMs,
 		})
 	}
 	tl := cloudstore.CabTimeline{
