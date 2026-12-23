@@ -300,6 +300,7 @@ func (s *Server) registerRoutes() {
 
 	// Arcade Player APIs (multi-tenant, strictly scoped by slug).
 	s.mux.HandleFunc("GET /api/arcades/{slug}/me", s.handleArcadeMe)
+	s.mux.HandleFunc("PUT /api/arcades/{slug}/profile", s.handleUpdateArcadeProfile)
 	s.mux.HandleFunc("POST /api/arcades/{slug}/cabs/{cabId}/join", s.handleCabJoin)
 	s.mux.HandleFunc("GET /api/arcades/{slug}/cabs/{cabId}/dvr/timeline", s.handleDVRTimeline)
 	s.mux.HandleFunc("GET /api/arcades/{slug}/cabs/{cabId}/dvr/chunks/{chunkId}/sprite", s.handleDVRChunkSprite)
@@ -1160,6 +1161,7 @@ func (s *Server) handlePlatformCreateArcade(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to create arcade."})
 		return
 	}
+	_ = s.resolveArcadeDisplayName(r.Context(), slug, u.GoogleSub, nil, true)
 	s.cfg.Logger.Info("Created arcade", "slug", slug)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"arcade": s.toArcadeSummary(arcade),
@@ -1420,6 +1422,7 @@ func (s *Server) redeemCoAdminCode(ctx context.Context, code string, inv cloudst
 		s.cfg.Logger.Error("UpsertArcade failed during co-admin redeem", "arcade", arcade.Slug, "err", err)
 		return cloudstore.Arcade{}, http.StatusInternalServerError, "Failed to add co-admin to arcade."
 	}
+	_ = s.resolveArcadeDisplayName(ctx, arcade.Slug, userSub, nil, true)
 	s.cfg.Logger.Info("Redeemed co-admin invite", "arcade", arcade.Slug)
 	return arcade, 0, ""
 }
@@ -1496,6 +1499,104 @@ func (s *Server) handlePlatformDeleteArcade(w http.ResponseWriter, r *http.Reque
 }
 
 // --- Arcade Player APIs ---
+
+var (
+	handleAdjectives = []string{
+		"Cosmic", "Neon", "Turbo", "Hyper", "Pixel", "Retro", "Sonic", "Amber",
+		"Velvet", "Crimson", "Golden", "Silver", "Cobalt", "Stellar", "Rapid", "Lucky",
+	}
+	handleNouns = []string{
+		"Step", "Arrow", "Beat", "Pulse", "Arcade", "Combo", "Groove", "Rhythm",
+		"Dash", "Spark", "Drift", "Flash", "Tempo", "Sync", "Chord", "Wave",
+	}
+)
+
+func generateRandomDisplayName() string {
+	var b [3]byte
+	_, _ = rand.Read(b[:])
+	adj := handleAdjectives[int(b[0])%len(handleAdjectives)]
+	noun := handleNouns[int(b[1])%len(handleNouns)]
+	num := 10 + (int(b[2]) % 90)
+	return fmt.Sprintf("%s%s-%d", adj, noun, num)
+}
+
+func validateDisplayName(raw string) (string, error) {
+	name := strings.TrimSpace(raw)
+	n := len([]rune(name))
+	if n < 1 || n > 40 {
+		return "", errors.New("Display name must be between 1 and 40 characters.")
+	}
+	return name, nil
+}
+
+func (s *Server) resolveArcadeDisplayName(ctx context.Context, arcadeSlug, userSub string, fallbackMembers []cloudstore.CabMember, autoCreate bool) string {
+	slug := strings.ToLower(strings.TrimSpace(arcadeSlug))
+	sub := strings.TrimSpace(userSub)
+	if slug == "" || sub == "" {
+		return ""
+	}
+	if p, err := s.store.GetArcadeProfile(ctx, slug, sub); err == nil && strings.TrimSpace(p.DisplayName) != "" {
+		return strings.TrimSpace(p.DisplayName)
+	}
+	for _, m := range fallbackMembers {
+		if dn := strings.TrimSpace(m.DisplayName); dn != "" {
+			if err := s.store.UpsertArcadeProfile(ctx, cloudstore.ArcadeProfile{
+				ArcadeSlug:  slug,
+				UserSub:     sub,
+				DisplayName: dn,
+			}); err != nil {
+				s.cfg.Logger.Warn("Failed to backfill arcade profile from cab membership", "arcade", slug, "err", err)
+			}
+			return dn
+		}
+	}
+	if autoCreate {
+		dn := generateRandomDisplayName()
+		if err := s.store.UpsertArcadeProfile(ctx, cloudstore.ArcadeProfile{
+			ArcadeSlug:  slug,
+			UserSub:     sub,
+			DisplayName: dn,
+		}); err != nil {
+			s.cfg.Logger.Warn("Failed to persist auto-generated arcade display name", "arcade", slug, "err", err)
+		}
+		return dn
+	}
+	return ""
+}
+
+func (s *Server) setArcadeDisplayName(ctx context.Context, arcadeSlug, userSub, rawName string) (cloudstore.ArcadeProfile, error) {
+	name, err := validateDisplayName(rawName)
+	if err != nil {
+		return cloudstore.ArcadeProfile{}, err
+	}
+	slug := strings.ToLower(strings.TrimSpace(arcadeSlug))
+	sub := strings.TrimSpace(userSub)
+	profile := cloudstore.ArcadeProfile{
+		ArcadeSlug:  slug,
+		UserSub:     sub,
+		DisplayName: name,
+	}
+	if err := s.store.UpsertArcadeProfile(ctx, profile); err != nil {
+		return cloudstore.ArcadeProfile{}, err
+	}
+	memberships, err := s.store.ListCabMembershipsByUserAndArcade(ctx, sub, slug)
+	if err != nil {
+		s.cfg.Logger.Warn("ListCabMembershipsByUserAndArcade failed syncing display name", "arcade", slug, "err", err)
+		return profile, nil
+	}
+	now := time.Now().UTC()
+	for _, m := range memberships {
+		if m.DisplayName == name {
+			continue
+		}
+		m.DisplayName = name
+		m.UpdatedAt = now
+		if err := s.store.UpsertCabMember(ctx, m); err != nil {
+			s.cfg.Logger.Warn("Failed syncing cab member display name", "arcade", slug, "cab_id", m.CabID, "err", err)
+		}
+	}
+	return profile, nil
+}
 
 type cabView struct {
 	ID                string    `json:"id"`
@@ -1632,10 +1733,14 @@ func (s *Server) handleArcadeMe(w http.ResponseWriter, r *http.Request) {
 
 	now := time.Now().UTC()
 	isArcadeAdmin := s.isArcadeAdmin(r.Context(), arcade, u.GoogleSub)
+	displayName := s.resolveArcadeDisplayName(r.Context(), arcade.Slug, u.GoogleSub, memberships, isArcadeAdmin)
 	isAnyCabAdmin := isArcadeAdmin
 	cabViews := make([]cabView, 0, len(cabs))
 	for _, c := range cabs {
 		m, hasMember := memberByCab[c.ID]
+		if hasMember && displayName != "" {
+			m.DisplayName = displayName
+		}
 		isCabAdmin := isArcadeAdmin || (hasMember && m.Status == cloudstore.MemberApproved && m.Role == cloudstore.RoleAdmin)
 		if isCabAdmin {
 			isAnyCabAdmin = true
@@ -1679,6 +1784,7 @@ func (s *Server) handleArcadeMe(w http.ResponseWriter, r *http.Request) {
 		"arcade":           arcadeInfo,
 		"user": map[string]any{
 			"sub":               u.GoogleSub,
+			"display_name":      displayName,
 			"is_arcade_admin":   isArcadeAdmin,
 			"is_any_cab_admin":  isAnyCabAdmin,
 			"youtube_connected": ytConnected,
@@ -1752,6 +1858,36 @@ func (s *Server) authorizeCabAccess(r *http.Request) cabAuthResult {
 	}
 }
 
+func (s *Server) handleUpdateArcadeProfile(w http.ResponseWriter, r *http.Request) {
+	arcade, ok := s.loadArcade(w, r)
+	if !ok {
+		return
+	}
+	u, authed := s.currentUser(r)
+	if !authed {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Please sign in with Google first."})
+		return
+	}
+	var req struct {
+		DisplayName string `json:"display_name"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
+		return
+	}
+	profile, err := s.setArcadeDisplayName(r.Context(), arcade.Slug, u.GoogleSub, req.DisplayName)
+	if err != nil {
+		if strings.Contains(err.Error(), "Display name must be") {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		s.cfg.Logger.Error("setArcadeDisplayName failed", "arcade", arcade.Slug, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to update display name."})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"display_name": profile.DisplayName})
+}
+
 func (s *Server) handleCabJoin(w http.ResponseWriter, r *http.Request) {
 	arcade, ok := s.loadArcade(w, r)
 	if !ok {
@@ -1782,10 +1918,13 @@ func (s *Server) handleCabJoin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
 		return
 	}
-	displayName := strings.TrimSpace(req.DisplayName)
-	nameLen := len([]rune(displayName))
-	if nameLen < 1 || nameLen > 40 {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Display name must be between 1 and 40 characters."})
+	rawDisplayName := strings.TrimSpace(req.DisplayName)
+	if rawDisplayName == "" {
+		rawDisplayName = s.resolveArcadeDisplayName(r.Context(), arcade.Slug, u.GoogleSub, nil, false)
+	}
+	displayName, err := validateDisplayName(rawDisplayName)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
 
@@ -1809,13 +1948,14 @@ func (s *Server) handleCabJoin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if existing.Status == cloudstore.MemberApproved {
-			existing.DisplayName = displayName
-			existing.UpdatedAt = now
-			if err := s.store.UpsertCabMember(r.Context(), existing); err != nil {
-				s.cfg.Logger.Error("UpsertCabMember failed updating approved display name", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
+			profile, err := s.setArcadeDisplayName(r.Context(), arcade.Slug, u.GoogleSub, displayName)
+			if err != nil {
+				s.cfg.Logger.Error("setArcadeDisplayName failed updating approved display name", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to update display name."})
 				return
 			}
+			existing.DisplayName = profile.DisplayName
+			existing.UpdatedAt = now
 			writeJSON(w, http.StatusOK, map[string]any{"membership": existing})
 			return
 		}
@@ -1827,6 +1967,13 @@ func (s *Server) handleCabJoin(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "Incorrect cabinet PIN."})
 			return
 		}
+	}
+
+	profile, err := s.setArcadeDisplayName(r.Context(), arcade.Slug, u.GoogleSub, displayName)
+	if err != nil {
+		s.cfg.Logger.Error("setArcadeDisplayName failed during join", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to save display name."})
+		return
 	}
 
 	createdAt := now
@@ -1843,7 +1990,7 @@ func (s *Server) handleCabJoin(w http.ResponseWriter, r *http.Request) {
 		CabID:       cab.ID,
 		ArcadeSlug:  arcade.Slug,
 		UserSub:     u.GoogleSub,
-		DisplayName: displayName,
+		DisplayName: profile.DisplayName,
 		Status:      cloudstore.MemberPending,
 		Role:        role,
 		CreatedAt:   createdAt,
@@ -2446,6 +2593,17 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 
 	isArcadeAdmin := s.isArcadeAdmin(r.Context(), arcade, u.GoogleSub)
 	isArcadeOwner := s.isArcadeOwner(r.Context(), arcade, u.GoogleSub)
+	_ = s.resolveArcadeDisplayName(r.Context(), arcade.Slug, u.GoogleSub, nil, isArcadeAdmin)
+	profileBySub := make(map[string]string)
+	if profiles, pErr := s.store.ListArcadeProfiles(r.Context(), arcade.Slug); pErr != nil {
+		s.cfg.Logger.Warn("ListArcadeProfiles failed in admin overview", "arcade", arcade.Slug, "err", pErr)
+	} else {
+		for _, p := range profiles {
+			if dn := strings.TrimSpace(p.DisplayName); dn != "" {
+				profileBySub[p.UserSub] = dn
+			}
+		}
+	}
 	now := time.Now().UTC()
 	activeUntil := now.Add(s.cfg.ActiveWindow)
 
@@ -2465,6 +2623,11 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		}
 		if members == nil {
 			members = []cloudstore.CabMember{}
+		}
+		for i := range members {
+			if dn := profileBySub[members[i].UserSub]; dn != "" {
+				members[i].DisplayName = dn
+			}
 		}
 		adminCabs = append(adminCabs, adminCabView{
 			ID:                c.ID,

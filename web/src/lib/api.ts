@@ -140,6 +140,14 @@ export function createArcadeAPI(slug: string) {
       return fetchJSON<MeResponse>(`${base}/me`);
     },
 
+    updateProfile(displayName: string): Promise<{ display_name: string }> {
+      return fetchJSON<{ display_name: string }>(`${base}/profile`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ display_name: displayName }),
+      });
+    },
+
     async logout(): Promise<void> {
       await fetchJSON<{ ok: boolean }>("/auth/logout", { method: "POST" });
     },

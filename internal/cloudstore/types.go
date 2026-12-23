@@ -110,6 +110,15 @@ type User struct {
 	UpdatedAt    time.Time `json:"updated_at" firestore:"updated_at"`
 }
 
+// ArcadeProfile stores a user's single chosen display name for an arcade location (zero Google PII).
+type ArcadeProfile struct {
+	ArcadeSlug  string    `json:"arcade_slug" firestore:"arcade_slug"`
+	UserSub     string    `json:"user_sub" firestore:"user_sub"`
+	DisplayName string    `json:"display_name" firestore:"display_name"`
+	CreatedAt   time.Time `json:"created_at" firestore:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at" firestore:"updated_at"`
+}
+
 // MemberStatus enumerates per-cab membership approval states.
 type MemberStatus string
 
@@ -324,6 +333,11 @@ type Store interface {
 	ListArcades(ctx context.Context) ([]Arcade, error)
 	ListArcadesByAdminSub(ctx context.Context, userSub string) ([]Arcade, error)
 	DeleteArcade(ctx context.Context, slug string) error
+
+	// Arcade profiles
+	UpsertArcadeProfile(ctx context.Context, p ArcadeProfile) error
+	GetArcadeProfile(ctx context.Context, arcadeSlug, userSub string) (ArcadeProfile, error)
+	ListArcadeProfiles(ctx context.Context, arcadeSlug string) ([]ArcadeProfile, error)
 
 	// Users & sessions
 	UpsertUser(ctx context.Context, u User) error

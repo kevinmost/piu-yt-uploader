@@ -15,6 +15,7 @@ export interface PlayerViewProps {
   api: ArcadeAPI;
   slug: string;
   timezone: string;
+  arcadeDisplayName?: string;
   cabs: CabView[];
   clips: ClipItem[];
   jobs: JobItem[];
@@ -163,6 +164,7 @@ export function PlayerView({
   api,
   slug,
   timezone,
+  arcadeDisplayName = "",
   cabs,
   clips,
   jobs,
@@ -182,10 +184,17 @@ export function PlayerView({
   });
 
   // Join request form state
-  const [displayName, setDisplayName] = useState("");
+  const [displayName, setDisplayName] = useState(() => arcadeDisplayName);
+  const displayNameEditedRef = useRef(false);
   const [joinPin, setJoinPin] = useState("");
   const [joining, setJoining] = useState(false);
   const [joinError, setJoinError] = useState("");
+
+  useEffect(() => {
+    if (!displayNameEditedRef.current && arcadeDisplayName) {
+      setDisplayName(arcadeDisplayName);
+    }
+  }, [arcadeDisplayName]);
 
   // Timeline state
   const [chunks, setChunks] = useState<DVRChunkItem[]>([]);
@@ -667,8 +676,8 @@ export function PlayerView({
             Request Access to {selectedCab.name}
           </h2>
           <p className="mt-1.5 text-sm leading-relaxed text-muted">
-            Choose a display name for this cabinet (visible only to its admins — Stream Cab never
-            shares your Google email, name, or photo).
+            Choose a display name for this arcade (shared across all cabinets here and visible only
+            to admins — Stream Cab never shares your Google email, name, or photo).
           </p>
 
           {joinError ? (
@@ -689,7 +698,10 @@ export function PlayerView({
                 minLength={1}
                 maxLength={40}
                 value={displayName}
-                onChange={(e) => setDisplayName(e.target.value)}
+                onChange={(e) => {
+                  displayNameEditedRef.current = true;
+                  setDisplayName(e.target.value);
+                }}
                 placeholder="Your handle or nickname (1–40 chars)"
                 autoComplete="nickname"
                 className="w-full rounded-xl border border-border-strong bg-bg px-3.5 py-2.5 text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"

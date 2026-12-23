@@ -77,6 +77,15 @@ CREATE TABLE IF NOT EXISTS arcades (
 	updated_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS arcade_profiles (
+	arcade_slug TEXT NOT NULL,
+	user_sub TEXT NOT NULL,
+	display_name TEXT NOT NULL,
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL,
+	PRIMARY KEY (arcade_slug, user_sub)
+);
+
 CREATE TABLE IF NOT EXISTS users (
 	google_sub TEXT PRIMARY KEY,
 	refresh_token_enc TEXT NOT NULL DEFAULT '',
@@ -866,6 +875,82 @@ func (s *SQLiteStore) TouchCabSplit(ctx context.Context, cabID string, splitAt t
 		return ErrNotFound
 	}
 	return nil
+}
+
+// --- Arcade profiles ---
+
+func (s *SQLiteStore) UpsertArcadeProfile(ctx context.Context, p ArcadeProfile) error {
+	p.ArcadeSlug = strings.ToLower(strings.TrimSpace(p.ArcadeSlug))
+	p.UserSub = strings.TrimSpace(p.UserSub)
+	p.DisplayName = strings.TrimSpace(p.DisplayName)
+	if p.ArcadeSlug == "" || p.UserSub == "" || p.DisplayName == "" {
+		return errors.New("arcade_slug, user_sub, and display_name are required")
+	}
+	now := time.Now().UTC()
+	created := p.CreatedAt
+	if created.IsZero() {
+		created = now
+	}
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO arcade_profiles (arcade_slug, user_sub, display_name, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?)
+ON CONFLICT(arcade_slug, user_sub) DO UPDATE SET
+	display_name=excluded.display_name, updated_at=excluded.updated_at`,
+		p.ArcadeSlug, p.UserSub, p.DisplayName, unixNanoOrZero(created), unixNanoOrZero(now))
+	return err
+}
+
+func (s *SQLiteStore) GetArcadeProfile(ctx context.Context, arcadeSlug, userSub string) (ArcadeProfile, error) {
+	arcadeSlug = strings.ToLower(strings.TrimSpace(arcadeSlug))
+	userSub = strings.TrimSpace(userSub)
+	if arcadeSlug == "" || userSub == "" {
+		return ArcadeProfile{}, ErrNotFound
+	}
+	var (
+		p                ArcadeProfile
+		created, updated int64
+	)
+	err := s.db.QueryRowContext(ctx, `
+SELECT arcade_slug, user_sub, display_name, created_at, updated_at
+FROM arcade_profiles WHERE arcade_slug = ? AND user_sub = ?`, arcadeSlug, userSub).
+		Scan(&p.ArcadeSlug, &p.UserSub, &p.DisplayName, &created, &updated)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ArcadeProfile{}, ErrNotFound
+	}
+	if err != nil {
+		return ArcadeProfile{}, err
+	}
+	p.CreatedAt = fromUnixNano(created)
+	p.UpdatedAt = fromUnixNano(updated)
+	return p, nil
+}
+
+func (s *SQLiteStore) ListArcadeProfiles(ctx context.Context, arcadeSlug string) ([]ArcadeProfile, error) {
+	arcadeSlug = strings.ToLower(strings.TrimSpace(arcadeSlug))
+	if arcadeSlug == "" {
+		return []ArcadeProfile{}, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT arcade_slug, user_sub, display_name, created_at, updated_at
+FROM arcade_profiles WHERE arcade_slug = ? ORDER BY display_name ASC, user_sub ASC`, arcadeSlug)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []ArcadeProfile{}
+	for rows.Next() {
+		var (
+			p                ArcadeProfile
+			created, updated int64
+		)
+		if err := rows.Scan(&p.ArcadeSlug, &p.UserSub, &p.DisplayName, &created, &updated); err != nil {
+			return nil, err
+		}
+		p.CreatedAt = fromUnixNano(created)
+		p.UpdatedAt = fromUnixNano(updated)
+		out = append(out, p)
+	}
+	return out, rows.Err()
 }
 
 // --- Cab members ---

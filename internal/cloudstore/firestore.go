@@ -915,6 +915,101 @@ func normalizeCab(c Cab, id string) Cab {
 	return c
 }
 
+// --- Arcade profiles ---
+
+func (s *FirestoreStore) UpsertArcadeProfile(ctx context.Context, p ArcadeProfile) error {
+	p.ArcadeSlug = strings.ToLower(strings.TrimSpace(p.ArcadeSlug))
+	p.UserSub = strings.TrimSpace(p.UserSub)
+	p.DisplayName = strings.TrimSpace(p.DisplayName)
+	if p.ArcadeSlug == "" || p.UserSub == "" || p.DisplayName == "" {
+		return errors.New("arcade_slug, user_sub, and display_name are required")
+	}
+	now := time.Now().UTC()
+	if p.CreatedAt.IsZero() {
+		if existing, err := s.GetArcadeProfile(ctx, p.ArcadeSlug, p.UserSub); err == nil {
+			p.CreatedAt = existing.CreatedAt
+		} else if !errors.Is(err, ErrNotFound) {
+			return err
+		} else {
+			p.CreatedAt = now
+		}
+	}
+	p.CreatedAt = p.CreatedAt.UTC()
+	p.UpdatedAt = now
+	_, err := s.client.Collection("arcades").Doc(p.ArcadeSlug).Collection("profiles").Doc(p.UserSub).Set(ctx, p)
+	return err
+}
+
+func (s *FirestoreStore) GetArcadeProfile(ctx context.Context, arcadeSlug, userSub string) (ArcadeProfile, error) {
+	arcadeSlug = strings.ToLower(strings.TrimSpace(arcadeSlug))
+	userSub = strings.TrimSpace(userSub)
+	if arcadeSlug == "" || userSub == "" {
+		return ArcadeProfile{}, ErrNotFound
+	}
+	snap, err := s.client.Collection("arcades").Doc(arcadeSlug).Collection("profiles").Doc(userSub).Get(ctx)
+	if isNotFoundErr(err) {
+		return ArcadeProfile{}, ErrNotFound
+	}
+	if err != nil {
+		return ArcadeProfile{}, err
+	}
+	var p ArcadeProfile
+	if err := snap.DataTo(&p); err != nil {
+		return ArcadeProfile{}, err
+	}
+	p.ArcadeSlug = arcadeSlug
+	p.UserSub = userSub
+	if !p.CreatedAt.IsZero() {
+		p.CreatedAt = p.CreatedAt.UTC()
+	}
+	if !p.UpdatedAt.IsZero() {
+		p.UpdatedAt = p.UpdatedAt.UTC()
+	}
+	return p, nil
+}
+
+func (s *FirestoreStore) ListArcadeProfiles(ctx context.Context, arcadeSlug string) ([]ArcadeProfile, error) {
+	arcadeSlug = strings.ToLower(strings.TrimSpace(arcadeSlug))
+	if arcadeSlug == "" {
+		return []ArcadeProfile{}, nil
+	}
+	it := s.client.Collection("arcades").Doc(arcadeSlug).Collection("profiles").Documents(ctx)
+	defer it.Stop()
+
+	out := []ArcadeProfile{}
+	for {
+		snap, err := it.Next()
+		if errors.Is(err, iterator.Done) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		var p ArcadeProfile
+		if err := snap.DataTo(&p); err != nil {
+			return nil, err
+		}
+		p.ArcadeSlug = arcadeSlug
+		if p.UserSub == "" {
+			p.UserSub = snap.Ref.ID
+		}
+		if !p.CreatedAt.IsZero() {
+			p.CreatedAt = p.CreatedAt.UTC()
+		}
+		if !p.UpdatedAt.IsZero() {
+			p.UpdatedAt = p.UpdatedAt.UTC()
+		}
+		out = append(out, p)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].DisplayName != out[j].DisplayName {
+			return out[i].DisplayName < out[j].DisplayName
+		}
+		return out[i].UserSub < out[j].UserSub
+	})
+	return out, nil
+}
+
 // --- Cab members ---
 
 func (s *FirestoreStore) UpsertCabMember(ctx context.Context, m CabMember) error {

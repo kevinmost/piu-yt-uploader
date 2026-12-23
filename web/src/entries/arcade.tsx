@@ -1,4 +1,4 @@
-import { StrictMode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type FormEvent, StrictMode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { AdminView } from "../components/AdminView";
 import { BrandHeader } from "../components/BrandHeader";
@@ -81,14 +81,19 @@ function ArcadeApp() {
   const [jobs, setJobs] = useState<JobItem[]>([]);
   const [showingAdmin, setShowingAdmin] = useState(cfg.mode === "admin");
   const [signingOut, setSigningOut] = useState(false);
+  const [editingName, setEditingName] = useState(false);
+  const [nameDraft, setNameDraft] = useState("");
+  const [savingName, setSavingName] = useState(false);
 
   const bootStartedRef = useRef(false);
 
   const canAccessAdmin = Boolean(user && (user.is_arcade_admin || user.is_any_cab_admin));
   const sessionDisplayName = useMemo(() => {
+    const direct = user?.display_name?.trim();
+    if (direct) return direct;
     const withName = cabs.find((c) => c.display_name && c.display_name.trim() !== "");
     return withName ? withName.display_name.trim() : "";
-  }, [cabs]);
+  }, [cabs, user?.display_name]);
 
   const refreshMe = useCallback(
     async (isInitial: boolean) => {
@@ -237,6 +242,31 @@ function ArcadeApp() {
     }
   }, [refreshMe]);
 
+  const handleSaveDisplayName = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const trimmed = nameDraft.trim();
+    if (!trimmed) {
+      setAlertMsg("Display name must be between 1 and 40 characters.");
+      return;
+    }
+    setSavingName(true);
+    setAlertMsg("");
+    try {
+      const res = await api.updateProfile(trimmed);
+      const next = res.display_name || trimmed;
+      setUser((prev) => (prev ? { ...prev, display_name: next } : prev));
+      setCabs((prev) =>
+        prev.map((c) => (c.membership_status !== "none" ? { ...c, display_name: next } : c)),
+      );
+      setEditingName(false);
+      await refreshMe(false);
+    } catch (err) {
+      setAlertMsg(err instanceof Error ? err.message : "Could not update display name.");
+    } finally {
+      setSavingName(false);
+    }
+  };
+
   const handleArcadeUpdated = useCallback(
     (name: string) => {
       if (!name) return;
@@ -350,9 +380,56 @@ function ArcadeApp() {
                 {sessionDisplayName ? sessionDisplayName.charAt(0).toUpperCase() : "✓"}
               </div>
               <div className="min-w-0">
-                <div className="truncate text-sm font-semibold text-ink">
-                  {sessionDisplayName || "Signed in"}
-                </div>
+                {editingName ? (
+                  <form
+                    onSubmit={(e) => void handleSaveDisplayName(e)}
+                    className="flex flex-wrap items-center gap-1.5"
+                  >
+                    <input
+                      type="text"
+                      required
+                      minLength={1}
+                      maxLength={40}
+                      autoFocus
+                      value={nameDraft}
+                      onChange={(e) => setNameDraft(e.target.value)}
+                      placeholder="Display name (1–40 chars)"
+                      aria-label="Display name"
+                      className="w-44 rounded-lg border border-border-strong bg-bg px-2.5 py-1 text-xs text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
+                    />
+                    <button
+                      type="submit"
+                      disabled={savingName}
+                      className="rounded-lg bg-accent px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-55"
+                    >
+                      {savingName ? "Saving…" : "Save"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingName}
+                      onClick={() => setEditingName(false)}
+                      className="rounded-lg border border-border bg-bg px-2 py-1 text-[11px] font-medium text-muted transition hover:border-border-strong hover:text-ink"
+                    >
+                      Cancel
+                    </button>
+                  </form>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="truncate text-sm font-semibold text-ink">
+                      {sessionDisplayName || "Signed in"}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNameDraft(sessionDisplayName);
+                        setEditingName(true);
+                      }}
+                      className="rounded-md border border-border bg-bg px-2 py-0.5 text-[11px] font-medium text-muted transition hover:border-border-strong hover:text-ink"
+                    >
+                      {sessionDisplayName ? "Edit" : "Set name"}
+                    </button>
+                  </div>
+                )}
                 <div className="truncate text-xs text-muted">
                   Private session · Zero Google profile data shared
                 </div>
@@ -446,6 +523,7 @@ function ArcadeApp() {
               api={api}
               slug={slug}
               timezone={arcadeTimezone}
+              arcadeDisplayName={sessionDisplayName}
               cabs={cabs}
               clips={clips}
               jobs={jobs}

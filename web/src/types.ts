@@ -100,6 +100,7 @@ export interface ArcadeInfo {
 
 export interface UserProfile {
   sub: string;
+  display_name?: string;
   is_arcade_admin: boolean;
   is_any_cab_admin: boolean;
   youtube_connected: boolean;

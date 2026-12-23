@@ -564,3 +564,37 @@ func TestSQLiteClipsJobsAndCommands(t *testing.T) {
 		t.Fatalf("expired command not properly timed out: %+v", expired)
 	}
 }
+
+func TestSQLiteArcadeProfiles(t *testing.T) {
+	ctx := context.Background()
+	st := openTestSQLite(t)
+
+	if _, err := st.GetArcadeProfile(ctx, "goog", "sub-1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing GetArcadeProfile = %v, want ErrNotFound", err)
+	}
+	if err := st.UpsertArcadeProfile(ctx, ArcadeProfile{ArcadeSlug: "GOOG", UserSub: "sub-1", DisplayName: "FirstName"}); err != nil {
+		t.Fatalf("UpsertArcadeProfile create: %v", err)
+	}
+	got, err := st.GetArcadeProfile(ctx, "goog", "sub-1")
+	if err != nil || got.ArcadeSlug != "goog" || got.DisplayName != "FirstName" || got.CreatedAt.IsZero() {
+		t.Fatalf("GetArcadeProfile = (%+v, %v)", got, err)
+	}
+	createdAt := got.CreatedAt
+
+	time.Sleep(5 * time.Millisecond)
+	if err := st.UpsertArcadeProfile(ctx, ArcadeProfile{ArcadeSlug: "goog", UserSub: "sub-1", DisplayName: "Renamed"}); err != nil {
+		t.Fatalf("UpsertArcadeProfile update: %v", err)
+	}
+	updated, err := st.GetArcadeProfile(ctx, "goog", "sub-1")
+	if err != nil || updated.DisplayName != "Renamed" || !updated.CreatedAt.Equal(createdAt) {
+		t.Fatalf("GetArcadeProfile after update = (%+v, %v), want CreatedAt=%v", updated, err, createdAt)
+	}
+
+	if err := st.UpsertArcadeProfile(ctx, ArcadeProfile{ArcadeSlug: "goog", UserSub: "sub-2", DisplayName: "Alpha"}); err != nil {
+		t.Fatalf("UpsertArcadeProfile sub-2: %v", err)
+	}
+	list, err := st.ListArcadeProfiles(ctx, "GOOG")
+	if err != nil || len(list) != 2 || list[0].DisplayName != "Alpha" || list[1].DisplayName != "Renamed" {
+		t.Fatalf("ListArcadeProfiles = (%+v, %v)", list, err)
+	}
+}
