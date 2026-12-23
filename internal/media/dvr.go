@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -496,7 +497,7 @@ func (m *DVRManager) PruneOldChunks(activePath string) int {
 		if activeKey != "" && key == activeKey {
 			continue
 		}
-		if !m.dedicatedDir && !trackedSnapshot[key] {
+		if !m.dedicatedDir && !trackedSnapshot[key] && !isOBSRecordingChunkName(name) {
 			continue
 		}
 		modTime := info.ModTime()
@@ -689,6 +690,12 @@ func chunkID(name string, size int64, modTime time.Time) string {
 	raw := fmt.Sprintf("%s|%d|%d", name, size, modTime.UnixNano())
 	sum := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(sum[:8])
+}
+
+var obsTimestampChunkRe = regexp.MustCompile(`(?i)^\d{4}-\d{2}-\d{2}[ _]\d{2}-\d{2}-\d{2}\.(mkv|mp4|flv|mov|ts)$`)
+
+func isOBSRecordingChunkName(name string) bool {
+	return obsTimestampChunkRe.MatchString(strings.TrimSpace(name))
 }
 
 func normalizeTrackKey(path string) string {

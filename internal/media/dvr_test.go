@@ -180,10 +180,12 @@ func TestPruneOldChunks(t *testing.T) {
 
 		trackedOld := filepath.Join(dir, "tracked-old.mkv")
 		untrackedOld := filepath.Join(dir, "untracked-old.mkv")
+		orphanOBSMKV := filepath.Join(dir, "2026-12-22_22-20-33.mkv")
+		replayOld := filepath.Join(dir, "Replay 2026-12-01 13-41-55.mp4")
 		activeOld := filepath.Join(dir, "active-old.mkv")
 		trackedRecent := filepath.Join(dir, "tracked-recent.mkv")
 
-		for _, f := range []string{trackedOld, untrackedOld, activeOld, trackedRecent} {
+		for _, f := range []string{trackedOld, untrackedOld, orphanOBSMKV, replayOld, activeOld, trackedRecent} {
 			_ = os.WriteFile(f, []byte("video"), 0o644)
 		}
 
@@ -191,6 +193,8 @@ func TestPruneOldChunks(t *testing.T) {
 		recentTime := time.Now().Add(-30 * time.Second)
 		_ = os.Chtimes(trackedOld, oldTime, oldTime)
 		_ = os.Chtimes(untrackedOld, oldTime, oldTime)
+		_ = os.Chtimes(orphanOBSMKV, oldTime, oldTime)
+		_ = os.Chtimes(replayOld, oldTime, oldTime)
 		_ = os.Chtimes(activeOld, oldTime, oldTime)
 		_ = os.Chtimes(trackedRecent, recentTime, recentTime)
 
@@ -205,13 +209,15 @@ func TestPruneOldChunks(t *testing.T) {
 		reloaded.SetDetectedDir(dir)
 
 		deleted := reloaded.PruneOldChunks(activeOld)
-		if deleted != 1 {
-			t.Fatalf("PruneOldChunks deleted %d files, want 1", deleted)
+		if deleted != 2 {
+			t.Fatalf("PruneOldChunks deleted %d files, want 2", deleted)
 		}
-		if _, err := os.Stat(trackedOld); !os.IsNotExist(err) {
-			t.Fatalf("expected trackedOld to be deleted, stat err=%v", err)
+		for _, gone := range []string{trackedOld, orphanOBSMKV} {
+			if _, err := os.Stat(gone); !os.IsNotExist(err) {
+				t.Fatalf("expected %s to be deleted, stat err=%v", gone, err)
+			}
 		}
-		for _, keep := range []string{untrackedOld, activeOld, trackedRecent} {
+		for _, keep := range []string{untrackedOld, replayOld, activeOld, trackedRecent} {
 			if _, err := os.Stat(keep); err != nil {
 				t.Fatalf("expected %s to remain, err=%v", keep, err)
 			}
