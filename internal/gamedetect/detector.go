@@ -46,11 +46,27 @@ type DebugRegion struct {
 	ImageDataURL string `json:"image_data_url,omitempty"`
 }
 
-// DetectionResult contains normalized player tags detected in a single frame.
+// DetectedSongPlayer holds one non-rival player's chart and score detected on a Stage Result screen.
+type DetectedSongPlayer struct {
+	RawTag string `json:"raw_tag,omitempty"`
+	Side   int    `json:"side,omitempty"`
+	Chart  string `json:"chart,omitempty"`
+	Score  int    `json:"score,omitempty"`
+}
+
+// DetectedSongResult holds song metadata detected from a single Stage Result screen.
+type DetectedSongResult struct {
+	Title   string               `json:"title,omitempty"`
+	Players []DetectedSongPlayer `json:"players,omitempty"`
+}
+
+// DetectionResult contains normalized player tags and optional Stage Result song metadata detected in a single frame.
 type DetectionResult struct {
-	Tags          []string      `json:"tags"`
-	IgnoredRivals []string      `json:"ignored_rivals,omitempty"`
-	Regions       []DebugRegion `json:"regions,omitempty"`
+	Tags          []string            `json:"tags"`
+	IgnoredRivals []string            `json:"ignored_rivals,omitempty"`
+	IsStageResult bool                `json:"is_stage_result,omitempty"`
+	Song          *DetectedSongResult `json:"song,omitempty"`
+	Regions       []DebugRegion       `json:"regions,omitempty"`
 }
 
 // Detector inspects a raw game capture frame and extracts active player tags.

@@ -8,7 +8,7 @@ import {
   useState,
 } from "react";
 import { formatClockTime, formatDuration, formatSpanDuration } from "../lib/hub";
-import type { CabView, DVRAnnotationItem, DVRChunkItem } from "../types";
+import type { CabView, DVRAnnotationItem, DVRChunkItem, DVRSongItem } from "../types";
 
 export interface SplitBannerStatus {
   kind: "pending" | "ok" | "err";
@@ -19,6 +19,7 @@ export interface DvrTimelineProps {
   cab: CabView;
   chunks: DVRChunkItem[];
   annotations?: DVRAnnotationItem[];
+  songs?: DVRSongItem[];
   timezone: string;
   loading: boolean;
   extracting: boolean;
@@ -216,6 +217,7 @@ export function DvrTimeline({
   cab,
   chunks,
   annotations = [],
+  songs = [],
   timezone,
   loading,
   extracting,
@@ -265,6 +267,63 @@ export function DvrTimeline({
       .filter((x): x is NonNullable<typeof x> => x !== null);
   }, [annotations, maxEndMs, minStartMs, spanMs]);
 
+  const parsedSongs = useMemo(() => {
+    if (spanMs <= 0 || songs.length === 0) return [];
+    const formatScoreK = (score?: number): string =>
+      score && score > 0 ? `${Math.floor(score / 1000)}k` : "";
+    const playerSummary = (p: DVRSongItem["players"][number]): string =>
+      [p.chart, formatScoreK(p.score)].filter(Boolean).join(" ");
+
+    return songs
+      .map((song, idx) => {
+        const rawStart = Date.parse(song.start_time);
+        const rawEnd = Date.parse(song.end_time);
+        if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) return null;
+        if (rawEnd < minStartMs || rawStart > maxEndMs) return null;
+        const start = clamp(rawStart, minStartMs, maxEndMs);
+        const end = clamp(Math.max(rawStart, rawEnd), minStartMs, maxEndMs);
+        const leftPct = ((start - minStartMs) / spanMs) * 100;
+        const widthPct = Math.max(0.8, ((end - start) / spanMs) * 100);
+        const myPlayer = song.players.find((p) => p.is_me);
+        const isMe = Boolean(myPlayer);
+        const baseTitle = song.title?.trim() || "";
+
+        let statsPart = "";
+        if (myPlayer) {
+          statsPart = playerSummary(myPlayer);
+        } else if (song.players.length === 1) {
+          statsPart = playerSummary(song.players[0]);
+        } else if (song.players.length > 1) {
+          statsPart = song.players.map(playerSummary).filter(Boolean).join(" / ");
+        }
+
+        const clipTitle = [baseTitle, statsPart].filter(Boolean).join(" ").slice(0, 100);
+        const pillLabel = [baseTitle || "Song", statsPart].filter(Boolean).join(" · ");
+        const tooltipPlayers = song.players
+          .map((p) => {
+            const st = playerSummary(p);
+            const exact = p.score && p.score > 0 ? p.score.toLocaleString() : "";
+            const details = [p.chart, exact || formatScoreK(p.score)].filter(Boolean).join(" ");
+            return [p.label, details].filter(Boolean).join(": ") || st;
+          })
+          .filter(Boolean)
+          .join(" | ");
+        return {
+          key: `song-${song.start_time}-${idx}`,
+          startMs: start,
+          endMs: end,
+          leftPct,
+          widthPct: Math.min(widthPct, 100 - leftPct),
+          isMe,
+          pillLabel,
+          clipTitle,
+          tooltipPlayers,
+          title: baseTitle || "Song",
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+  }, [maxEndMs, minStartMs, songs, spanMs]);
+
   const mySets = useMemo(
     () => parsedAnnotations.filter((a) => a.isMe).slice().reverse(),
     [parsedAnnotations],
@@ -274,6 +333,7 @@ export function DvrTimeline({
   const [startMs, setStartMs] = useState(0);
   const [endMs, setEndMs] = useState(0);
   const [customTitle, setCustomTitle] = useState("");
+  const lastAutoTitleRef = useRef<string>("");
   const [activeDrag, setActiveDrag] = useState<"start" | "end" | null>(null);
   const [hoverMs, setHoverMs] = useState<number | null>(null);
   const [pinnedPreview, setPinnedPreview] = useState<"start" | "end">("end");
@@ -411,6 +471,7 @@ export function DvrTimeline({
       }
       setPinnedPreview("end");
       setCustomTitle("");
+      lastAutoTitleRef.current = "";
       setValidationError("");
       return;
     }
@@ -824,6 +885,7 @@ export function DvrTimeline({
     });
     if (ok) {
       setCustomTitle("");
+      lastAutoTitleRef.current = "";
     }
   };
 
@@ -1149,6 +1211,16 @@ export function DvrTimeline({
                     </svg>
                   </div>
                 ) : null}
+                {parsedSongs.length > 0 ? (
+                  <div
+                    className="flex h-7 items-center justify-center border-b border-border/60 text-subtle"
+                    title="Detected songs"
+                  >
+                    <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                      <path d="M12 3l1.9 5.8h6.1l-4.9 3.6 1.9 5.8-5-3.6-5 3.6 1.9-5.8-4.9-3.6h6.1z" strokeLinejoin="round" />
+                    </svg>
+                  </div>
+                ) : null}
                 <div
                   className="flex h-12 items-center justify-center border-b border-border/60 text-subtle"
                   title="Audio waveform"
@@ -1224,6 +1296,51 @@ export function DvrTimeline({
                             className={`absolute top-1 bottom-1 flex items-center overflow-clip rounded-md border px-1.5 text-[10px] font-semibold whitespace-nowrap transition ${cls}`}
                           >
                             <span className="sticky left-1.5 max-w-full truncate">{ann.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+
+                  {/* Optional detected song Stage Result lane */}
+                  {parsedSongs.length > 0 ? (
+                    <div className="relative h-7 border-b border-border/60 bg-bg/60">
+                      {parsedSongs.map((song) => {
+                        const cls = song.isMe
+                          ? "border-sky-400/65 bg-sky-500/25 text-sky-100 hover:bg-sky-500/35"
+                          : "border-amber-400/45 bg-amber-500/15 text-amber-100 hover:bg-amber-500/25";
+                        const tip = [
+                          song.title,
+                          song.tooltipPlayers,
+                          `(${formatClockTime(song.startMs, timezone, false)}–${formatClockTime(song.endMs, timezone, false)}) — click to select & fill title`,
+                        ]
+                          .filter(Boolean)
+                          .join(" ");
+                        return (
+                          <button
+                            key={song.key}
+                            type="button"
+                            title={tip}
+                            onClick={() => {
+                              const nextStart = song.startMs;
+                              const nextEnd = Math.min(maxEndMs, Math.max(song.endMs, nextStart + minSelectionMs));
+                              setStartMs(nextStart);
+                              setEndMs(nextEnd);
+                              setPinnedPreview("start");
+                              setValidationError("");
+                              if (
+                                song.clipTitle &&
+                                (customTitle.trim() === "" || customTitle === lastAutoTitleRef.current)
+                              ) {
+                                setCustomTitle(song.clipTitle);
+                                lastAutoTitleRef.current = song.clipTitle;
+                              }
+                              zoomToSelection(nextStart, nextEnd);
+                            }}
+                            style={{ left: `${song.leftPct}%`, width: `${song.widthPct}%` }}
+                            className={`absolute top-1 bottom-1 flex items-center overflow-clip rounded-md border px-1.5 text-[10px] font-medium whitespace-nowrap transition ${cls}`}
+                          >
+                            <span className="sticky left-1.5 max-w-full truncate">{song.pillLabel}</span>
                           </button>
                         );
                       })}

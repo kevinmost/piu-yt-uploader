@@ -342,11 +342,11 @@ func (d *Daemon) sampleGameDetection(ctx context.Context) {
 		}
 		return
 	}
-	if len(res.Tags) == 0 {
+	if !res.IsStageResult && len(res.Tags) == 0 {
 		return
 	}
 	now = time.Now().UTC()
-	if d.annotations.Record(now, res.Tags) {
+	if d.annotations.RecordFrame(now, res) {
 		d.mu.Lock()
 		d.annotationsDirty = true
 		d.mu.Unlock()
@@ -732,15 +732,19 @@ func (d *Daemon) putChunkSpriteToServer(ctx context.Context, chunkID, spritePath
 
 func (d *Daemon) postDVRTimeline(ctx context.Context, chunks []timelineChunkPayload) error {
 	var anns []cloudstore.DVRAnnotation
+	var songs []cloudstore.DVRSongAnnotation
 	if d.annotations != nil {
 		anns = d.annotations.Snapshot()
+		songs = d.annotations.SnapshotSongs()
 	}
 	payload, err := json.Marshal(struct {
-		Chunks      []timelineChunkPayload     `json:"chunks"`
-		Annotations []cloudstore.DVRAnnotation `json:"annotations,omitempty"`
+		Chunks      []timelineChunkPayload         `json:"chunks"`
+		Annotations []cloudstore.DVRAnnotation     `json:"annotations,omitempty"`
+		Songs       []cloudstore.DVRSongAnnotation `json:"songs,omitempty"`
 	}{
 		Chunks:      chunks,
 		Annotations: anns,
+		Songs:       songs,
 	})
 	if err != nil {
 		return err
@@ -1050,9 +1054,37 @@ func (d *Daemon) executeCommand(ctx context.Context, cmd cloudstore.Command) {
 			return
 		}
 		resBytes, _ := json.Marshal(res)
-		detail := "No AMPass tags detected on the current frame (make sure Song Select or Play Result is visible)."
+		detail := "No AMPass tags detected on the current frame (make sure Song Select, Stage Result, or Play Result is visible)."
 		if len(res.Tags) > 0 {
 			detail = "Detected: " + strings.Join(res.Tags, ", ")
+		}
+		if res.Song != nil && (res.Song.Title != "" || len(res.Song.Players) > 0) {
+			parts := make([]string, 0, len(res.Song.Players))
+			for _, p := range res.Song.Players {
+				var segs []string
+				if p.Chart != "" {
+					segs = append(segs, p.Chart)
+				}
+				if p.Score > 0 {
+					segs = append(segs, fmt.Sprintf("%dk", p.Score/1000))
+				}
+				if len(segs) > 0 {
+					parts = append(parts, strings.Join(segs, " "))
+				}
+			}
+			songSummary := res.Song.Title
+			if len(parts) > 0 {
+				if songSummary != "" {
+					songSummary += " (" + strings.Join(parts, " / ") + ")"
+				} else {
+					songSummary = strings.Join(parts, " / ")
+				}
+			}
+			if len(res.Tags) > 0 {
+				detail += " · Song: " + songSummary
+			} else {
+				detail = "Detected song: " + songSummary
+			}
 		}
 		_ = d.reportCommandWithResult(ctx, cmd.ID, cloudstore.CommandDone, detail, "", string(resBytes))
 		return

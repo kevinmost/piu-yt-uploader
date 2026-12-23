@@ -151,6 +151,24 @@ export interface DVRAnnotationItem {
   players: DVRAnnotationPlayer[];
 }
 
+export interface DVRSongPlayer {
+  label: string;
+  user_sub?: string;
+  raw_tag?: string;
+  side?: number;
+  chart?: string;
+  score?: number;
+  mapped: boolean;
+  is_me: boolean;
+}
+
+export interface DVRSongItem {
+  start_time: string;
+  end_time: string;
+  title: string;
+  players: DVRSongPlayer[];
+}
+
 export interface TestDetectionRegion {
   key: string;
   label: string;
@@ -158,9 +176,23 @@ export interface TestDetectionRegion {
   image_data_url?: string;
 }
 
+export interface TestDetectionSongPlayer {
+  raw_tag?: string;
+  side?: number;
+  chart?: string;
+  score?: number;
+}
+
+export interface TestDetectionSong {
+  title?: string;
+  players?: TestDetectionSongPlayer[];
+}
+
 export interface TestDetectionResult {
   tags: string[];
   ignored_rivals?: string[];
+  is_stage_result?: boolean;
+  song?: TestDetectionSong;
   regions?: TestDetectionRegion[];
 }
 
@@ -210,6 +242,7 @@ export interface CabTimelineResponse {
   cab: CabView;
   chunks: DVRChunkItem[];
   annotations?: DVRAnnotationItem[];
+  songs?: DVRSongItem[];
   auto_flush_command?: CommandStatus;
 }
 

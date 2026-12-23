@@ -1776,6 +1776,24 @@ type dvrAnnotationView struct {
 	Players   []dvrAnnotationPlayerView `json:"players"`
 }
 
+type dvrSongPlayerView struct {
+	Label   string `json:"label"`
+	UserSub string `json:"user_sub,omitempty"`
+	RawTag  string `json:"raw_tag,omitempty"`
+	Side    int    `json:"side,omitempty"`
+	Chart   string `json:"chart,omitempty"`
+	Score   int    `json:"score,omitempty"`
+	Mapped  bool   `json:"mapped"`
+	IsMe    bool   `json:"is_me"`
+}
+
+type dvrSongView struct {
+	StartTime time.Time           `json:"start_time"`
+	EndTime   time.Time           `json:"end_time"`
+	Title     string              `json:"title"`
+	Players   []dvrSongPlayerView `json:"players"`
+}
+
 type dvrChunkView struct {
 	cloudstore.DVRChunkMeta
 	SpriteURL        string `json:"sprite_url,omitempty"`
@@ -2213,11 +2231,13 @@ func (s *Server) handleDVRTimeline(w http.ResponseWriter, r *http.Request) {
 	}
 
 	annotations := resolveTimelineAnnotations(r.Context(), s.store, authRes.arcade.Slug, authRes.cab.GameType, authRes.user.GoogleSub, tl.Annotations)
+	songs := resolveTimelineSongs(r.Context(), s.store, authRes.arcade.Slug, authRes.cab.GameType, authRes.user.GoogleSub, tl.Songs)
 
 	resp := map[string]any{
 		"cab":         s.toCabView(authRes.cab, authRes.member, authRes.hasMember, authRes.isCabAdmin, now),
 		"chunks":      chunks,
 		"annotations": annotations,
+		"songs":       songs,
 	}
 	if r.URL.Query().Get("auto_flush") == "1" || strings.EqualFold(r.URL.Query().Get("auto_flush"), "true") {
 		if cmd := s.maybeAutoFlushDVR(r.Context(), authRes, tl.Chunks, now); cmd != nil {
@@ -2267,6 +2287,56 @@ func resolveTimelineAnnotations(ctx context.Context, store cloudstore.Store, arc
 			out = append(out, dvrAnnotationView{
 				StartTime: ann.StartTime.UTC(),
 				EndTime:   ann.EndTime.UTC(),
+				Players:   players,
+			})
+		}
+	}
+	return out
+}
+
+func resolveTimelineSongs(ctx context.Context, store cloudstore.Store, arcadeSlug, gameType, viewerSub string, raw []cloudstore.DVRSongAnnotation) []dvrSongView {
+	if len(raw) == 0 || strings.TrimSpace(gameType) == "" {
+		return []dvrSongView{}
+	}
+	profiles, _ := store.ListArcadeProfiles(ctx, arcadeSlug)
+	out := make([]dvrSongView, 0, len(raw))
+	for _, song := range raw {
+		players := make([]dvrSongPlayerView, 0, len(song.Players))
+		for _, sp := range song.Players {
+			normTag := gamedetect.NormalizeGameTag(sp.RawTag)
+			pv := dvrSongPlayerView{
+				Label:  normTag,
+				RawTag: normTag,
+				Side:   sp.Side,
+				Chart:  strings.ToUpper(strings.TrimSpace(sp.Chart)),
+				Score:  sp.Score,
+			}
+			if normTag != "" {
+				for _, p := range profiles {
+					cfgTag := p.GameTags[gameType]
+					if cfgTag != "" && gamedetect.TagsMatch(cfgTag, normTag) {
+						name := strings.TrimSpace(p.DisplayName)
+						if name == "" {
+							name = normTag
+						}
+						pv.Label = name
+						pv.UserSub = p.UserSub
+						pv.Mapped = true
+						pv.IsMe = p.UserSub == viewerSub
+						break
+					}
+				}
+			}
+			if pv.Label == "" && sp.Side > 0 {
+				pv.Label = fmt.Sprintf("P%d", sp.Side)
+			}
+			players = append(players, pv)
+		}
+		if strings.TrimSpace(song.Title) != "" || len(players) > 0 {
+			out = append(out, dvrSongView{
+				StartTime: song.StartTime.UTC(),
+				EndTime:   song.EndTime.UTC(),
+				Title:     strings.TrimSpace(song.Title),
 				Players:   players,
 			})
 		}
@@ -3985,8 +4055,9 @@ func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Re
 		return
 	}
 	var req struct {
-		Chunks      []daemonChunkInput         `json:"chunks"`
-		Annotations []cloudstore.DVRAnnotation `json:"annotations,omitempty"`
+		Chunks      []daemonChunkInput             `json:"chunks"`
+		Annotations []cloudstore.DVRAnnotation     `json:"annotations,omitempty"`
+		Songs       []cloudstore.DVRSongAnnotation `json:"songs,omitempty"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
@@ -4086,11 +4157,73 @@ func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Re
 			})
 		}
 	}
+	var songs []cloudstore.DVRSongAnnotation
+	if len(req.Songs) > 0 {
+		rawSongs := req.Songs
+		if len(rawSongs) > 500 {
+			rawSongs = rawSongs[len(rawSongs)-500:]
+		}
+		for _, sng := range rawSongs {
+			if sng.StartTime.IsZero() || sng.EndTime.IsZero() {
+				continue
+			}
+			title := strings.TrimSpace(sng.Title)
+			if r := []rune(title); len(r) > 120 {
+				title = string(r[:120])
+			}
+			players := make([]cloudstore.DVRSongPlayer, 0, min(2, len(sng.Players)))
+			for _, sp := range sng.Players {
+				if len(players) >= 2 {
+					break
+				}
+				normTag := gamedetect.NormalizeGameTag(sp.RawTag)
+				if len([]rune(normTag)) > 32 {
+					normTag = ""
+				}
+				chart := strings.ToUpper(strings.TrimSpace(sp.Chart))
+				if len([]rune(chart)) > 16 {
+					chart = ""
+				}
+				score := sp.Score
+				if score < 0 || score > 1_000_000 {
+					score = 0
+				}
+				side := sp.Side
+				if side != 1 && side != 2 {
+					side = 0
+				}
+				if normTag == "" && chart == "" && score == 0 {
+					continue
+				}
+				players = append(players, cloudstore.DVRSongPlayer{
+					RawTag: normTag,
+					Side:   side,
+					Chart:  chart,
+					Score:  score,
+				})
+			}
+			if title == "" && len(players) == 0 {
+				continue
+			}
+			start := sng.StartTime.UTC()
+			end := sng.EndTime.UTC()
+			if end.Before(start) {
+				end = start
+			}
+			songs = append(songs, cloudstore.DVRSongAnnotation{
+				StartTime: start,
+				EndTime:   end,
+				Title:     title,
+				Players:   players,
+			})
+		}
+	}
 	tl := cloudstore.CabTimeline{
 		CabID:       cab.ID,
 		ArcadeSlug:  cab.ArcadeSlug,
 		Chunks:      chunks,
 		Annotations: annotations,
+		Songs:       songs,
 		UpdatedAt:   time.Now().UTC(),
 	}
 	if err := s.store.UpsertCabTimeline(r.Context(), tl); err != nil {

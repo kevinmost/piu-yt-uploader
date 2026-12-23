@@ -1727,6 +1727,28 @@ export function AdminView({
                               Ignored rivals: {detectState.result.ignored_rivals.join(", ")}
                             </div>
                           ) : null}
+                          {detectState.result?.song &&
+                          (detectState.result.song.title ||
+                            (detectState.result.song.players &&
+                              detectState.result.song.players.length > 0)) ? (
+                            <div className="mt-1 text-[11px] text-sky-200/90">
+                              Song: {detectState.result.song.title || "(untitled)"}
+                              {detectState.result.song.players &&
+                              detectState.result.song.players.length > 0
+                                ? ` · ${detectState.result.song.players
+                                    .map((p) => {
+                                      const parts: string[] = [];
+                                      if (p.chart) parts.push(p.chart);
+                                      if (p.score && p.score > 0) {
+                                        parts.push(`${Math.floor(p.score / 1000)}k`);
+                                      }
+                                      return parts.join(" ");
+                                    })
+                                    .filter(Boolean)
+                                    .join(" / ")}`
+                                : ""}
+                            </div>
+                          ) : null}
                         </div>
                       ) : null}
 

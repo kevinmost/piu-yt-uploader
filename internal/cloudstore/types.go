@@ -225,13 +225,30 @@ type DVRAnnotation struct {
 	RawTags   []string  `json:"raw_tags" firestore:"raw_tags"`
 }
 
+// DVRSongPlayer represents one non-rival player's chart and score on a Stage Result screen.
+type DVRSongPlayer struct {
+	RawTag string `json:"raw_tag,omitempty" firestore:"raw_tag,omitempty"`
+	Side   int    `json:"side,omitempty" firestore:"side,omitempty"`
+	Chart  string `json:"chart,omitempty" firestore:"chart,omitempty"`
+	Score  int    `json:"score,omitempty" firestore:"score,omitempty"`
+}
+
+// DVRSongAnnotation represents a single played song span detected from a Stage Result screen.
+type DVRSongAnnotation struct {
+	StartTime time.Time       `json:"start_time" firestore:"start_time"`
+	EndTime   time.Time       `json:"end_time" firestore:"end_time"`
+	Title     string          `json:"title,omitempty" firestore:"title,omitempty"`
+	Players   []DVRSongPlayer `json:"players,omitempty" firestore:"players,omitempty"`
+}
+
 // CabTimeline holds the latest rolling DVR chunk manifest and annotations synced by a cab daemon.
 type CabTimeline struct {
-	CabID       string          `json:"cab_id" firestore:"cab_id"`
-	ArcadeSlug  string          `json:"arcade_slug" firestore:"arcade_slug"`
-	Chunks      []DVRChunkMeta  `json:"chunks" firestore:"chunks"`
-	Annotations []DVRAnnotation `json:"annotations,omitempty" firestore:"annotations,omitempty"`
-	UpdatedAt   time.Time       `json:"updated_at" firestore:"updated_at"`
+	CabID       string              `json:"cab_id" firestore:"cab_id"`
+	ArcadeSlug  string              `json:"arcade_slug" firestore:"arcade_slug"`
+	Chunks      []DVRChunkMeta      `json:"chunks" firestore:"chunks"`
+	Annotations []DVRAnnotation     `json:"annotations,omitempty" firestore:"annotations,omitempty"`
+	Songs       []DVRSongAnnotation `json:"songs,omitempty" firestore:"songs,omitempty"`
+	UpdatedAt   time.Time           `json:"updated_at" firestore:"updated_at"`
 }
 
 // ClipStatus enumerates private extracted clip lifecycle states.

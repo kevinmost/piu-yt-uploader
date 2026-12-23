@@ -798,12 +798,22 @@ func TestSQLiteGameTagsAndTimelineAnnotations(t *testing.T) {
 		t.Fatalf("unexpected cab: %+v, err=%v", cab, err)
 	}
 
-	// Timeline annotations round-trip.
+	// Timeline annotations and songs round-trip.
 	if err := st.UpsertCabTimeline(ctx, CabTimeline{
 		CabID:      "cab-piu",
 		ArcadeSlug: "piu-arc",
 		Annotations: []DVRAnnotation{
 			{StartTime: now.Add(-5 * time.Minute), EndTime: now, RawTags: []string{"OCTANE#5357"}},
+		},
+		Songs: []DVRSongAnnotation{
+			{
+				StartTime: now.Add(-4 * time.Minute),
+				EndTime:   now,
+				Title:     "Gargoyle - FULL SONG -",
+				Players: []DVRSongPlayer{
+					{RawTag: "OCTANE#5357", Side: 1, Chart: "S21", Score: 853216},
+				},
+			},
 		},
 		UpdatedAt: now,
 	}); err != nil {
@@ -812,5 +822,8 @@ func TestSQLiteGameTagsAndTimelineAnnotations(t *testing.T) {
 	tl, err := st.GetCabTimeline(ctx, "cab-piu")
 	if err != nil || len(tl.Annotations) != 1 || tl.Annotations[0].RawTags[0] != "OCTANE#5357" {
 		t.Fatalf("unexpected timeline annotations: %+v, err=%v", tl, err)
+	}
+	if len(tl.Songs) != 1 || tl.Songs[0].Title != "Gargoyle - FULL SONG -" || len(tl.Songs[0].Players) != 1 || tl.Songs[0].Players[0].Score != 853216 || tl.Songs[0].Players[0].Chart != "S21" {
+		t.Fatalf("unexpected timeline songs: %+v", tl.Songs)
 	}
 }

@@ -8,35 +8,52 @@ import (
 	"image/color"
 	"image/jpeg"
 	"math"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 )
 
 // piuPhoenix2Detector detects active P1/P2 AMPass tags on Pump It Up Phoenix 2
-// Song Select and Play Result screens directly from the raw 16:9 capture source.
+// Song Select, Stage Result, and Play Result screens directly from the raw 16:9
+// capture source, plus song title / chart / score on Stage Result screens.
 type piuPhoenix2Detector struct{}
 
 var piuPhoenix2Regions = struct {
-	P1Banner RegionSpec
-	P1Tag    RegionSpec
-	P1Hearts RegionSpec
-	P2Banner RegionSpec
-	P2Tag    RegionSpec
-	P2Hearts RegionSpec
+	P1Banner     RegionSpec
+	P1Tag        RegionSpec
+	P1Hearts     RegionSpec
+	P2Banner     RegionSpec
+	P2Tag        RegionSpec
+	P2Hearts     RegionSpec
+	ResultMarker RegionSpec
+	SongTitle    RegionSpec
+	P1Chart      RegionSpec
+	P1Score      RegionSpec
+	P2Chart      RegionSpec
+	P2Score      RegionSpec
 }{
-	P1Banner: RegionSpec{Key: "p1_banner", Label: "P1 Title/Rival", X: 0.210, Y: 0.010, W: 0.255, H: 0.036},
-	P1Tag:    RegionSpec{Key: "p1_tag", Label: "P1 AMPass", X: 0.210, Y: 0.045, W: 0.150, H: 0.032},
-	P1Hearts: RegionSpec{Key: "p1_hearts", Label: "P1 Hearts", X: 0.360, Y: 0.048, W: 0.105, H: 0.025},
-	P2Banner: RegionSpec{Key: "p2_banner", Label: "P2 Title/Rival", X: 0.535, Y: 0.010, W: 0.255, H: 0.036},
-	P2Tag:    RegionSpec{Key: "p2_tag", Label: "P2 AMPass", X: 0.640, Y: 0.045, W: 0.150, H: 0.032},
-	P2Hearts: RegionSpec{Key: "p2_hearts", Label: "P2 Hearts", X: 0.535, Y: 0.048, W: 0.105, H: 0.025},
+	P1Banner:     RegionSpec{Key: "p1_banner", Label: "P1 Title/Rival", X: 0.210, Y: 0.010, W: 0.255, H: 0.036},
+	P1Tag:        RegionSpec{Key: "p1_tag", Label: "P1 AMPass", X: 0.210, Y: 0.045, W: 0.150, H: 0.032},
+	P1Hearts:     RegionSpec{Key: "p1_hearts", Label: "P1 Hearts", X: 0.360, Y: 0.048, W: 0.105, H: 0.025},
+	P2Banner:     RegionSpec{Key: "p2_banner", Label: "P2 Title/Rival", X: 0.535, Y: 0.010, W: 0.255, H: 0.036},
+	P2Tag:        RegionSpec{Key: "p2_tag", Label: "P2 AMPass", X: 0.640, Y: 0.045, W: 0.150, H: 0.032},
+	P2Hearts:     RegionSpec{Key: "p2_hearts", Label: "P2 Hearts", X: 0.535, Y: 0.048, W: 0.105, H: 0.025},
+	ResultMarker: RegionSpec{Key: "result_marker", Label: "Result Marker", X: 0.440, Y: 0.405, W: 0.120, H: 0.088},
+	SongTitle:    RegionSpec{Key: "song_title", Label: "Song Title", X: 0.150, Y: 0.148, W: 0.700, H: 0.062},
+	P1Chart:      RegionSpec{Key: "p1_chart", Label: "P1 Chart", X: 0.305, Y: 0.258, W: 0.072, H: 0.115},
+	P1Score:      RegionSpec{Key: "p1_score", Label: "P1 Score", X: 0.090, Y: 0.382, W: 0.195, H: 0.072},
+	P2Chart:      RegionSpec{Key: "p2_chart", Label: "P2 Chart", X: 0.625, Y: 0.258, W: 0.072, H: 0.115},
+	P2Score:      RegionSpec{Key: "p2_score", Label: "P2 Score", X: 0.715, Y: 0.382, W: 0.195, H: 0.072},
 }
 
 const (
 	p1TagCodeKey = "p1_tag_code"
 	p2TagCodeKey = "p2_tag_code"
 )
+
+var chartLevelRe = regexp.MustCompile(`([0-9OILSBZ]{1,2})`)
 
 func (piuPhoenix2Detector) ID() string          { return GamePIUPhoenix2 }
 func (piuPhoenix2Detector) DisplayName() string { return "Pump It Up Phoenix 2" }
@@ -57,8 +74,8 @@ func (piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, ocr OC
 		{spec: piuPhoenix2Regions.P2Tag, isTagPlate: true, codeKey: p2TagCodeKey},
 	}
 
-	rawCrops := make(map[string]image.Image, 6)
-	ocrCrops := make(map[string]image.Image, 6)
+	rawCrops := make(map[string]image.Image, 12)
+	ocrCrops := make(map[string]image.Image, 7)
 	for _, entry := range ocrSpecs {
 		cropped := cropNormalized(frame, entry.spec)
 		rawCrops[entry.spec.Key] = cropped
@@ -79,6 +96,11 @@ func (piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, ocr OC
 	rawCrops[piuPhoenix2Regions.P1Hearts.Key] = cropNormalized(frame, piuPhoenix2Regions.P1Hearts)
 	rawCrops[piuPhoenix2Regions.P2Hearts.Key] = cropNormalized(frame, piuPhoenix2Regions.P2Hearts)
 
+	// Cheaply include the center PERFECT/GREAT marker in the same OCR batch.
+	resultMarkerCrop := cropNormalized(frame, piuPhoenix2Regions.ResultMarker)
+	rawCrops[piuPhoenix2Regions.ResultMarker.Key] = resultMarkerCrop
+	ocrCrops[piuPhoenix2Regions.ResultMarker.Key] = preprocessForOCR(resultMarkerCrop, true)
+
 	texts, err := ocr.RecognizeBatch(ctx, ocrCrops)
 	if err != nil {
 		return DetectionResult{}, err
@@ -88,18 +110,18 @@ func (piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, ocr OC
 	rivalSet := make(map[string]struct{}, 2)
 	regionDebugNotes := make(map[string]string, 4)
 
-	processSide := func(bannerKey, tagKey, tagCodeKey, heartsKey string) {
+	processSide := func(bannerKey, tagKey, tagCodeKey, heartsKey string) (tag string, isRival bool) {
 		bannerRaw := strings.TrimSpace(texts[bannerKey])
 		tagRaw := strings.TrimSpace(texts[tagKey])
 		codeRaw := strings.TrimSpace(texts[tagCodeKey])
-		tag, usedCode := extractTagWithFallback(tagRaw, codeRaw)
-		if usedCode && tag != "" {
+		resolvedTag, usedCode := extractTagWithFallback(tagRaw, codeRaw)
+		if usedCode && resolvedTag != "" {
 			if tagRaw == "" {
-				regionDebugNotes[tagKey] = "[code: " + codeRaw + "] → " + tag
+				regionDebugNotes[tagKey] = "[code: " + codeRaw + "] → " + resolvedTag
 			} else {
-				regionDebugNotes[tagKey] = tagRaw + " [code: " + codeRaw + "] → " + tag
+				regionDebugNotes[tagKey] = tagRaw + " [code: " + codeRaw + "] → " + resolvedTag
 			}
-		} else if tag == "" && codeRaw != "" {
+		} else if resolvedTag == "" && codeRaw != "" {
 			if tagRaw == "" {
 				regionDebugNotes[tagKey] = "[code: " + codeRaw + "]"
 			} else {
@@ -116,18 +138,19 @@ func (piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, ocr OC
 					regionDebugNotes[bannerKey] = bannerRaw + " [visual: RIVAL]"
 				}
 			}
-			if tag != "" {
-				rivalSet[tag] = struct{}{}
+			if resolvedTag != "" {
+				rivalSet[resolvedTag] = struct{}{}
 			}
-			return
+			return resolvedTag, true
 		}
-		if tag != "" {
-			tagSet[tag] = struct{}{}
+		if resolvedTag != "" {
+			tagSet[resolvedTag] = struct{}{}
 		}
+		return resolvedTag, false
 	}
 
-	processSide(piuPhoenix2Regions.P1Banner.Key, piuPhoenix2Regions.P1Tag.Key, p1TagCodeKey, piuPhoenix2Regions.P1Hearts.Key)
-	processSide(piuPhoenix2Regions.P2Banner.Key, piuPhoenix2Regions.P2Tag.Key, p2TagCodeKey, piuPhoenix2Regions.P2Hearts.Key)
+	p1Tag, p1Rival := processSide(piuPhoenix2Regions.P1Banner.Key, piuPhoenix2Regions.P1Tag.Key, p1TagCodeKey, piuPhoenix2Regions.P1Hearts.Key)
+	p2Tag, p2Rival := processSide(piuPhoenix2Regions.P2Banner.Key, piuPhoenix2Regions.P2Tag.Key, p2TagCodeKey, piuPhoenix2Regions.P2Hearts.Key)
 
 	tags := make([]string, 0, len(tagSet))
 	for tag := range tagSet {
@@ -145,10 +168,64 @@ func (piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, ocr OC
 		Tags:          tags,
 		IgnoredRivals: rivals,
 	}
+
+	isStageResult := isStageResultMarker(texts[piuPhoenix2Regions.ResultMarker.Key])
+	var stageDebugSpecs []RegionSpec
+	var stageTexts map[string]string
+	if isStageResult {
+		res.IsStageResult = true
+		stageCrops := make(map[string]image.Image, 5)
+		addStageCrop := func(spec RegionSpec) {
+			c := cropNormalized(frame, spec)
+			rawCrops[spec.Key] = c
+			stageCrops[spec.Key] = preprocessForOCR(c, true)
+			stageDebugSpecs = append(stageDebugSpecs, spec)
+		}
+		addStageCrop(piuPhoenix2Regions.SongTitle)
+		if !p1Rival {
+			addStageCrop(piuPhoenix2Regions.P1Chart)
+			addStageCrop(piuPhoenix2Regions.P1Score)
+		}
+		if !p2Rival {
+			addStageCrop(piuPhoenix2Regions.P2Chart)
+			addStageCrop(piuPhoenix2Regions.P2Score)
+		}
+		stageTexts, err = ocr.RecognizeBatch(ctx, stageCrops)
+		if err != nil {
+			return DetectionResult{}, err
+		}
+
+		title := cleanSongTitle(stageTexts[piuPhoenix2Regions.SongTitle.Key])
+		var songPlayers []DetectedSongPlayer
+		addPlayer := func(side int, rawTag string, isRival bool, chartSpec, scoreSpec RegionSpec) {
+			if isRival {
+				return
+			}
+			chart := parsePIUChart(stageTexts[chartSpec.Key], rawCrops[chartSpec.Key])
+			score := parsePIUScore(stageTexts[scoreSpec.Key])
+			if rawTag != "" || (chart != "" && score > 0) {
+				songPlayers = append(songPlayers, DetectedSongPlayer{
+					RawTag: rawTag,
+					Side:   side,
+					Chart:  chart,
+					Score:  score,
+				})
+			}
+		}
+		addPlayer(1, p1Tag, p1Rival, piuPhoenix2Regions.P1Chart, piuPhoenix2Regions.P1Score)
+		addPlayer(2, p2Tag, p2Rival, piuPhoenix2Regions.P2Chart, piuPhoenix2Regions.P2Score)
+
+		if title != "" || len(songPlayers) > 0 {
+			res.Song = &DetectedSongResult{
+				Title:   title,
+				Players: songPlayers,
+			}
+		}
+	}
+
 	if includeDebug {
-		res.Regions = make([]DebugRegion, 0, len(ocrSpecs))
-		for _, entry := range ocrSpecs {
-			spec := entry.spec
+		res.Regions = make([]DebugRegion, 0, len(ocrSpecs)+len(stageDebugSpecs))
+		appendRegion := func(spec RegionSpec, text string) {
 			var dataURL string
 			if img := rawCrops[spec.Key]; img != nil {
 				var buf bytes.Buffer
@@ -156,19 +233,176 @@ func (piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, ocr OC
 					dataURL = "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
 				}
 			}
+			res.Regions = append(res.Regions, DebugRegion{
+				Key:          spec.Key,
+				Label:        spec.Label,
+				OCRText:      text,
+				ImageDataURL: dataURL,
+			})
+		}
+		for _, entry := range ocrSpecs {
+			spec := entry.spec
 			ocrText := strings.TrimSpace(texts[spec.Key])
 			if note, ok := regionDebugNotes[spec.Key]; ok {
 				ocrText = note
 			}
-			res.Regions = append(res.Regions, DebugRegion{
-				Key:          spec.Key,
-				Label:        spec.Label,
-				OCRText:      ocrText,
-				ImageDataURL: dataURL,
-			})
+			appendRegion(spec, ocrText)
+		}
+		for _, spec := range stageDebugSpecs {
+			appendRegion(spec, strings.TrimSpace(stageTexts[spec.Key]))
 		}
 	}
 	return res, nil
+}
+
+func isStageResultMarker(raw string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(raw))
+	if upper == "" {
+		return false
+	}
+	if strings.Contains(upper, "PERFECT") || strings.Contains(upper, "GREAT") {
+		return true
+	}
+	tokens := strings.FieldsFunc(upper, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	for _, tok := range tokens {
+		if len(tok) >= 6 && len(tok) <= 8 && levenshtein(tok, "PERFECT") <= 1 {
+			return true
+		}
+		if len(tok) >= 4 && len(tok) <= 6 && levenshtein(tok, "GREAT") <= 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func cleanSongTitle(raw string) string {
+	fields := strings.Fields(strings.TrimSpace(raw))
+	if len(fields) == 0 {
+		return ""
+	}
+	title := strings.Join(fields, " ")
+	runes := []rune(title)
+	if len(runes) > 120 {
+		title = string(runes[:120])
+	}
+	return title
+}
+
+func parsePIUScore(raw string) int {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0
+	}
+	var b strings.Builder
+	for _, r := range s {
+		switch r {
+		case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+			b.WriteRune(r)
+		case 'O', 'o':
+			b.WriteByte('0')
+		case 'I', 'i', 'l':
+			b.WriteByte('1')
+		case 'Z', 'z':
+			b.WriteByte('2')
+		case 'S', 's':
+			b.WriteByte('5')
+		case 'B', 'b':
+			b.WriteByte('8')
+		}
+	}
+	digits := b.String()
+	if digits == "" {
+		return 0
+	}
+	if len(digits) > 7 {
+		digits = digits[len(digits)-7:]
+	}
+	val, err := strconv.Atoi(digits)
+	if err != nil || val <= 0 || val > 1_000_000 {
+		return 0
+	}
+	return val
+}
+
+// parsePIUChart parses a PIU Phoenix 2 chart badge OCR string (e.g. "SINGLE 21", "DOUBLE 18", "CO-OP x2")
+// into compact form ("S21", "D18", "CO-OP"). If the mode word is missed, it falls back to the badge hue
+// (red = S, green = D, yellow/amber = CO-OP).
+func parsePIUChart(raw string, badgeCrop image.Image) string {
+	upper := strings.ToUpper(strings.TrimSpace(raw))
+	mode := ""
+	switch {
+	case strings.Contains(upper, "CO-OP") || strings.Contains(upper, "COOP") || strings.Contains(upper, "CO OP"):
+		mode = "CO-OP"
+	case strings.Contains(upper, "DOUBLE") || strings.Contains(upper, "DBL"):
+		mode = "D"
+	case strings.Contains(upper, "SINGLE") || strings.Contains(upper, "SGL"):
+		mode = "S"
+	}
+
+	level := 0
+	// Strip mode words before scanning digits so stray characters like 'S'/'I' don't confuse level parsing.
+	levelSrc := upper
+	for _, word := range []string{"SINGLE", "DOUBLE", "CO-OP", "COOP", "CO OP", "DBL", "SGL"} {
+		levelSrc = strings.ReplaceAll(levelSrc, word, " ")
+	}
+	for _, m := range chartLevelRe.FindAllString(levelSrc, -1) {
+		norm := normalizeOCRDigits(m)
+		if norm == "" {
+			continue
+		}
+		if v, err := strconv.Atoi(norm); err == nil && v >= 1 && v <= 28 {
+			level = v
+			break
+		}
+	}
+
+	if mode == "" && badgeCrop != nil {
+		mode = detectChartBadgeColorMode(badgeCrop)
+	}
+	if mode == "CO-OP" {
+		return "CO-OP"
+	}
+	if mode != "" && level > 0 {
+		return mode + strconv.Itoa(level)
+	}
+	return ""
+}
+
+func detectChartBadgeColorMode(img image.Image) string {
+	b := img.Bounds()
+	if b.Dx() <= 0 || b.Dy() <= 0 {
+		return ""
+	}
+	var red, green, yellow int
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			r, g, bl, _ := img.At(x, y).RGBA()
+			r8 := int(r >> 8)
+			g8 := int(g >> 8)
+			b8 := int(bl >> 8)
+			if r8 > 140 && g8 < 90 && b8 < 90 && r8-g8 > 60 {
+				red++
+			} else if g8 > 120 && r8 < 100 && b8 < 100 && g8-r8 > 35 {
+				green++
+			} else if r8 > 160 && g8 > 140 && b8 < 80 {
+				yellow++
+			}
+		}
+	}
+	total := b.Dx() * b.Dy()
+	minPixels := max(8, total/12)
+	if red >= green && red >= yellow && red >= minPixels {
+		return "S"
+	}
+	if green >= red && green >= yellow && green >= minPixels {
+		return "D"
+	}
+	if yellow >= red && yellow >= green && yellow >= minPixels {
+		return "CO-OP"
+	}
+	return ""
 }
 
 // isRivalBannerText matches "RIVAL" and single-edit OCR confusions such as R1VAL, RIUAL, RNAL, RIVAI, RIVA1.

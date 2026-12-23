@@ -150,6 +150,7 @@ CREATE TABLE IF NOT EXISTS cab_timelines (
 	arcade_slug TEXT NOT NULL DEFAULT '',
 	chunks_json TEXT NOT NULL DEFAULT '[]',
 	annotations_json TEXT NOT NULL DEFAULT '[]',
+	songs_json TEXT NOT NULL DEFAULT '[]',
 	updated_at INTEGER NOT NULL
 );
 
@@ -227,6 +228,7 @@ CREATE INDEX IF NOT EXISTS idx_commands_cab_status ON commands(cab_id, status, c
 		`ALTER TABLE cabs ADD COLUMN obs_capture_source TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE cabs ADD COLUMN obs_sources_json TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE cab_timelines ADD COLUMN annotations_json TEXT NOT NULL DEFAULT '[]'`,
+		`ALTER TABLE cab_timelines ADD COLUMN songs_json TEXT NOT NULL DEFAULT '[]'`,
 		`ALTER TABLE commands ADD COLUMN result_json TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE jobs ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`,
 	}
@@ -1286,13 +1288,19 @@ func (s *SQLiteStore) UpsertCabTimeline(ctx context.Context, tl CabTimeline) err
 			annJSON = string(b)
 		}
 	}
+	songsJSON := "[]"
+	if len(tl.Songs) > 0 {
+		if b, err := json.Marshal(tl.Songs); err == nil {
+			songsJSON = string(b)
+		}
+	}
 	now := time.Now().UTC()
 	_, err = s.db.ExecContext(ctx, `
-INSERT INTO cab_timelines (cab_id, arcade_slug, chunks_json, annotations_json, updated_at)
-VALUES (?, ?, ?, ?, ?)
+INSERT INTO cab_timelines (cab_id, arcade_slug, chunks_json, annotations_json, songs_json, updated_at)
+VALUES (?, ?, ?, ?, ?, ?)
 ON CONFLICT(cab_id) DO UPDATE SET
-	arcade_slug=excluded.arcade_slug, chunks_json=excluded.chunks_json, annotations_json=excluded.annotations_json, updated_at=excluded.updated_at`,
-		tl.CabID, tl.ArcadeSlug, string(chunksJSON), annJSON, unixNanoOrZero(now))
+	arcade_slug=excluded.arcade_slug, chunks_json=excluded.chunks_json, annotations_json=excluded.annotations_json, songs_json=excluded.songs_json, updated_at=excluded.updated_at`,
+		tl.CabID, tl.ArcadeSlug, string(chunksJSON), annJSON, songsJSON, unixNanoOrZero(now))
 	return err
 }
 
@@ -1305,11 +1313,12 @@ func (s *SQLiteStore) GetCabTimeline(ctx context.Context, cabID string) (CabTime
 		tl         CabTimeline
 		chunksJSON string
 		annJSON    string
+		songsJSON  string
 		updated    int64
 	)
 	err := s.db.QueryRowContext(ctx, `
-SELECT cab_id, arcade_slug, chunks_json, annotations_json, updated_at
-FROM cab_timelines WHERE cab_id = ?`, cabID).Scan(&tl.CabID, &tl.ArcadeSlug, &chunksJSON, &annJSON, &updated)
+SELECT cab_id, arcade_slug, chunks_json, annotations_json, songs_json, updated_at
+FROM cab_timelines WHERE cab_id = ?`, cabID).Scan(&tl.CabID, &tl.ArcadeSlug, &chunksJSON, &annJSON, &songsJSON, &updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return CabTimeline{}, ErrNotFound
 	}
@@ -1350,6 +1359,16 @@ FROM cab_timelines WHERE cab_id = ?`, cabID).Scan(&tl.CabID, &tl.ArcadeSlug, &ch
 				anns[i].EndTime = anns[i].EndTime.UTC()
 			}
 			tl.Annotations = anns
+		}
+	}
+	if strings.TrimSpace(songsJSON) != "" && songsJSON != "[]" {
+		var songs []DVRSongAnnotation
+		if err := json.Unmarshal([]byte(songsJSON), &songs); err == nil {
+			for i := range songs {
+				songs[i].StartTime = songs[i].StartTime.UTC()
+				songs[i].EndTime = songs[i].EndTime.UTC()
+			}
+			tl.Songs = songs
 		}
 	}
 	tl.UpdatedAt = fromUnixNano(updated)

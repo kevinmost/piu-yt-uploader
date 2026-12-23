@@ -2291,6 +2291,16 @@ func TestGameDetectionAdminAndTimelineAnnotations(t *testing.T) {
 				"raw_tags":   []string{"octane #5357"},
 			},
 		},
+		"songs": []map[string]any{
+			{
+				"start_time": now.Add(-3 * time.Minute),
+				"end_time":   now,
+				"title":      "Gargoyle - FULL SONG -",
+				"players": []map[string]any{
+					{"raw_tag": "octane #5357", "side": 1, "chart": "S21", "score": 853216},
+				},
+			},
+		},
 	})
 	tlReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/daemon/v1/dvr/timeline", bytes.NewReader(tlBody))
 	tlReq.Header.Set("Authorization", "Bearer "+daemonTok)
@@ -2335,7 +2345,7 @@ func TestGameDetectionAdminAndTimelineAnnotations(t *testing.T) {
 		t.Fatalf("admin PUT game-tags status = %d, want 200", mapResp.StatusCode)
 	}
 
-	// 7. Alice fetches timeline and retroactively sees her display name with is_me=true.
+	// 7. Alice fetches timeline and retroactively sees her display name with is_me=true on players and songs.
 	getTLResp, err := aliceCl.Get(ts.URL + "/api/arcades/piu-arc/cabs/cab-piu/dvr/timeline")
 	if err != nil {
 		t.Fatal(err)
@@ -2348,6 +2358,16 @@ func TestGameDetectionAdminAndTimelineAnnotations(t *testing.T) {
 				IsMe   bool   `json:"is_me"`
 			} `json:"players"`
 		} `json:"annotations"`
+		Songs []struct {
+			Title   string `json:"title"`
+			Players []struct {
+				Label  string `json:"label"`
+				Chart  string `json:"chart"`
+				Score  int    `json:"score"`
+				Mapped bool   `json:"mapped"`
+				IsMe   bool   `json:"is_me"`
+			} `json:"players"`
+		} `json:"songs"`
 	}
 	if err := json.NewDecoder(getTLResp.Body).Decode(&getTLOut); err != nil {
 		t.Fatal(err)
@@ -2359,5 +2379,12 @@ func TestGameDetectionAdminAndTimelineAnnotations(t *testing.T) {
 	p := getTLOut.Annotations[0].Players[0]
 	if p.Label != "Alice" || !p.Mapped || !p.IsMe {
 		t.Fatalf("expected resolved player {Alice, mapped=true, is_me=true}, got %+v", p)
+	}
+	if len(getTLOut.Songs) != 1 || getTLOut.Songs[0].Title != "Gargoyle - FULL SONG -" || len(getTLOut.Songs[0].Players) != 1 {
+		t.Fatalf("unexpected songs: %+v", getTLOut.Songs)
+	}
+	sp := getTLOut.Songs[0].Players[0]
+	if sp.Label != "Alice" || !sp.Mapped || !sp.IsMe || sp.Chart != "S21" || sp.Score != 853216 {
+		t.Fatalf("unexpected resolved song player: %+v", sp)
 	}
 }

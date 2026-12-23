@@ -308,3 +308,122 @@ func TestAnnotationTrackerBridgeAndPrune(t *testing.T) {
 		t.Fatalf("after Prune = %+v, want 2 spans starting at t2", after)
 	}
 }
+
+func TestPIUPhoenix2StageResultAndSongTracking(t *testing.T) {
+	det, ok := ForGame(GamePIUPhoenix2)
+	if !ok {
+		t.Fatal("expected piu_phoenix_2 detector to be registered")
+	}
+
+	// Score parsing handles leading zeros & OCR digit lookalikes.
+	if got := parsePIUScore("0853216"); got != 853216 {
+		t.Fatalf("parsePIUScore(0853216) = %d, want 853216", got)
+	}
+	if got := parsePIUScore("O66S429"); got != 665429 {
+		t.Fatalf("parsePIUScore(O66S429) = %d, want 665429", got)
+	}
+	if got := parsePIUScore("0000000"); got != 0 {
+		t.Fatalf("parsePIUScore(0000000) = %d, want 0", got)
+	}
+
+	// Case 1: 2P Stage Result returns song title + both players' charts & scores.
+	frame := image.NewRGBA(image.Rect(0, 0, 1920, 1080))
+	fillSpec(frame, piuPhoenix2Regions.P1Chart, color.RGBA{200, 25, 25, 255}) // red = Single
+	fillSpec(frame, piuPhoenix2Regions.P2Chart, color.RGBA{25, 190, 45, 255}) // green = Double
+
+	res, err := det.Detect(context.Background(), frame, mockOCR{texts: map[string]string{
+		"p1_banner":     "[S] ADVANCED LV.5",
+		"p1_tag":        "ANNA #5713",
+		"p2_banner":     "[LEGACY] ADVANCED LV.2",
+		"p2_tag":        "NAXY #7510",
+		"result_marker": "PERFECT",
+		"song_title":    "Gargoyle - FULL SONG -",
+		"p1_chart":      "SINGLE 21",
+		"p1_score":      "0665429",
+		"p2_chart":      "21", // test green badge color fallback -> D21
+		"p2_score":      "0853216",
+	}}, true)
+	if err != nil {
+		t.Fatalf("Detect 2P Stage Result: %v", err)
+	}
+	if !res.IsStageResult || res.Song == nil {
+		t.Fatalf("expected IsStageResult=true with Song, got %+v", res)
+	}
+	if res.Song.Title != "Gargoyle - FULL SONG -" {
+		t.Fatalf("Song.Title = %q, want Gargoyle - FULL SONG -", res.Song.Title)
+	}
+	if len(res.Song.Players) != 2 {
+		t.Fatalf("len(Song.Players) = %d, want 2: %+v", len(res.Song.Players), res.Song.Players)
+	}
+	if res.Song.Players[0].Chart != "S21" || res.Song.Players[0].Score != 665429 || res.Song.Players[0].RawTag != "ANNA#5713" {
+		t.Fatalf("unexpected P1 song player: %+v", res.Song.Players[0])
+	}
+	if res.Song.Players[1].Chart != "D21" || res.Song.Players[1].Score != 853216 || res.Song.Players[1].RawTag != "NAXY#7510" {
+		t.Fatalf("unexpected P2 song player: %+v", res.Song.Players[1])
+	}
+
+	// Case 2: 1P with RIVAL on P2 -> P2's chart & score MUST be completely ignored.
+	resRival, err := det.Detect(context.Background(), frame, mockOCR{texts: map[string]string{
+		"p1_banner":     "[LEGACY] EXPERT LV.5",
+		"p1_tag":        "OCTANE #5357",
+		"p2_banner":     "RIVAL",
+		"p2_tag":        "CHARURUN #2868",
+		"result_marker": "GREAT",
+		"song_title":    "Onslaught",
+		"p1_chart":      "SINGLE 21",
+		"p1_score":      "0912345",
+		"p2_chart":      "SINGLE 21",
+		"p2_score":      "0999999",
+	}}, false)
+	if err != nil {
+		t.Fatalf("Detect Rival Stage Result: %v", err)
+	}
+	if resRival.Song == nil || len(resRival.Song.Players) != 1 || resRival.Song.Players[0].RawTag != "OCTANE#5357" || resRival.Song.Players[0].Score != 912345 {
+		t.Fatalf("expected only OCTANE#5357 (rival ignored), got %+v", resRival.Song)
+	}
+
+	// Verify RecordFrame stitches Song Select -> gameplay -> Stage Result and merges consecutive result frames.
+	path := filepath.Join(t.TempDir(), "state.json")
+	tr := NewAnnotationTracker(path)
+	t0 := time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC)
+	tr.RecordFrame(t0, DetectionResult{Tags: []string{"OCTANE#5357"}}) // Song Select
+	t1 := t0.Add(2*time.Minute + 30*time.Second)                       // Stage Result frame 1 (score missed)
+	tr.RecordFrame(t1, DetectionResult{
+		Tags:          []string{"OCTANE#5357"},
+		IsStageResult: true,
+		Song: &DetectedSongResult{
+			Title:   "Onslaught",
+			Players: []DetectedSongPlayer{{RawTag: "OCTANE#5357", Side: 1, Chart: "S21", Score: 0}},
+		},
+	})
+	t2 := t1.Add(6 * time.Second) // Stage Result frame 2 (score present)
+	tr.RecordFrame(t2, DetectionResult{
+		Tags:          []string{"OCTANE#5357"},
+		IsStageResult: true,
+		Song: &DetectedSongResult{
+			Title:   "Onslaught",
+			Players: []DetectedSongPlayer{{RawTag: "OCTANE#5357", Side: 1, Chart: "S21", Score: 912345}},
+		},
+	})
+	songs := tr.SnapshotSongs()
+	if len(songs) != 1 {
+		t.Fatalf("got %d songs, want 1: %+v", len(songs), songs)
+	}
+	if !songs[0].StartTime.Equal(t0) || !songs[0].EndTime.Equal(t2) {
+		t.Fatalf("song span = [%v, %v], want [%v, %v]", songs[0].StartTime, songs[0].EndTime, t0, t2)
+	}
+	if songs[0].Players[0].Score != 912345 || songs[0].Players[0].Chart != "S21" {
+		t.Fatalf("expected merged song player score=912345 chart=S21, got %+v", songs[0].Players[0])
+	}
+
+	// Reload from disk and verify songs persisted.
+	trReload := NewAnnotationTracker(path)
+	if len(trReload.SnapshotSongs()) != 1 || trReload.SnapshotSongs()[0].Title != "Onslaught" {
+		t.Fatalf("reloaded songs = %+v", trReload.SnapshotSongs())
+	}
+	// Prune drops old song spans.
+	trReload.Prune(t2.Add(time.Minute))
+	if len(trReload.SnapshotSongs()) != 0 {
+		t.Fatalf("expected songs pruned, got %+v", trReload.SnapshotSongs())
+	}
+}
