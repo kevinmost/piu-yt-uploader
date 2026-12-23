@@ -136,7 +136,7 @@ mise run fnox:store-gcloud-api-credentials # Google OAuth client (openid + youtu
 mise run deploy                           # builds Dockerfile, syncs Secret Manager secrets, deploys Cloud Run
 
 # First-time super-admin bootstrap (zero PII):
-# Run `mise run hub:logs` to copy the one-time SC-XXXX-XXXX bootstrap invite code,
+# Run `mise run hub:bootstrap-code` to print the one-time SC-XXXX-XXXX bootstrap invite code,
 # visit <BASE_URL>/admin, sign in with Google, and redeem it under "Redeem Admin Invite".
 # From there you can mint one-time invite codes for additional super-admins or arcade owners.
 ```

@@ -178,16 +178,52 @@ description = "Alias for `mise run deploy`"
 run = "fnox exec -- bash deploy/deploy-hub.sh"
 
 [tasks."hub:logs"]
-description = "Read recent Cloud Run logs for Stream Cab"
-run = """
+description = "Read recent Cloud Run logs for Stream Cab (including structured JSON logs)"
+run = '''
 fnox exec -- sh -c '
   unset GOOGLE_APPLICATION_CREDENTIALS CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE
-  gcloud run services logs read "${HUB_SERVICE_NAME:-stream-cab-hub}" \
-    --region="${HUB_GCP_REGION:-us-central1}" \
-    --project="${HUB_GCP_PROJECT_ID:?Set HUB_GCP_PROJECT_ID in fnox.toml}" \
-    --limit=100
+  SVC="${HUB_SERVICE_NAME:-stream-cab-hub}"
+  LOC="${HUB_GCP_REGION:-us-central1}"
+  PROJ="${HUB_GCP_PROJECT_ID:?Set HUB_GCP_PROJECT_ID in fnox.toml}"
+  gcloud logging read \
+    "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"${SVC}\" AND resource.labels.location=\"${LOC}\"" \
+    --project="${PROJ}" \
+    --limit=100 \
+    --format=json \
+  | jq -r '\''
+      reverse[] |
+      (.timestamp // "") as $ts |
+      (.severity // "DEFAULT") as $sev |
+      if .jsonPayload then
+        (.jsonPayload.message // .jsonPayload.msg // "") as $msg |
+        (.jsonPayload | del(.message, .msg, .time, .severity, .level) | to_entries | map("\(.key)=\(.value | if type == "string" then . else tojson end)") | join(" ")) as $fields |
+        "\($ts) [\($sev)] \($msg)\(if $fields != "" then " " + $fields else "" end)"
+      elif .textPayload then
+        "\($ts) [\($sev)] \(.textPayload)"
+      elif .httpRequest then
+        "\($ts) [HTTP] \(.httpRequest.requestMethod // "") \(.httpRequest.status // "") \(.httpRequest.requestUrl // "")"
+      else
+        "\($ts) [\($sev)] \(. | tojson)"
+      end
+    '\''
 '
-"""
+'''
+
+[tasks."hub:bootstrap-code"]
+description = "Fetch the one-time bootstrap super-admin invite code from Cloud Run logs"
+run = '''
+fnox exec -- sh -c '
+  unset GOOGLE_APPLICATION_CREDENTIALS CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE
+  SVC="${HUB_SERVICE_NAME:-stream-cab-hub}"
+  LOC="${HUB_GCP_REGION:-us-central1}"
+  PROJ="${HUB_GCP_PROJECT_ID:?Set HUB_GCP_PROJECT_ID in fnox.toml}"
+  gcloud logging read \
+    "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"${SVC}\" AND resource.labels.location=\"${LOC}\" AND jsonPayload.bootstrap_invite_code:*" \
+    --project="${PROJ}" \
+    --limit=5 \
+    --format="value(timestamp,jsonPayload.bootstrap_invite_code,jsonPayload.admin_url,jsonPayload.expires_at)"
+'
+'''
 
 [tasks."server:dev"]
 description = "Run Stream Cab locally without fnox (SQLite + disk blobs fallback)"

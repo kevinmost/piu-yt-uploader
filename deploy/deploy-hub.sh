@@ -592,8 +592,8 @@ fi
 ADMIN_URL="${BASE_URL:-${RUN_URL:-<BASE_URL>}}/admin"
 echo ""
 echo "First-time super-admin setup (if no super-admin has been configured yet):"
-echo "  1. Run: mise run hub:logs"
-echo "  2. Copy the one-time SC-XXXX-XXXX bootstrap_invite_code logged on startup."
+echo "  1. Run: mise run hub:bootstrap-code"
+echo "  2. Copy the one-time SC-XXXX-XXXX bootstrap invite code."
 echo "  3. Visit ${ADMIN_URL}, sign in with Google, and redeem it under 'Redeem Admin Invite'."
 
 if [ "${PUBLIC_ACCESS_BLOCKED}" = "true" ]; then

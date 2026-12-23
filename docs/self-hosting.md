@@ -152,10 +152,10 @@ Super-admins are stored directly in the database (Firestore `platform_config/sin
 
 1. After your first deploy, run:
    ```bash
-   mise run hub:logs
+   mise run hub:bootstrap-code
    ```
    (When running locally, check stdout from `mise run dev`.)
-2. Copy the `bootstrap_invite_code` (`SC-XXXX-XXXX`) from the startup warning log line.
+2. Copy the printed `SC-XXXX-XXXX` bootstrap invite code.
 3. Visit `https://example.com/admin` (or your `*.run.app/admin` URL) and sign in with Google (`openid` only).
 4. Redeem the code in the **Redeem Admin Invite** tab.
 
