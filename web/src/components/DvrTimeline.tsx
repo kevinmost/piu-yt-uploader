@@ -44,10 +44,17 @@ interface WaveformChunk {
 
 const MIN_CLIP_MS = 5_000;
 const NUDGE_MS = 5_000;
-const DEFAULT_SELECTION_MS = 5 * 60_000;
+const DEFAULT_SELECTION_MS = 15 * 60_000;
 const YOUTUBE_UNVERIFIED_LIMIT_SEC = 895; // 14:55
 const FILMSTRIP_TILE_W = 78;
 const WAVEFORM_HEIGHT_PX = 48;
+
+function computeAutoZoom(spanMs: number, selectionMs: number, maxZoom: number): number {
+  if (spanMs <= 0 || maxZoom <= 1) return 1;
+  const effectiveSelMs = Math.max(1000, selectionMs);
+  const raw = spanMs / (effectiveSelMs * 2);
+  return Math.max(1, Math.min(maxZoom, Math.round(raw * 4) / 4));
+}
 const TICK_INTERVALS_MS = [
   30_000,
   60_000,
@@ -234,6 +241,7 @@ export function DvrTimeline({
   const initializedCabRef = useRef<string>("");
   const prevMaxEndMsRef = useRef<number>(0);
   const lastLiveSyncSeqRef = useRef<number>(liveSyncSeq);
+  const pendingScrollTargetRef = useRef<{ midMs: number; align: "center" | "end" } | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const trackRef = useRef<HTMLDivElement | null>(null);
   const waveformCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -253,6 +261,45 @@ export function DvrTimeline({
     return () => ro.disconnect();
   }, [parsedChunks.length]);
 
+  const applyPendingScroll = (behavior: ScrollBehavior) => {
+    const target = pendingScrollTargetRef.current;
+    const el = scrollRef.current;
+    if (!target || !el || spanMs <= 0) return false;
+    if (clampedZoom <= 1) {
+      el.scrollLeft = 0;
+      setScrollLeft(0);
+      pendingScrollTargetRef.current = null;
+      return true;
+    }
+    const totalW = el.scrollWidth;
+    const viewW = el.clientWidth;
+    if (totalW <= viewW || viewW <= 0) return false;
+    const ratio = clamp((target.midMs - minStartMs) / spanMs, 0, 1);
+    const targetX = ratio * totalW;
+    const nextLeft = clamp(
+      target.align === "end" ? targetX - viewW + 24 : targetX - viewW / 2,
+      0,
+      totalW - viewW,
+    );
+    if (behavior === "smooth") {
+      el.scrollTo({ left: nextLeft, behavior: "smooth" });
+    } else {
+      el.scrollLeft = nextLeft;
+    }
+    setScrollLeft(Math.round(nextLeft));
+    pendingScrollTargetRef.current = null;
+    return true;
+  };
+
+  useEffect(() => {
+    if (!pendingScrollTargetRef.current) return;
+    const raf = window.requestAnimationFrame(() => {
+      applyPendingScroll("auto");
+    });
+    return () => window.cancelAnimationFrame(raf);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clampedZoom, innerTrackWidthPx, minStartMs, parsedChunks.length, spanMs, viewportWidth]);
+
   const scrollToTimestamp = (targetMs: number, align: "center" | "end" = "center") => {
     const el = scrollRef.current;
     if (!el || spanMs <= 0 || clampedZoom <= 1) return;
@@ -266,14 +313,28 @@ export function DvrTimeline({
     setScrollLeft(Math.round(nextLeft));
   };
 
-  // Initialize selection to the last 5 minutes when opening a cab (or when first chunks arrive),
-  // snap the end scrubber to the latest captured frame when a live sync completes (or when already
-  // parked at the live edge), and clamp existing manual selection safely on other refreshes.
+  const zoomToSelection = (selStart: number, selEnd: number, smooth = true) => {
+    const nextZoom = computeAutoZoom(spanMs, selEnd - selStart, maxZoom);
+    pendingScrollTargetRef.current = { midMs: (selStart + selEnd) / 2, align: "center" };
+    if (nextZoom === clampedZoom) {
+      window.requestAnimationFrame(() => {
+        applyPendingScroll(smooth ? "smooth" : "auto");
+      });
+      return;
+    }
+    setZoom(nextZoom);
+  };
+
+  // Initialize selection to the last 15 minutes (auto-zoomed so it fills ~50% of the viewport)
+  // when opening a cab or when first chunks arrive, snap the end scrubber to the latest captured
+  // frame when a live sync completes (or when already parked at the live edge), and clamp existing
+  // manual selection safely on other refreshes.
   useEffect(() => {
     if (parsedChunks.length === 0) {
       initializedCabRef.current = "";
       prevMaxEndMsRef.current = 0;
       lastLiveSyncSeqRef.current = liveSyncSeq;
+      pendingScrollTargetRef.current = null;
       setStartMs(0);
       setEndMs(0);
       setZoom(1);
@@ -289,8 +350,12 @@ export function DvrTimeline({
       const nextStart = Math.max(minStartMs, nextEnd - DEFAULT_SELECTION_MS);
       setStartMs(nextStart);
       setEndMs(nextEnd);
-      setZoom(1);
-      setScrollLeft(0);
+      const initZoom = computeAutoZoom(spanMs, nextEnd - nextStart, maxZoom);
+      pendingScrollTargetRef.current = { midMs: (nextStart + nextEnd) / 2, align: "center" };
+      setZoom(initZoom);
+      if (initZoom <= 1) {
+        setScrollLeft(0);
+      }
       setPinnedPreview("end");
       setCustomTitle("");
       setValidationError("");
@@ -938,6 +1003,14 @@ export function DvrTimeline({
                       <circle cx="11" cy="11" r="7" />
                       <path d="M21 21l-4.35-4.35M11 8v6M8 11h6" strokeLinecap="round" />
                     </svg>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => zoomToSelection(effectiveStartMs, effectiveEndMs)}
+                    title="Zoom so selected range fills ~50% of the view"
+                    className="ml-1 h-6 rounded-md border border-border bg-bg px-2 text-[11px] font-medium text-muted transition hover:border-border-strong hover:text-ink"
+                  >
+                    Auto
                   </button>
                 </div>
               ) : null}
