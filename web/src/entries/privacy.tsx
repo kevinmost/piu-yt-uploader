@@ -1,9 +1,12 @@
-import { StrictMode } from "react";
+import { StrictMode, useMemo } from "react";
 import { createRoot } from "react-dom/client";
 import { BrandHeader } from "../components/BrandHeader";
+import { parseHubPageConfig } from "../lib/hub";
 import "../styles.css";
 
 function PrivacyPage() {
+  const { contact_email: contactEmail } = useMemo(() => parseHubPageConfig(), []);
+
   return (
     <main className="mx-auto max-w-3xl px-4 py-6 sm:px-6 sm:py-8">
       <BrandHeader title="Privacy Policy" subtitle="Stream Cab" href="/" />
@@ -14,9 +17,9 @@ function PrivacyPage() {
         <section className="space-y-2">
           <h2 className="text-base font-semibold text-ink">What Stream Cab does</h2>
           <p>
-            Stream Cab lets approved arcade players scrub 5-second storyboard sprite sheets from a
-            cabinet&apos;s rolling continuous DVR buffer, extract private 24-hour MP4 clips to
-            preview or download, and optionally upload a chosen clip directly from the arcade
+            Stream Cab lets approved arcade players scrub 5-second storyboard sprite sheets and
+            audio waveform previews from a cabinet&apos;s rolling continuous DVR buffer, extract
+            private 24-hour MP4 clips to preview or download, and optionally upload a chosen clip directly from the arcade
             capture PC to their own YouTube channel as an{" "}
             <code className="rounded bg-bg px-1.5 py-0.5 font-mono text-xs text-ink">unlisted</code>{" "}
             video.
@@ -40,16 +43,18 @@ function PrivacyPage() {
               <code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">profile</code>{" "}
               scopes are never requested). We store only Google&apos;s opaque account identifier (
               <code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">sub</code>) to
-              keep your session signed in, track per-cabinet membership approvals, and associate
-              your private clips and optional YouTube upload jobs with your session.
+              keep your session signed in, track cabinet membership approvals and arcade-level
+              administration, and associate your private clips and optional YouTube upload jobs with
+              your session.
             </li>
             <li>
               <strong className="font-semibold text-ink">
-                Per-cabinet self-chosen display name:
+                Per-arcade self-chosen display name:
               </strong>{" "}
-              When requesting access to a cabinet, you choose any display name (1–40 characters). It
-              is stored per cabinet and shown only to that cabinet&apos;s administrators so they can
-              approve or manage access without seeing your Google identity.
+              When requesting access to an arcade, you choose any display name once per arcade
+              (1–40 characters). It is stored per arcade and shown only to that arcade&apos;s
+              administrators so they can approve or manage cabinet access without seeing your Google
+              identity.
             </li>
             <li>
               <strong className="font-semibold text-ink">
@@ -143,17 +148,18 @@ function PrivacyPage() {
             PC (default 6-hour rolling retention).
           </p>
           <p>
-            Opaque account identifiers, invite codes, per-cabinet display names/membership states,
-            timeline manifests, clip metadata, and upload job history are stored in Google Cloud
-            Firestore.
+            Opaque account identifiers, invite codes, per-arcade display names and admin lists,
+            per-cabinet membership states, timeline manifests (including low-resolution audio
+            waveform peak arrays for timeline scrubbing), clip metadata, and upload job history are
+            stored in Google Cloud Firestore.
           </p>
         </section>
 
         <section className="space-y-2">
           <h2 className="text-base font-semibold text-ink">Revoking access &amp; data requests</h2>
           <p>
-            You can sign out at any time from the app, or permanently revoke Stream Cab&apos;s
-            access from your{" "}
+            You can disconnect a linked YouTube account per arcade inside the app, sign out at any
+            time, or permanently revoke Stream Cab&apos;s access from your{" "}
             <a
               href="https://myaccount.google.com/permissions"
               target="_blank"
@@ -162,9 +168,22 @@ function PrivacyPage() {
             >
               Google Account Permissions
             </a>{" "}
-            page. To request removal of your cabinet membership/display name or deletion of clip
-            and upload metadata, contact your arcade administrator directly or reach out to the
-            operator of the Stream Cab instance you use.
+            page. To request removal of your display name, membership, or clip and upload metadata,
+            contact your arcade administrator directly or{" "}
+            {contactEmail ? (
+              <>
+                email{" "}
+                <a
+                  href={`mailto:${contactEmail}`}
+                  className="font-medium text-indigo-300 underline decoration-indigo-400/40 underline-offset-2 transition hover:text-indigo-200"
+                >
+                  {contactEmail}
+                </a>
+                .
+              </>
+            ) : (
+              "reach out to the operator of the Stream Cab instance you use."
+            )}
           </p>
         </section>
 

@@ -134,6 +134,7 @@ mise run secrets:keygen                   # save ~/.config/fnox/stream-cab-age.t
 fnox set HUB_GCP_PROJECT_ID
 # Optional custom domain (omit to use *.run.app):
 # fnox set HUB_BASE_URL                   # e.g. https://example.com
+# fnox set HUB_CONTACT_EMAIL              # optional contact email for /privacy and /terms
 mise run gcloud:auth
 mise run hub:bootstrap-sa                 # enables APIs, ensures Firestore, creates deployer SA & keyless GitHub OIDC WIF
 mise run fnox:store-cloudflare-token      # optional: auto-manage Cloudflare DNS records (DNS Only / Gray Cloud)

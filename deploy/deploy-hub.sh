@@ -211,6 +211,9 @@ ENV_PAIRS=(
 if [ -n "${BASE_URL}" ]; then
   ENV_PAIRS+=("PUBLIC_BASE_URL=${BASE_URL}")
 fi
+if [ -n "${HUB_CONTACT_EMAIL:-}" ]; then
+  ENV_PAIRS+=("CONTACT_EMAIL=${HUB_CONTACT_EMAIL}")
+fi
 
 if [ -n "${R2_ACCOUNT_ID:-}" ] && [ -n "${R2_ACCESS_KEY_ID:-}" ] && [ -n "${R2_SECRET_ACCESS_KEY:-}" ]; then
   echo "==> Syncing Cloudflare R2 credentials to Secret Manager..."

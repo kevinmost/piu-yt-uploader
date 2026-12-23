@@ -128,6 +128,7 @@ func main() {
 	}
 
 	releaseRepo := envOr("GITHUB_REPO", "kevinmost/stream-cab")
+	contactEmail := strings.TrimSpace(envOr("CONTACT_EMAIL", os.Getenv("HUB_CONTACT_EMAIL")))
 	signingSum := sha256.Sum256(key)
 
 	googleClient := auth.NewGoogleClient(googleClientID, googleClientSecret, publicBaseURL+"/auth/google/callback")
@@ -141,6 +142,7 @@ func main() {
 		Logger:        logger,
 		ServerVersion: version,
 		ReleaseRepo:   releaseRepo,
+		ContactEmail:  contactEmail,
 	})
 
 	if _, _, err := srv.EnsureBootstrapSuperAdminInvite(ctx); err != nil {

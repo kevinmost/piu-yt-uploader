@@ -150,6 +150,7 @@ fnox exec -- sh -c '
   export PUBLIC_BASE_URL="${LOCAL_URL}"
   export GOOGLE_CLIENT_ID="${HUB_GOOGLE_CLIENT_ID:-${GOOGLE_CLIENT_ID:-}}"
   export GOOGLE_CLIENT_SECRET="${HUB_GOOGLE_CLIENT_SECRET:-${GOOGLE_CLIENT_SECRET:-}}"
+  export CONTACT_EMAIL="${HUB_CONTACT_EMAIL:-${CONTACT_EMAIL:-}}"
   exec go run ./cmd/server
 '
 """
@@ -165,6 +166,7 @@ fnox exec -- sh -c '
   export PUBLIC_BASE_URL="${LOCAL_URL}"
   export GOOGLE_CLIENT_ID="${HUB_GOOGLE_CLIENT_ID:-${GOOGLE_CLIENT_ID:-}}"
   export GOOGLE_CLIENT_SECRET="${HUB_GOOGLE_CLIENT_SECRET:-${GOOGLE_CLIENT_SECRET:-}}"
+  export CONTACT_EMAIL="${HUB_CONTACT_EMAIL:-${CONTACT_EMAIL:-}}"
   exec go run ./cmd/server
 '
 """

@@ -37,6 +37,8 @@ Project configuration and encrypted secrets live in [`fnox.toml`](../fnox.toml) 
    fnox set HUB_GCP_PROJECT_ID     # your GCP project ID
    # Optional custom domain (omit to run on the Cloud Run *.run.app URL):
    fnox set HUB_BASE_URL           # e.g. https://example.com
+   # Optional public contact email shown on /privacy and /terms:
+   # fnox set HUB_CONTACT_EMAIL     # e.g. admin@example.com
    ```
    *(No super-admin env var is needed—on first startup with zero super-admins, the server logs a one-time `SC-XXXX-XXXX` bootstrap invite code. See [Bootstrapping Your First Super-Admin](#bootstrapping-your-first-super-admin).)*
 
@@ -204,6 +206,7 @@ To remove the 100-user cap, hide the warning screen, and support YouTube Brand A
 | `GCP_PROJECT_ID` | Firestore only | — | GCP project hosting Firestore. |
 | `FIRESTORE_DATABASE_ID` | No | `(default)` | Optional Firestore database ID. |
 | `PUBLIC_BASE_URL` | Production | `http://localhost:<PORT>` | Public origin used for OAuth callbacks and links (e.g., `https://example.com`). |
+| `CONTACT_EMAIL` | No | — | Optional public support/privacy email shown on `/privacy` and `/terms` (forwarded from `HUB_CONTACT_EMAIL` during deploy). |
 | `GOOGLE_CLIENT_ID` | Yes (for OAuth) | — | Google OAuth 2.0 Web Client ID (Secret Manager in prod). |
 | `GOOGLE_CLIENT_SECRET` | Yes (for OAuth) | — | Google OAuth 2.0 Web Client Secret (Secret Manager in prod). |
 | `ENCRYPTION_KEY_HEX` | Production | auto-generated file in `DATA_DIR` | 32-byte (64 hex chars) AES-256-GCM key for encrypting YouTube refresh tokens (`stream-cab-encryption-key` in Secret Manager). |

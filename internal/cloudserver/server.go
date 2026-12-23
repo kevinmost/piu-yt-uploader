@@ -84,6 +84,7 @@ type Config struct {
 	ReleaseRepo     string
 	ReleaseAPIBase  string
 	ReleaseCheckTTL time.Duration
+	ContactEmail    string
 }
 
 // Server is the single multi-tenant control plane & web UI for Stream Cab.
@@ -125,6 +126,7 @@ func New(st cloudstore.Store, blobs cloudstore.BlobStore, g *auth.GoogleClient, 
 		cfg.ReleaseCheckTTL = releaseCacheTTL
 	}
 	cfg.PublicBaseURL = strings.TrimRight(strings.TrimSpace(cfg.PublicBaseURL), "/")
+	cfg.ContactEmail = strings.TrimSpace(cfg.ContactEmail)
 	if len(cfg.SigningSecret) == 0 {
 		secret := make([]byte, 32)
 		if _, err := rand.Read(secret); err != nil {
@@ -266,10 +268,10 @@ func (s *Server) registerRoutes() {
 		s.serveHTMLWithConfig(w, r, sub, "index.html", s.arcadePageConfig(r, arcade, "player"))
 	})
 	s.mux.HandleFunc("GET /privacy", func(w http.ResponseWriter, r *http.Request) {
-		s.serveEmbedded(w, sub, "privacy.html", "text/html; charset=utf-8")
+		s.serveHTMLWithConfig(w, r, sub, "privacy.html", s.hubPageConfig(r))
 	})
 	s.mux.HandleFunc("GET /terms", func(w http.ResponseWriter, r *http.Request) {
-		s.serveEmbedded(w, sub, "terms.html", "text/html; charset=utf-8")
+		s.serveHTMLWithConfig(w, r, sub, "terms.html", s.hubPageConfig(r))
 	})
 	s.mux.HandleFunc("GET /favicon.svg", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "public, max-age=86400")
@@ -386,10 +388,11 @@ func (s *Server) hubPageConfig(r *http.Request) map[string]any {
 		host = u.Host
 	}
 	return map[string]any{
-		"host":        host,
-		"base_url":    base,
-		"version":     s.cfg.ServerVersion,
-		"github_repo": s.cfg.ReleaseRepo,
+		"host":          host,
+		"base_url":      base,
+		"version":       s.cfg.ServerVersion,
+		"github_repo":   s.cfg.ReleaseRepo,
+		"contact_email": s.cfg.ContactEmail,
 	}
 }
 

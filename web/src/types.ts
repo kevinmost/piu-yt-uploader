@@ -5,6 +5,7 @@ export interface HubPageConfig {
   host: string;
   github_repo: string;
   version: string;
+  contact_email: string;
   slug: string;
   name: string;
   mode: ArcadeMode;

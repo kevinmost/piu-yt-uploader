@@ -1558,3 +1558,79 @@ func TestPerArcadeDecoupledYouTubeOAuth(t *testing.T) {
 		t.Fatalf("arcade-b should remain connected after disconnecting arcade-a")
 	}
 }
+
+func TestLegalPagesInjectContactEmail(t *testing.T) {
+	extractConfig := func(t *testing.T, tsURL, path string) map[string]any {
+		t.Helper()
+		resp, err := http.Get(tsURL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", path, resp.StatusCode)
+		}
+		const marker = `<script id="stream-cab-config" type="application/json">`
+		s := string(body)
+		idx := strings.Index(s, marker)
+		if idx < 0 {
+			t.Fatalf("GET %s missing stream-cab-config script tag", path)
+		}
+		rest := s[idx+len(marker):]
+		end := strings.Index(rest, `</script>`)
+		if end < 0 {
+			t.Fatalf("GET %s unterminated stream-cab-config script tag", path)
+		}
+		var cfg map[string]any
+		if err := json.Unmarshal([]byte(rest[:end]), &cfg); err != nil {
+			t.Fatalf("GET %s invalid JSON config: %v", path, err)
+		}
+		return cfg
+	}
+
+	for _, tc := range []struct {
+		name string
+		val  string
+		want string
+	}{
+		{name: "configured", val: "  support@example.test  ", want: "support@example.test"},
+		{name: "unset", val: "", want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			box, err := crypto.NewBox(make([]byte, 32))
+			if err != nil {
+				t.Fatal(err)
+			}
+			st, err := cloudstore.OpenSQLite(filepath.Join(tmp, "test.db"), box)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			blobs, err := cloudstore.OpenDiskBlobStore(filepath.Join(tmp, "blobs"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer blobs.Close()
+
+			srv := New(st, blobs, nil, Config{
+				PublicBaseURL: "https://example.test",
+				ContactEmail:  tc.val,
+			})
+			ts := httptest.NewServer(srv)
+			defer ts.Close()
+
+			for _, path := range []string{"/privacy", "/terms"} {
+				cfg := extractConfig(t, ts.URL, path)
+				got, ok := cfg["contact_email"].(string)
+				if !ok || got != tc.want {
+					t.Fatalf("GET %s contact_email = %#v, want %q", path, cfg["contact_email"], tc.want)
+				}
+			}
+		})
+	}
+}
