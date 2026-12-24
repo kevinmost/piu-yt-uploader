@@ -25,15 +25,16 @@ const (
 )
 
 var segmentDigits = map[int]byte{
-	segA | segB | segC | segD | segE | segF:        '0',
-	segA | segB | segD | segE | segG:               '2',
-	segA | segB | segC | segD | segG:               '3',
-	segB | segC | segF | segG:                      '4',
-	segA | segC | segD | segF | segG:               '5',
-	segA | segC | segD | segE | segF | segG:        '6',
-	segC | segD | segE | segF | segG:               '6',
-	segA | segB | segC:                             '7',
-	segA | segB | segC | segF:                      '7',
+	segA | segB | segC | segD | segE | segF: '0',
+	segA | segB | segD | segE | segG:        '2',
+	segA | segB | segC | segD | segG:        '3',
+	segB | segC | segF | segG:               '4',
+	segA | segC | segD | segF | segG:        '5',
+	segA | segC | segD | segE | segF | segG: '6',
+	segC | segD | segE | segF | segG:        '6',
+	// The "7" stem slants from the upper right down to the bottom center.
+	segA | segB | segD:                             '7',
+	segA | segB | segD | segG:                      '7',
 	segA | segB | segC | segD | segE | segF | segG: '8',
 	segA | segB | segC | segD | segF | segG:        '9',
 	segA | segB | segC | segF | segG:               '9',

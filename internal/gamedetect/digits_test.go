@@ -55,7 +55,7 @@ func paintChart(img *image.RGBA, spec RegionSpec, c color.RGBA, level string) {
 
 func TestReadPIUDigitsAllShapes(t *testing.T) {
 	spec := RegionSpec{X: 0.1, Y: 0.1, W: 0.4, H: 0.06}
-	for _, want := range []string{"123456", "789012", "1000000"} {
+	for _, want := range []string{"123456", "89012", "1000000"} {
 		img := image.NewRGBA(image.Rect(0, 0, 1920, 1080))
 		paintDigits(img, spec, [4]float64{0, 0, 1, 1}, want)
 		if got := readPIUDigits(cropNormalized(img, spec)); got != want {
@@ -68,6 +68,24 @@ func TestParsePIUScoreRejectsPartialReads(t *testing.T) {
 	for raw, want := range map[string]int{"": 0, "95400": 0, "095400": 0, "985400": 985400, "1000000": 1000000, "9081185": 0} {
 		if got := parsePIUScore(raw); got != want {
 			t.Errorf("parsePIUScore(%q) = %d, want %d", raw, got, want)
+		}
+	}
+}
+
+// Real level digits cut from the chart list on a captured Song Select frame.
+func TestReadPIUDigitsRealLevels(t *testing.T) {
+	for _, want := range []string{"17", "18", "21", "26"} {
+		f, err := os.Open("testdata/level_" + want + ".png")
+		if err != nil {
+			t.Fatal(err)
+		}
+		img, err := png.Decode(f)
+		f.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := readPIUDigits(img); got != want {
+			t.Errorf("readPIUDigits = %q, want %q", got, want)
 		}
 	}
 }
