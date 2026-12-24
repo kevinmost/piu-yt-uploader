@@ -1232,3 +1232,83 @@ func TestExecuteJobUploadsExtractedClipToYouTube(t *testing.T) {
 		}
 	})
 }
+
+func TestPollOnceReportsOBSRecordingErrorWhenNotRecording(t *testing.T) {
+	var (
+		mu    sync.Mutex
+		gotHB cloudstore.CabHeartbeat
+	)
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/daemon/v1/heartbeat" {
+			http.NotFound(w, r)
+			return
+		}
+		var hb cloudstore.CabHeartbeat
+		_ = json.NewDecoder(r.Body).Decode(&hb)
+		mu.Lock()
+		gotHB = hb
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"cab_id": "cab-1", "next_poll_sec": 10})
+	}))
+	defer apiSrv.Close()
+
+	obsMock := newFakeOBS(obs.Status{
+		Connected:       true,
+		RecordingActive: false,
+		Error:           "OBS StartRecord failed (code 500): disk full",
+	})
+	d := New(Config{
+		ServerURL:  apiSrv.URL,
+		CabToken:   "tok",
+		HTTPClient: apiSrv.Client(),
+	}, obsMock, nil, nil)
+
+	if _, err := d.PollOnce(context.Background()); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	mu.Lock()
+	hb := gotHB
+	mu.Unlock()
+	if hb.RecordingActive || hb.RecordingError != "OBS StartRecord failed (code 500): disk full" {
+		t.Fatalf("expected OBS error in heartbeat while not recording, got %+v", hb)
+	}
+
+	// Once recording resumes, obs.Error must no longer be surfaced.
+	obsMock.SetStatus(obs.Status{
+		Connected:       true,
+		RecordingActive: true,
+		Error:           "stale error",
+	})
+	if _, err := d.PollOnce(context.Background()); err != nil {
+		t.Fatalf("PollOnce after recovery: %v", err)
+	}
+	mu.Lock()
+	hb = gotHB
+	mu.Unlock()
+	if !hb.RecordingActive || hb.RecordingError != "" {
+		t.Fatalf("expected empty RecordingError once recording is active, got %+v", hb)
+	}
+}
+
+func TestSplitActiveChunkDoesNotMarkUnsupportedWhenNotRecording(t *testing.T) {
+	obsMock := newFakeOBS(obs.Status{
+		Connected:       true,
+		RecordingActive: false,
+	})
+	obsMock.splitErr = errors.New("OBS recording is not active")
+
+	d := New(Config{
+		ServerURL: "https://example.invalid",
+		CabToken:  "tok",
+	}, obsMock, nil, nil)
+
+	if _, err := d.splitActiveChunk(context.Background()); err == nil {
+		t.Fatal("expected splitActiveChunk to return error when recording is inactive")
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.splitSupported || d.recordingError != "" {
+		t.Fatalf("expected splitSupported=true and empty recordingError when not recording, got splitSupported=%v err=%q", d.splitSupported, d.recordingError)
+	}
+}
