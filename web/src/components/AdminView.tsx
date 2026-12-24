@@ -36,6 +36,7 @@ interface CabDraft {
   name: string;
   gameType: string;
   obsCaptureSource: string;
+  autoSaveDisabled: boolean;
   dirty: boolean;
 }
 
@@ -77,6 +78,7 @@ function draftFromCab(cab: AdminCabSummary): CabDraft {
     name: cab.name || "",
     gameType: cab.game_type || "",
     obsCaptureSource: cab.obs_capture_source || "",
+    autoSaveDisabled: Boolean(cab.auto_save_disabled),
     dirty: false,
   };
 }
@@ -477,6 +479,7 @@ export function AdminView({
         name: draft.name.trim() || cab.id,
         game_type: draft.gameType,
         obs_capture_source: draft.obsCaptureSource.trim(),
+        auto_save_disabled: draft.autoSaveDisabled,
       });
       if (!mountedRef.current) return;
       const merged: AdminCabSummary = {
@@ -484,6 +487,7 @@ export function AdminView({
         name: res.cab.name || cab.name,
         game_type: res.cab.game_type ?? draft.gameType,
         obs_capture_source: res.cab.obs_capture_source ?? draft.obsCaptureSource.trim(),
+        auto_save_disabled: Boolean(res.cab.auto_save_disabled),
       };
       setCabs((prev) => prev.map((c) => (c.id === cab.id ? merged : c)));
       setDrafts((prev) => ({
@@ -1709,6 +1713,29 @@ export function AdminView({
                           )}
                         </label>
                       </div>
+
+                      {draft.gameType ? (
+                        <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-border/80 bg-surface/60 px-3 py-2.5">
+                          <input
+                            type="checkbox"
+                            checked={!draft.autoSaveDisabled}
+                            onChange={(e) =>
+                              updateCabDraft(cab.id, cab, {
+                                autoSaveDisabled: !e.target.checked,
+                              })
+                            }
+                            className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer rounded border-border-strong bg-elevated accent-accent"
+                          />
+                          <span className="min-w-0 text-xs">
+                            <span className="block font-medium text-ink">
+                              Allow player auto-save on this cab
+                            </span>
+                            <span className="mt-0.5 block text-[11px] text-subtle">
+                              Approved players with a linked game tag can opt in to automatically save 1 clip per song (24h retention) after each recording chunk finishes.
+                            </span>
+                          </span>
+                        </label>
+                      ) : null}
 
                       {detectState?.message ? (
                         <div

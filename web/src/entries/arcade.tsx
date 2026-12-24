@@ -11,7 +11,7 @@ import {
   parseHubPageConfig,
   upsertRecentArcade,
 } from "../lib/hub";
-import type { CabView, ClipItem, JobItem, UserProfile } from "../types";
+import type { CabView, ClipItem, GameProfile, JobItem, UserProfile } from "../types";
 import "../styles.css";
 
 const STATE_POLL_INTERVAL_MS = 3000;
@@ -79,6 +79,7 @@ function ArcadeApp() {
   const [arcadeName, setArcadeName] = useState(cfg.name || cfg.slug || "Stream Cab");
   const [arcadeTimezone, setArcadeTimezone] = useState("UTC");
   const [user, setUser] = useState<UserProfile | null>(null);
+  const [supportedGames, setSupportedGames] = useState<GameProfile[]>([]);
   const [cabs, setCabs] = useState<CabView[]>([]);
   const [clips, setClips] = useState<ClipItem[]>([]);
   const [jobs, setJobs] = useState<JobItem[]>([]);
@@ -109,6 +110,7 @@ function ArcadeApp() {
       if (!data.authenticated || !data.user) {
         setAuthenticated(false);
         setUser(null);
+        setSupportedGames([]);
         setCabs([]);
         setClips([]);
         setJobs([]);
@@ -117,6 +119,7 @@ function ArcadeApp() {
 
       setAuthenticated(true);
       setUser(data.user);
+      setSupportedGames(data.supported_games || []);
       const nextCabs = data.cabs || [];
       setCabs(nextCabs);
       setClips(data.clips || []);
@@ -255,7 +258,7 @@ function ArcadeApp() {
     setSavingName(true);
     setAlertMsg("");
     try {
-      const res = await api.updateProfile(trimmed);
+      const res = await api.updateProfile({ display_name: trimmed });
       const next = res.display_name || trimmed;
       setUser((prev) => (prev ? { ...prev, display_name: next } : prev));
       setCabs((prev) =>
@@ -532,6 +535,9 @@ function ArcadeApp() {
               jobs={jobs}
               youtubeConnected={user.youtube_connected}
               needsReconnect={user.needs_reconnect}
+              autoSaveSessions={Boolean(user.auto_save_sessions)}
+              gameTags={user.game_tags}
+              supportedGames={supportedGames}
               onClipsUpdated={setClips}
               onJobsUpdated={setJobs}
               onCabsUpdated={setCabs}

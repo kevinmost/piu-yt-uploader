@@ -827,3 +827,127 @@ func TestSQLiteGameTagsAndTimelineAnnotations(t *testing.T) {
 		t.Fatalf("unexpected timeline songs: %+v", tl.Songs)
 	}
 }
+
+func TestSQLiteAutoSaveStorage(t *testing.T) {
+	ctx := context.Background()
+	st := openTestSQLite(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+
+	// SetArcadeProfileAutoSave preserves display_name, game_tags, and YouTube tokens.
+	if err := st.UpsertArcadeProfile(ctx, ArcadeProfile{
+		ArcadeSlug:  "piu-arc",
+		UserSub:     "sub-1",
+		DisplayName: "Kevin",
+	}); err != nil {
+		t.Fatalf("UpsertArcadeProfile: %v", err)
+	}
+	if err := st.SetArcadeProfileGameTag(ctx, "piu-arc", "sub-1", "piu_phoenix_2", "OCTANE#5357"); err != nil {
+		t.Fatalf("SetArcadeProfileGameTag: %v", err)
+	}
+	if err := st.UpdateArcadeProfileYouTubeTokens(ctx, "piu-arc", "sub-1", "acc-1", "ref-1", now.Add(time.Hour)); err != nil {
+		t.Fatalf("UpdateArcadeProfileYouTubeTokens: %v", err)
+	}
+	if err := st.SetArcadeProfileAutoSave(ctx, "PIU-ARC", "sub-1", true, now); err != nil {
+		t.Fatalf("SetArcadeProfileAutoSave enable: %v", err)
+	}
+
+	prof, err := st.GetArcadeProfile(ctx, "piu-arc", "sub-1")
+	if err != nil {
+		t.Fatalf("GetArcadeProfile: %v", err)
+	}
+	if !prof.AutoSaveSessions || !prof.AutoSaveEnabledAt.Equal(now) {
+		t.Fatalf("unexpected auto-save state: enabled=%v enabledAt=%v", prof.AutoSaveSessions, prof.AutoSaveEnabledAt)
+	}
+	if prof.DisplayName != "Kevin" || prof.GameTags["piu_phoenix_2"] != "OCTANE#5357" || prof.YouTubeRefreshToken != "ref-1" {
+		t.Fatalf("SetArcadeProfileAutoSave clobbered existing profile fields: %+v", prof)
+	}
+
+	list, err := st.ListArcadeProfiles(ctx, "piu-arc")
+	if err != nil || len(list) != 1 || !list[0].AutoSaveSessions || !list[0].AutoSaveEnabledAt.Equal(now) {
+		t.Fatalf("ListArcadeProfiles missing auto-save fields: (%+v, %v)", list, err)
+	}
+
+	// Updating display name / game tag does not clear auto-save.
+	if err := st.UpsertArcadeProfile(ctx, ArcadeProfile{ArcadeSlug: "piu-arc", UserSub: "sub-1", DisplayName: "Kevin2"}); err != nil {
+		t.Fatalf("UpsertArcadeProfile rename: %v", err)
+	}
+	if err := st.SetArcadeProfileGameTag(ctx, "piu-arc", "sub-1", "piu_phoenix_2", "NEW#9999"); err != nil {
+		t.Fatalf("SetArcadeProfileGameTag update: %v", err)
+	}
+	prof, err = st.GetArcadeProfile(ctx, "piu-arc", "sub-1")
+	if err != nil || !prof.AutoSaveSessions || !prof.AutoSaveEnabledAt.Equal(now) {
+		t.Fatalf("profile update wiped auto-save: (%+v, %v)", prof, err)
+	}
+
+	// Cab.AutoSaveDisabled round-trip and preservation across heartbeats.
+	if err := st.UpsertCab(ctx, Cab{
+		ID:               "cab-optout",
+		ArcadeSlug:       "piu-arc",
+		Name:             "PIU 1",
+		GameType:         "piu_phoenix_2",
+		AutoSaveDisabled: true,
+		DaemonTokenHash:  "hash-optout",
+	}); err != nil {
+		t.Fatalf("UpsertCab: %v", err)
+	}
+	if err := st.UpdateCabHeartbeat(ctx, "cab-optout", CabHeartbeat{OBSConnected: true, RecordingActive: true, SeenAt: now}); err != nil {
+		t.Fatalf("UpdateCabHeartbeat: %v", err)
+	}
+	cab, err := st.GetCab(ctx, "cab-optout")
+	if err != nil || !cab.AutoSaveDisabled || !cab.OBSConnected {
+		t.Fatalf("unexpected cab after heartbeat: (%+v, %v)", cab, err)
+	}
+
+	// ListPendingClipsByCab prioritizes manual clips ahead of older auto-saved clips.
+	for _, c := range []Clip{
+		{ID: "auto-1", ArcadeSlug: "piu-arc", CabID: "cab-optout", UserSub: "sub-1", Title: "Auto 1", Status: ClipStatusQueued, AutoSaved: true, CreatedAt: now.Add(-2 * time.Minute), ExpiresAt: now.Add(24 * time.Hour)},
+		{ID: "manual-1", ArcadeSlug: "piu-arc", CabID: "cab-optout", UserSub: "sub-1", Title: "Manual 1", Status: ClipStatusQueued, AutoSaved: false, CreatedAt: now.Add(-time.Minute), ExpiresAt: now.Add(24 * time.Hour)},
+		{ID: "auto-2", ArcadeSlug: "piu-arc", CabID: "cab-optout", UserSub: "sub-1", Title: "Auto 2", Status: ClipStatusQueued, AutoSaved: true, CreatedAt: now.Add(-3 * time.Minute), ExpiresAt: now.Add(24 * time.Hour)},
+	} {
+		if err := st.CreateClip(ctx, c); err != nil {
+			t.Fatalf("CreateClip %s: %v", c.ID, err)
+		}
+	}
+	pending, err := st.ListPendingClipsByCab(ctx, "cab-optout", 2)
+	if err != nil || len(pending) != 2 {
+		t.Fatalf("ListPendingClipsByCab = (%+v, %v)", pending, err)
+	}
+	if pending[0].ID != "manual-1" || pending[1].ID != "auto-2" || !pending[1].AutoSaved {
+		t.Fatalf("unexpected pending clip priority order: %+v", pending)
+	}
+
+	// RecordAutoSaveClaim is create-once and DeleteAutoSaveClaim rolls it back.
+	expiresAt := now.Add(24 * time.Hour)
+	created, err := st.RecordAutoSaveClaim(ctx, "claim-1", expiresAt)
+	if err != nil || !created {
+		t.Fatalf("first RecordAutoSaveClaim = (%v, %v), want (true, nil)", created, err)
+	}
+	created2, err := st.RecordAutoSaveClaim(ctx, "claim-1", expiresAt)
+	if err != nil || created2 {
+		t.Fatalf("duplicate RecordAutoSaveClaim = (%v, %v), want (false, nil)", created2, err)
+	}
+	if err := st.DeleteAutoSaveClaim(ctx, "claim-1"); err != nil {
+		t.Fatalf("DeleteAutoSaveClaim: %v", err)
+	}
+	created3, err := st.RecordAutoSaveClaim(ctx, "claim-1", expiresAt)
+	if err != nil || !created3 {
+		t.Fatalf("RecordAutoSaveClaim after delete = (%v, %v), want (true, nil)", created3, err)
+	}
+	// Expired claims are lazily pruned on next RecordAutoSaveClaim.
+	if _, err := st.RecordAutoSaveClaim(ctx, "claim-expired", now.Add(-time.Hour)); err != nil {
+		t.Fatalf("RecordAutoSaveClaim expired: %v", err)
+	}
+	reclaimed, err := st.RecordAutoSaveClaim(ctx, "claim-expired", now.Add(-time.Hour))
+	if err != nil || !reclaimed {
+		t.Fatalf("RecordAutoSaveClaim should prune expired claim and re-insert: (%v, %v)", reclaimed, err)
+	}
+	// auto_saved is serialized in JSON output.
+	gotClip, err := st.GetClip(ctx, "auto-1")
+	if err != nil {
+		t.Fatalf("GetClip auto-1: %v", err)
+	}
+	rawJSON, _ := json.Marshal(gotClip)
+	if !strings.Contains(string(rawJSON), `"auto_saved":true`) {
+		t.Fatalf("unexpected clip JSON: %s", rawJSON)
+	}
+}

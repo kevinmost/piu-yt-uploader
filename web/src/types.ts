@@ -106,6 +106,8 @@ export interface UserProfile {
   is_any_cab_admin: boolean;
   youtube_connected: boolean;
   needs_reconnect: boolean;
+  auto_save_sessions?: boolean;
+  game_tags?: Record<string, string>;
 }
 
 export type MembershipStatus = "none" | "pending" | "approved" | "blocked";
@@ -117,6 +119,7 @@ export interface CabView {
   game_type?: string;
   obs_capture_source?: string;
   obs_sources?: string[];
+  auto_save_disabled?: boolean;
   online: boolean;
   obs_connected: boolean;
   recording_active: boolean;
@@ -262,6 +265,7 @@ export interface ClipItem {
   status: ClipStatus;
   status_detail: string;
   error_message?: string;
+  auto_saved?: boolean;
   video_url?: string;
   download_url?: string;
   created_at: string;
@@ -301,6 +305,7 @@ export interface MeResponse {
   authenticated: boolean;
   oauth_configured: boolean;
   arcade: ArcadeInfo;
+  supported_games?: GameProfile[];
   user?: UserProfile;
   cabs?: CabView[];
   clips?: ClipItem[];
@@ -337,6 +342,7 @@ export interface AdminCabSummary {
   game_type?: string;
   obs_capture_source?: string;
   obs_sources?: string[];
+  auto_save_disabled?: boolean;
   online: boolean;
   obs_connected: boolean;
   recording_active: boolean;
@@ -410,6 +416,7 @@ export interface UpdateCabRequest {
   name?: string;
   game_type?: string;
   obs_capture_source?: string;
+  auto_save_disabled?: boolean;
 }
 
 export interface UpdateCabResponse {

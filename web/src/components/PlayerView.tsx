@@ -8,7 +8,16 @@ import {
   formatExpiresIn,
   formatSpanDuration,
 } from "../lib/hub";
-import type { CabView, ClipItem, CommandStatus, DVRAnnotationItem, DVRChunkItem, DVRSongItem, JobItem } from "../types";
+import type {
+  CabView,
+  ClipItem,
+  CommandStatus,
+  DVRAnnotationItem,
+  DVRChunkItem,
+  DVRSongItem,
+  GameProfile,
+  JobItem,
+} from "../types";
 import { ClipPlayer } from "./ClipPlayer";
 import { DvrTimeline, type SplitBannerStatus } from "./DvrTimeline";
 
@@ -22,6 +31,9 @@ export interface PlayerViewProps {
   jobs: JobItem[];
   youtubeConnected: boolean;
   needsReconnect?: boolean;
+  autoSaveSessions?: boolean;
+  gameTags?: Record<string, string>;
+  supportedGames?: GameProfile[];
   onClipsUpdated: (updater: ClipItem[] | ((prev: ClipItem[]) => ClipItem[])) => void;
   onJobsUpdated: (updater: JobItem[] | ((prev: JobItem[]) => JobItem[])) => void;
   onCabsUpdated?: (updater: (prev: CabView[]) => CabView[]) => void;
@@ -171,6 +183,9 @@ export function PlayerView({
   jobs,
   youtubeConnected,
   needsReconnect = false,
+  autoSaveSessions = false,
+  gameTags,
+  supportedGames = [],
   onClipsUpdated,
   onJobsUpdated,
   onCabsUpdated,
@@ -178,6 +193,7 @@ export function PlayerView({
   onRefreshMe,
   onAlert,
 }: PlayerViewProps) {
+  const [savingAutoSave, setSavingAutoSave] = useState(false);
   const [selectedCabID, setSelectedCabID] = useState<string>(() => {
     const saved = readStoredCabID(slug);
     if (saved && cabs.some((c) => c.id === saved)) return saved;
@@ -723,6 +739,22 @@ export function PlayerView({
     }
   };
 
+  const handleToggleAutoSave = async (next: boolean) => {
+    if (savingAutoSave) return;
+    onAlert("");
+    setSavingAutoSave(true);
+    try {
+      await api.updateProfile({ auto_save_sessions: next });
+      await onRefreshMe();
+    } catch (err) {
+      if (mountedRef.current) {
+        onAlert(err instanceof Error ? err.message : "Could not update auto-save setting.");
+      }
+    } finally {
+      if (mountedRef.current) setSavingAutoSave(false);
+    }
+  };
+
   if (!selectedCab) return null;
 
   const status = cabStatusDisplay(selectedCab);
@@ -732,6 +764,13 @@ export function PlayerView({
     window.location.pathname || `/a/${encodeURIComponent(slug)}`,
     "youtube",
   );
+  const gameNameByID = new Map(supportedGames.map((g) => [g.id, g.name]));
+  const linkedTags = Object.entries(gameTags || {}).filter(([, tag]) => Boolean(tag?.trim()));
+  const activeGameType = selectedCab.game_type?.trim() || "";
+  const hasLinkedTagForSelected = activeGameType
+    ? Boolean(gameTags?.[activeGameType]?.trim())
+    : linkedTags.length > 0;
+  const arcadeHasGameDetection = cabs.some((c) => Boolean(c.game_type?.trim()));
 
   return (
     <div className="space-y-6">
@@ -885,35 +924,86 @@ export function PlayerView({
             </span>
           </div>
 
-          {!connectYouTubeRequired ? (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-surface/80 px-3.5 py-2 text-xs">
-              <div className="flex items-center gap-2 text-muted">
-                <span className="h-2 w-2 rounded-full bg-ok" aria-hidden="true" />
-                <span>YouTube connected for this arcade</span>
+          <div className="space-y-2.5">
+            {!connectYouTubeRequired ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-surface/80 px-3.5 py-2 text-xs">
+                <div className="flex items-center gap-2 text-muted">
+                  <span className="h-2 w-2 rounded-full bg-ok" aria-hidden="true" />
+                  <span>YouTube connected for this arcade</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <a
+                    href={connectHref}
+                    className="rounded-lg border border-border-strong bg-elevated px-2.5 py-1 font-medium text-ink transition hover:bg-border"
+                  >
+                    Switch channel
+                  </a>
+                  <button
+                    type="button"
+                    disabled={disconnectingYT}
+                    onClick={() => void handleDisconnectYouTube()}
+                    className="rounded-lg border border-border bg-bg px-2.5 py-1 font-medium text-muted transition hover:border-border-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-55"
+                  >
+                    {disconnectingYT ? "Disconnecting…" : "Disconnect"}
+                  </button>
+                </div>
               </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <a
-                  href={connectHref}
-                  className="rounded-lg border border-border-strong bg-elevated px-2.5 py-1 font-medium text-ink transition hover:bg-border"
-                >
-                  Switch channel
-                </a>
-                <button
-                  type="button"
-                  disabled={disconnectingYT}
-                  onClick={() => void handleDisconnectYouTube()}
-                  className="rounded-lg border border-border bg-bg px-2.5 py-1 font-medium text-muted transition hover:border-border-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-55"
-                >
-                  {disconnectingYT ? "Disconnecting…" : "Disconnect"}
-                </button>
+            ) : (
+              <p className="text-xs text-subtle">
+                Connecting YouTube applies only to this arcade — you can pick any Google account or
+                YouTube Brand Account without changing your Stream Cab sign-in.
+              </p>
+            )}
+
+            <div className="flex flex-col gap-2 rounded-xl border border-border bg-surface/80 px-3.5 py-2.5 text-xs sm:flex-row sm:items-center sm:justify-between">
+              <label className="flex cursor-pointer items-start gap-2.5">
+                <input
+                  type="checkbox"
+                  checked={autoSaveSessions}
+                  disabled={savingAutoSave}
+                  onChange={(e) => void handleToggleAutoSave(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer rounded border-border-strong bg-elevated accent-accent disabled:cursor-not-allowed disabled:opacity-55"
+                />
+                <span className="min-w-0">
+                  <span className="block font-semibold text-ink">Auto-save my sessions</span>
+                  <span className="mt-0.5 block text-[11px] text-subtle">
+                    1 clip per song · 24h retention · up to 50 active auto-clips
+                  </span>
+                  {selectedCab.auto_save_disabled ? (
+                    <span className="mt-1 block text-[11px] text-amber-200/90">
+                      Auto-save is currently disabled by an admin on {selectedCab.name}.
+                    </span>
+                  ) : !activeGameType ? (
+                    <span className="mt-1 block text-[11px] text-muted">
+                      {selectedCab.name} does not have game detection enabled.
+                    </span>
+                  ) : null}
+                </span>
+              </label>
+
+              <div className="flex flex-wrap items-center gap-1.5 pl-6.5 sm:justify-end sm:pl-0">
+                {linkedTags.length > 0
+                  ? linkedTags.map(([gameID, tag]) => (
+                      <span
+                        key={gameID}
+                        className="inline-flex items-center gap-1 rounded-full border border-border-strong bg-elevated px-2.5 py-0.5 text-[11px] font-medium text-ink"
+                      >
+                        <span className="text-muted">
+                          {gameNameByID.get(gameID) || gameID}:
+                        </span>
+                        <span className="font-mono">{tag}</span>
+                      </span>
+                    ))
+                  : null}
+                {!hasLinkedTagForSelected && (arcadeHasGameDetection || autoSaveSessions) ? (
+                  <span className="text-[11px] text-amber-200/90">
+                    Ask an arcade admin to link your game tag (e.g. AMPass) so we can match your
+                    songs.
+                  </span>
+                ) : null}
               </div>
             </div>
-          ) : (
-            <p className="text-xs text-subtle">
-              Connecting YouTube applies only to this arcade — you can pick any Google account or
-              YouTube Brand Account without changing your Stream Cab sign-in.
-            </p>
-          )}
+          </div>
 
           {sortedClips.length === 0 ? (
             <div className="rounded-2xl border border-border bg-surface p-6 text-center text-sm text-muted">
@@ -965,11 +1055,18 @@ export function PlayerView({
                             <div className="mt-0.5 text-xs text-muted">{metaParts.join(" · ")}</div>
                           ) : null}
                         </div>
-                        <span
-                          className={`shrink-0 rounded-full border px-2.5 py-0.5 text-xs font-medium ${badge.className}`}
-                        >
-                          {badge.label}
-                        </span>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          {clip.auto_saved ? (
+                            <span className="rounded-full border border-sky-400/35 bg-sky-500/15 px-2 py-0.5 text-[11px] font-semibold text-sky-200">
+                              Auto
+                            </span>
+                          ) : null}
+                          <span
+                            className={`rounded-full border px-2.5 py-0.5 text-xs font-medium ${badge.className}`}
+                          >
+                            {badge.label}
+                          </span>
+                        </div>
                       </div>
 
                       {isActive ? (

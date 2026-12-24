@@ -116,6 +116,8 @@ type ArcadeProfile struct {
 	UserSub             string            `json:"user_sub" firestore:"user_sub"`
 	DisplayName         string            `json:"display_name" firestore:"display_name"`
 	GameTags            map[string]string `json:"game_tags,omitempty" firestore:"game_tags,omitempty"`
+	AutoSaveSessions    bool              `json:"auto_save_sessions,omitempty" firestore:"auto_save_sessions,omitempty"`
+	AutoSaveEnabledAt   time.Time         `json:"auto_save_enabled_at,omitempty" firestore:"auto_save_enabled_at,omitempty"`
 	YouTubeRefreshToken string            `json:"-" firestore:"-"`
 	YouTubeAccessToken  string            `json:"-" firestore:"-"`
 	YouTubeTokenExpiry  time.Time         `json:"-" firestore:"youtube_token_expiry"`
@@ -175,6 +177,7 @@ type Cab struct {
 	GameType          string    `json:"game_type,omitempty" firestore:"game_type,omitempty"`
 	OBSCaptureSource  string    `json:"obs_capture_source,omitempty" firestore:"obs_capture_source,omitempty"`
 	OBSSources        []string  `json:"obs_sources,omitempty" firestore:"obs_sources,omitempty"`
+	AutoSaveDisabled  bool      `json:"auto_save_disabled,omitempty" firestore:"auto_save_disabled,omitempty"`
 	DaemonTokenHash   string    `json:"-" firestore:"daemon_token_hash"`
 	OBSConnected      bool      `json:"obs_connected" firestore:"obs_connected"`
 	RecordingActive   bool      `json:"recording_active" firestore:"recording_active"`
@@ -280,6 +283,7 @@ type Clip struct {
 	StatusDetail  string     `json:"status_detail" firestore:"status_detail"`
 	VideoBlobKey  string     `json:"-" firestore:"video_blob_key"`
 	ErrorMessage  string     `json:"error_message,omitempty" firestore:"error_message"`
+	AutoSaved     bool       `json:"auto_saved,omitempty" firestore:"auto_saved,omitempty"`
 	CreatedAt     time.Time  `json:"created_at" firestore:"created_at"`
 	UpdatedAt     time.Time  `json:"updated_at" firestore:"updated_at"`
 	ExpiresAt     time.Time  `json:"expires_at" firestore:"expires_at"`
@@ -373,6 +377,7 @@ type Store interface {
 	GetArcadeProfile(ctx context.Context, arcadeSlug, userSub string) (ArcadeProfile, error)
 	ListArcadeProfiles(ctx context.Context, arcadeSlug string) ([]ArcadeProfile, error)
 	SetArcadeProfileGameTag(ctx context.Context, arcadeSlug, userSub, gameType, tag string) error
+	SetArcadeProfileAutoSave(ctx context.Context, arcadeSlug, userSub string, enabled bool, enabledAt time.Time) error
 	UpdateArcadeProfileYouTubeTokens(ctx context.Context, arcadeSlug, userSub, accessToken, refreshToken string, expiry time.Time) error
 	ClearArcadeProfileYouTubeTokens(ctx context.Context, arcadeSlug, userSub string) error
 
@@ -414,6 +419,10 @@ type Store interface {
 	DeleteClip(ctx context.Context, clipID string) error
 	ListClipsByUserAndArcade(ctx context.Context, userSub, arcadeSlug string, limit int) ([]Clip, error)
 	ListPendingClipsByCab(ctx context.Context, cabID string, limit int) ([]Clip, error)
+
+	// Auto-save claims
+	RecordAutoSaveClaim(ctx context.Context, claimID string, expiresAt time.Time) (bool, error)
+	DeleteAutoSaveClaim(ctx context.Context, claimID string) error
 
 	// YouTube upload jobs
 	CreateJob(ctx context.Context, j Job) error
