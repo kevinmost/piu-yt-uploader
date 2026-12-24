@@ -72,9 +72,9 @@ func TestParsePIUScoreRejectsPartialReads(t *testing.T) {
 	}
 }
 
-// Real level digits cut from the chart list on a captured Song Select frame.
+// Real level digits cut from the chart lists on captured Song Select frames.
 func TestReadPIUDigitsRealLevels(t *testing.T) {
-	for _, want := range []string{"17", "18", "21", "26"} {
+	for _, want := range []string{"09", "13", "17", "18", "21", "26"} {
 		f, err := os.Open("testdata/level_" + want + ".png")
 		if err != nil {
 			t.Fatal(err)
