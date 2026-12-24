@@ -1779,16 +1779,52 @@ export function AdminView({
                         </div>
                       ) : null}
 
+                      {detectState?.result?.frame_data_url ? (
+                        <div className="space-y-1.5">
+                          <div className="relative overflow-hidden rounded-lg border border-border bg-black">
+                            <img
+                              src={detectState.result.frame_data_url}
+                              alt="Captured frame used for this detection test"
+                              className="block w-full"
+                            />
+                            {detectState.result.regions?.map((reg, i) => (
+                              <div
+                                key={reg.key}
+                                title={`${reg.label}: ${reg.ocr_text || "(empty)"}`}
+                                className="absolute border border-fuchsia-400"
+                                style={{
+                                  left: `${(reg.x ?? 0) * 100}%`,
+                                  top: `${(reg.y ?? 0) * 100}%`,
+                                  width: `${(reg.w ?? 0) * 100}%`,
+                                  height: `${(reg.h ?? 0) * 100}%`,
+                                }}
+                              >
+                                <span className="absolute left-0 top-0 bg-fuchsia-600 px-1 text-[9px] leading-3 text-white">
+                                  {i + 1}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                          <a
+                            href={detectState.result.frame_data_url}
+                            download="detection-frame.jpg"
+                            className="inline-block text-[11px] font-semibold text-accent hover:underline"
+                          >
+                            Save frame
+                          </a>
+                        </div>
+                      ) : null}
+
                       {detectState?.result?.regions && detectState.result.regions.length > 0 ? (
                         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                          {detectState.result.regions.map((reg) => (
+                          {detectState.result.regions.map((reg, i) => (
                             <div
                               key={reg.key}
                               className="space-y-1 rounded-lg border border-border bg-surface p-2"
                             >
                               <div className="flex items-center justify-between gap-2 text-[10px]">
                                 <span className="font-semibold uppercase tracking-wide text-muted">
-                                  {reg.label}
+                                  {i + 1}. {reg.label}
                                 </span>
                                 <code className="truncate font-mono text-ink">
                                   {reg.ocr_text || "(empty)"}

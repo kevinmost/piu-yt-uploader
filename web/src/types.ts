@@ -177,6 +177,11 @@ export interface TestDetectionRegion {
   key: string;
   label: string;
   ocr_text: string;
+  /** Box position as fractions of the frame; absent from daemons before v0.6.16. */
+  x?: number;
+  y?: number;
+  w?: number;
+  h?: number;
   image_data_url?: string;
 }
 
@@ -198,6 +203,7 @@ export interface TestDetectionResult {
   is_stage_result?: boolean;
   song?: TestDetectionSong;
   regions?: TestDetectionRegion[];
+  frame_data_url?: string;
 }
 
 export type CabMemberStatus = "pending" | "approved" | "blocked";

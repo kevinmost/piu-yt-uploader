@@ -178,8 +178,10 @@ func (piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, ocr OC
 	isStageResult := isStageResultMarker(texts[piuPhoenix2Regions.ResultMarker.Key])
 	var stageDebugSpecs []RegionSpec
 	var stageTexts map[string]string
-	if isStageResult {
-		res.IsStageResult = true
+	res.IsStageResult = isStageResult
+	// Test Detection reads the Stage Result regions on every frame so their positions
+	// can be checked; only real Stage Results produce song metadata.
+	if isStageResult || includeDebug {
 		stageCrops := make(map[string]image.Image, 5)
 		addStageCrop := func(spec RegionSpec, isChart bool) {
 			c := cropNormalized(frame, spec)
@@ -192,17 +194,42 @@ func (piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, ocr OC
 			stageDebugSpecs = append(stageDebugSpecs, spec)
 		}
 		addStageCrop(piuPhoenix2Regions.SongTitle, false)
-		if !p1Rival {
+		if !p1Rival || includeDebug {
 			addStageCrop(piuPhoenix2Regions.P1Chart, true)
 			addStageCrop(piuPhoenix2Regions.P1Score, false)
 		}
-		if !p2Rival {
+		if !p2Rival || includeDebug {
 			addStageCrop(piuPhoenix2Regions.P2Chart, true)
 			addStageCrop(piuPhoenix2Regions.P2Score, false)
 		}
 		stageTexts, err = ocr.RecognizeBatch(ctx, stageCrops)
 		if err != nil {
 			return DetectionResult{}, err
+		}
+
+		// A rejected score is usually a dropped digit, so read it once more with a
+		// hard-thresholded image.
+		retryCrops := make(map[string]image.Image, 2)
+		queueRetry := func(isRival bool, tag string, chartSpec, scoreSpec RegionSpec) {
+			present := tag != "" || parsePIUChart(stageTexts[chartSpec.Key], rawCrops[chartSpec.Key]) != ""
+			if isStageResult && !isRival && present && parsePIUScore(stageTexts[scoreSpec.Key]) == 0 {
+				retryCrops[scoreSpec.Key] = thresholdWhiteTextForOCR(rawCrops[scoreSpec.Key])
+			}
+		}
+		queueRetry(p1Rival, p1Tag, piuPhoenix2Regions.P1Chart, piuPhoenix2Regions.P1Score)
+		queueRetry(p2Rival, p2Tag, piuPhoenix2Regions.P2Chart, piuPhoenix2Regions.P2Score)
+		retryNotes := make(map[string]string, len(retryCrops))
+		if len(retryCrops) > 0 {
+			retryTexts, retryErr := ocr.RecognizeBatch(ctx, retryCrops)
+			if retryErr != nil {
+				return DetectionResult{}, retryErr
+			}
+			for key := range retryCrops {
+				retryNotes[key] = strings.TrimSpace(stageTexts[key]) + " → retry: " + strings.TrimSpace(retryTexts[key])
+				if parsePIUScore(retryTexts[key]) > 0 {
+					stageTexts[key] = retryTexts[key]
+				}
+			}
 		}
 
 		title := cleanSongTitle(stageTexts[piuPhoenix2Regions.SongTitle.Key])
@@ -225,29 +252,29 @@ func (piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, ocr OC
 		addPlayer(1, p1Tag, p1Rival, piuPhoenix2Regions.P1Chart, piuPhoenix2Regions.P1Score)
 		addPlayer(2, p2Tag, p2Rival, piuPhoenix2Regions.P2Chart, piuPhoenix2Regions.P2Score)
 
-		if title != "" || len(songPlayers) > 0 {
+		if isStageResult && (title != "" || len(songPlayers) > 0) {
 			res.Song = &DetectedSongResult{
 				Title:   title,
 				Players: songPlayers,
 			}
 		}
+		for key, note := range retryNotes {
+			stageTexts[key] = note
+		}
 	}
 
 	if includeDebug {
-		res.Regions = make([]DebugRegion, 0, len(ocrSpecs)+1+len(stageDebugSpecs))
+		res.FrameDataURL = encodeDebugFrame(frame)
+		res.Regions = make([]DebugRegion, 0, len(ocrSpecs)+3+len(stageDebugSpecs))
 		appendRegion := func(spec RegionSpec, text string) {
-			var dataURL string
-			if img := rawCrops[spec.Key]; img != nil {
-				var buf bytes.Buffer
-				if encErr := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 85}); encErr == nil {
-					dataURL = "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
-				}
-			}
 			res.Regions = append(res.Regions, DebugRegion{
-				Key:          spec.Key,
-				Label:        spec.Label,
-				OCRText:      text,
-				ImageDataURL: dataURL,
+				Key:     spec.Key,
+				Label:   spec.Label,
+				OCRText: text,
+				X:       spec.X,
+				Y:       spec.Y,
+				W:       spec.W,
+				H:       spec.H,
 			})
 		}
 		for _, entry := range ocrSpecs {
@@ -261,6 +288,20 @@ func (piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, ocr OC
 		appendRegion(piuPhoenix2Regions.ResultMarker, strings.TrimSpace(texts[piuPhoenix2Regions.ResultMarker.Key]))
 		for _, spec := range stageDebugSpecs {
 			appendRegion(spec, strings.TrimSpace(stageTexts[spec.Key]))
+			// Also outline the smaller part of the badge that is actually read for the level.
+			if spec.Key == piuPhoenix2Regions.P1Chart.Key || spec.Key == piuPhoenix2Regions.P2Chart.Key {
+				crop := rawCrops[spec.Key]
+				inner := chartLevelRect(crop)
+				cw, ch := float64(crop.Bounds().Dx()), float64(crop.Bounds().Dy())
+				appendRegion(RegionSpec{
+					Key:   spec.Key + "_level",
+					Label: spec.Label + " (level digits)",
+					X:     spec.X + spec.W*float64(inner.Min.X)/cw,
+					Y:     spec.Y + spec.H*float64(inner.Min.Y)/ch,
+					W:     spec.W * float64(inner.Dx()) / cw,
+					H:     spec.H * float64(inner.Dy()) / ch,
+				}, strings.TrimSpace(stageTexts[spec.Key]))
+			}
 		}
 	}
 	return res, nil
@@ -353,10 +394,49 @@ func parsePIUScore(raw string) int {
 		digits = digits[:7]
 	}
 	val, err := strconv.Atoi(digits)
-	if err != nil || val <= 0 || val > 1_000_000 {
+	// Fewer than 6 significant digits almost always means OCR dropped one (985400
+	// read as 95400), so report no score rather than a wrong one.
+	if err != nil || val < 100_000 || val > 1_000_000 {
 		return 0
 	}
 	return val
+}
+
+// maxDebugFrameBytes keeps the Test Detection result under the server's 500 KiB limit.
+const maxDebugFrameBytes = 440 << 10
+
+// encodeDebugFrame returns the frame as a JPEG data URL, lowering quality until it fits.
+func encodeDebugFrame(frame image.Image) string {
+	for quality := 90; quality >= 20; quality -= 10 {
+		var buf bytes.Buffer
+		if err := jpeg.Encode(&buf, frame, &jpeg.Options{Quality: quality}); err != nil {
+			return ""
+		}
+		dataURL := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
+		if len(dataURL) <= maxDebugFrameBytes {
+			return dataURL
+		}
+	}
+	return ""
+}
+
+// thresholdWhiteTextForOCR keeps only bright neutral pixels as black ink on white.
+func thresholdWhiteTextForOCR(src image.Image) image.Image {
+	b := src.Bounds()
+	sw, sh := b.Dx(), b.Dy()
+	if sw <= 0 || sh <= 0 {
+		return image.NewGray(image.Rect(0, 0, 1, 1))
+	}
+	gray := make([]uint8, sw*sh)
+	for y := 0; y < sh; y++ {
+		for x := 0; x < sw; x++ {
+			r, g, bl, _ := src.At(b.Min.X+x, b.Min.Y+y).RGBA()
+			if min(r, g, bl)>>8 < 160 {
+				gray[y*sw+x] = 255
+			}
+		}
+	}
+	return bilinearUpscaleWithBorder(gray, sw, sh, 3, 28)
 }
 
 // parsePIUChart parses a PIU Phoenix 2 chart badge OCR string (e.g. "SINGLE 21", "DOUBLE 18", "1U", "1 4")
@@ -424,10 +504,28 @@ func isolateChartLevelCrop(badgeCrop image.Image) image.Image {
 		return nil
 	}
 	b := badgeCrop.Bounds()
+	r := chartLevelRect(badgeCrop)
+	if r.Dx() == b.Dx() && r.Dy() == b.Dy() {
+		return badgeCrop
+	}
+	out := image.NewRGBA(image.Rect(0, 0, r.Dx(), r.Dy()))
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		for x := r.Min.X; x < r.Max.X; x++ {
+			out.Set(x-r.Min.X, y-r.Min.Y, badgeCrop.At(b.Min.X+x, b.Min.Y+y))
+		}
+	}
+	return out
+}
+
+// chartLevelRect returns the level-digit area relative to the badge crop's origin,
+// or the whole crop when no colored badge is found.
+func chartLevelRect(badgeCrop image.Image) image.Rectangle {
+	b := badgeCrop.Bounds()
 	w := b.Dx()
 	h := b.Dy()
+	whole := image.Rect(0, 0, w, h)
 	if w < 16 || h < 16 {
-		return badgeCrop
+		return whole
 	}
 	bx0, by0 := w, h
 	bx1, by1 := -1, -1
@@ -454,7 +552,7 @@ func isolateChartLevelCrop(badgeCrop image.Image) image.Image {
 		}
 	}
 	if count < 12 || bx1 <= bx0 || by1 <= by0 {
-		return badgeCrop
+		return whole
 	}
 	bw := float64(bx1 - bx0 + 1)
 	bh := float64(by1 - by0 + 1)
@@ -463,15 +561,9 @@ func isolateChartLevelCrop(badgeCrop image.Image) image.Image {
 	cy0 := max(0, by0+int(bh*0.30))
 	cy1 := min(h, by0+int(bh*0.82))
 	if cx1-cx0 < 12 || cy1-cy0 < 12 {
-		return badgeCrop
+		return whole
 	}
-	out := image.NewRGBA(image.Rect(0, 0, cx1-cx0, cy1-cy0))
-	for y := cy0; y < cy1; y++ {
-		for x := cx0; x < cx1; x++ {
-			out.Set(x-cx0, y-cy0, badgeCrop.At(b.Min.X+x, b.Min.Y+y))
-		}
-	}
-	return out
+	return image.Rect(cx0, cy0, cx1, cy1)
 }
 
 func detectChartBadgeColorMode(img image.Image) string {

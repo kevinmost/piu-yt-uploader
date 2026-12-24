@@ -38,12 +38,16 @@ type OCREngine interface {
 	RecognizeBatch(ctx context.Context, images map[string]image.Image) (map[string]string, error)
 }
 
-// DebugRegion holds diagnostic information for one cropped HUD region during Test Detection.
+// DebugRegion holds diagnostic information for one HUD region during Test Detection.
+// X, Y, W and H are fractions of the captured frame.
 type DebugRegion struct {
-	Key          string `json:"key"`
-	Label        string `json:"label"`
-	OCRText      string `json:"ocr_text"`
-	ImageDataURL string `json:"image_data_url,omitempty"`
+	Key     string  `json:"key"`
+	Label   string  `json:"label"`
+	OCRText string  `json:"ocr_text"`
+	X       float64 `json:"x"`
+	Y       float64 `json:"y"`
+	W       float64 `json:"w"`
+	H       float64 `json:"h"`
 }
 
 // DetectedSongPlayer holds one non-rival player's chart and score detected on a Stage Result screen.
@@ -69,6 +73,7 @@ type DetectionResult struct {
 	IsStageResult bool                `json:"is_stage_result,omitempty"`
 	Song          *DetectedSongResult `json:"song,omitempty"`
 	Regions       []DebugRegion       `json:"regions,omitempty"`
+	FrameDataURL  string              `json:"frame_data_url,omitempty"`
 }
 
 // Detector inspects a raw game capture frame and extracts active player tags.

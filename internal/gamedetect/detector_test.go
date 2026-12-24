@@ -60,8 +60,9 @@ func TestPIUPhoenix2DetectAndRivalFiltering(t *testing.T) {
 	if !slices.Equal(res.IgnoredRivals, []string{"CHARURUN#2868"}) {
 		t.Fatalf("IgnoredRivals = %v, want [CHARURUN#2868]", res.IgnoredRivals)
 	}
-	if len(res.Regions) != 5 || !strings.HasPrefix(res.Regions[0].ImageDataURL, "data:image/jpeg;base64,") {
-		t.Fatalf("expected 5 debug JPEG regions, got %d", len(res.Regions))
+	// 5 header/marker regions plus title, and chart, level and score for both sides.
+	if len(res.Regions) != 12 || !strings.HasPrefix(res.FrameDataURL, "data:image/jpeg;base64,") {
+		t.Fatalf("expected 12 debug regions and a JPEG frame, got %d regions", len(res.Regions))
 	}
 
 	// Case 2: 2P active -> both tags returned sorted.
@@ -552,5 +553,62 @@ func TestPIUScoreDeltaChartLookalikesAndScoreVoting(t *testing.T) {
 	}
 	if songs[0].Players[0].Score != 960820 || songs[0].Players[0].Chart != "D14" {
 		t.Fatalf("got score=%d chart=%q, want 960820 D14", songs[0].Players[0].Score, songs[0].Players[0].Chart)
+	}
+}
+
+type sequenceOCR struct {
+	calls *[]map[string]string
+}
+
+func (s sequenceOCR) RecognizeBatch(_ context.Context, _ map[string]image.Image) (map[string]string, error) {
+	next := (*s.calls)[0]
+	*s.calls = (*s.calls)[1:]
+	return next, nil
+}
+
+func TestPIUScoreRejectsDroppedDigitsAndRetries(t *testing.T) {
+	for raw, want := range map[string]int{"95400": 0, "095400": 0, "§85400": 0, "985400": 985400, "0985400": 985400, "1000000": 1000000} {
+		if got := parsePIUScore(raw); got != want {
+			t.Errorf("parsePIUScore(%q) = %d, want %d", raw, got, want)
+		}
+	}
+
+	det, _ := ForGame(GamePIUPhoenix2)
+	calls := []map[string]string{
+		{"p1_tag": "ANNA #5713", "result_marker": "PERFECT"},
+		{"p1_chart": "DOUBLE 18", "p1_score": "095400"},
+		{"p1_score": "985400"},
+	}
+	res, err := det.Detect(context.Background(), image.NewRGBA(image.Rect(0, 0, 1920, 1080)), sequenceOCR{&calls}, false)
+	if err != nil {
+		t.Fatalf("Detect: %v", err)
+	}
+	if res.Song == nil || len(res.Song.Players) != 1 || res.Song.Players[0].Score != 985400 {
+		t.Fatalf("expected retried score 985400, got %+v", res.Song)
+	}
+}
+
+func TestPIUDebugFrameAndRegionsOnNonResultScreen(t *testing.T) {
+	det, _ := ForGame(GamePIUPhoenix2)
+	res, err := det.Detect(context.Background(), image.NewRGBA(image.Rect(0, 0, 1920, 1080)), mockOCR{texts: map[string]string{
+		"song_title": "Shinonome",
+	}}, true)
+	if err != nil {
+		t.Fatalf("Detect: %v", err)
+	}
+	if res.IsStageResult || res.Song != nil {
+		t.Fatalf("debug reads must not create a song, got %+v", res)
+	}
+	if !strings.HasPrefix(res.FrameDataURL, "data:image/jpeg;base64,") {
+		t.Fatal("expected a JPEG frame data URL")
+	}
+	keys := make([]string, 0, len(res.Regions))
+	for _, r := range res.Regions {
+		keys = append(keys, r.Key)
+	}
+	for _, key := range []string{"song_title", "p1_chart", "p1_chart_level", "p1_score", "p2_chart", "p2_chart_level", "p2_score"} {
+		if !slices.Contains(keys, key) {
+			t.Errorf("missing region %q in %v", key, keys)
+		}
 	}
 }
