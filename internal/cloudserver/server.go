@@ -1747,6 +1747,7 @@ type cabView struct {
 	GameType          string    `json:"game_type,omitempty"`
 	OBSCaptureSource  string    `json:"obs_capture_source,omitempty"`
 	OBSSources        []string  `json:"obs_sources,omitempty"`
+	AutoSaveDisabled  bool      `json:"auto_save_disabled,omitempty"`
 	Online            bool      `json:"online"`
 	OBSConnected      bool      `json:"obs_connected"`
 	RecordingActive   bool      `json:"recording_active"`
@@ -1823,6 +1824,7 @@ func (s *Server) toCabView(c cloudstore.Cab, member cloudstore.CabMember, hasMem
 		GameType:          c.GameType,
 		OBSCaptureSource:  c.OBSCaptureSource,
 		OBSSources:        c.OBSSources,
+		AutoSaveDisabled:  c.AutoSaveDisabled,
 		Online:            c.Online(now),
 		OBSConnected:      c.OBSConnected,
 		RecordingActive:   c.RecordingActive,
@@ -1858,11 +1860,7 @@ func (s *Server) loadArcade(w http.ResponseWriter, r *http.Request) (cloudstore.
 	return arcade, true
 }
 
-func (s *Server) youtubeTokenStatus(ctx context.Context, arcadeSlug, googleSub string, now time.Time) (connected bool, needsReconnect bool) {
-	p, err := s.store.GetArcadeProfile(ctx, arcadeSlug, googleSub)
-	if err != nil {
-		return false, false
-	}
+func youtubeStatusFromProfile(p cloudstore.ArcadeProfile, now time.Time) (connected bool, needsReconnect bool) {
 	if p.YouTubeRefreshToken != "" {
 		return true, false
 	}
@@ -1873,6 +1871,14 @@ func (s *Server) youtubeTokenStatus(ctx context.Context, arcadeSlug, googleSub s
 		return false, true
 	}
 	return false, false
+}
+
+func (s *Server) youtubeTokenStatus(ctx context.Context, arcadeSlug, googleSub string, now time.Time) (connected bool, needsReconnect bool) {
+	p, err := s.store.GetArcadeProfile(ctx, arcadeSlug, googleSub)
+	if err != nil {
+		return false, false
+	}
+	return youtubeStatusFromProfile(p, now)
 }
 
 func (s *Server) handleArcadeMe(w http.ResponseWriter, r *http.Request) {
@@ -1927,7 +1933,7 @@ func (s *Server) handleArcadeMe(w http.ResponseWriter, r *http.Request) {
 		cabViews = append(cabViews, s.toCabView(c, m, hasMember, isCabAdmin, now))
 	}
 
-	rawClips, err := s.store.ListClipsByUserAndArcade(r.Context(), u.GoogleSub, arcade.Slug, 50)
+	rawClips, err := s.store.ListClipsByUserAndArcade(r.Context(), u.GoogleSub, arcade.Slug, 150)
 	if err != nil {
 		s.cfg.Logger.Error("ListClipsByUserAndArcade failed", "arcade", arcade.Slug, "err", err)
 		rawClips = nil
@@ -1955,19 +1961,28 @@ func (s *Server) handleArcadeMe(w http.ResponseWriter, r *http.Request) {
 		userJobs = []cloudstore.Job{}
 	}
 
-	ytConnected, needsReconnect := s.youtubeTokenStatus(r.Context(), arcade.Slug, u.GoogleSub, now)
+	var ytConnected, needsReconnect bool
+	profile, profErr := s.store.GetArcadeProfile(r.Context(), arcade.Slug, u.GoogleSub)
+	if profErr == nil {
+		ytConnected, needsReconnect = youtubeStatusFromProfile(profile, now)
+	} else if !errors.Is(profErr, cloudstore.ErrNotFound) {
+		s.cfg.Logger.Warn("GetArcadeProfile failed in handleArcadeMe", "arcade", arcade.Slug, "err", profErr)
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated":    true,
 		"oauth_configured": oauthReady,
 		"arcade":           arcadeInfo,
+		"supported_games":  gamedetect.SupportedGames(),
 		"user": map[string]any{
-			"sub":               u.GoogleSub,
-			"display_name":      displayName,
-			"is_arcade_admin":   isArcadeAdmin,
-			"is_any_cab_admin":  isAnyCabAdmin,
-			"youtube_connected": ytConnected,
-			"needs_reconnect":   needsReconnect,
+			"sub":                u.GoogleSub,
+			"display_name":       displayName,
+			"is_arcade_admin":    isArcadeAdmin,
+			"is_any_cab_admin":   isAnyCabAdmin,
+			"youtube_connected":  ytConnected,
+			"needs_reconnect":    needsReconnect,
+			"auto_save_sessions": profile.AutoSaveSessions,
+			"game_tags":          profile.GameTags,
 		},
 		"cabs":  cabViews,
 		"clips": clips,
@@ -2048,23 +2063,64 @@ func (s *Server) handleUpdateArcadeProfile(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var req struct {
-		DisplayName string `json:"display_name"`
+		DisplayName      *string `json:"display_name"`
+		AutoSaveSessions *bool   `json:"auto_save_sessions"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
 		return
 	}
-	profile, err := s.setArcadeDisplayName(r.Context(), arcade.Slug, u.GoogleSub, req.DisplayName)
-	if err != nil {
-		if strings.Contains(err.Error(), "Display name must be") {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
-			return
-		}
-		s.cfg.Logger.Error("setArcadeDisplayName failed", "arcade", arcade.Slug, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to update display name."})
+	if req.DisplayName == nil && req.AutoSaveSessions == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Provide display_name or auto_save_sessions to update."})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"display_name": profile.DisplayName})
+
+	existing, err := s.store.GetArcadeProfile(r.Context(), arcade.Slug, u.GoogleSub)
+	if err != nil && !errors.Is(err, cloudstore.ErrNotFound) {
+		s.cfg.Logger.Error("GetArcadeProfile failed during profile update", "arcade", arcade.Slug, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load profile."})
+		return
+	}
+
+	finalDisplayName := existing.DisplayName
+	finalAutoSave := existing.AutoSaveSessions
+
+	if req.DisplayName != nil {
+		profile, err := s.setArcadeDisplayName(r.Context(), arcade.Slug, u.GoogleSub, *req.DisplayName)
+		if err != nil {
+			if strings.Contains(err.Error(), "Display name must be") {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+			s.cfg.Logger.Error("setArcadeDisplayName failed", "arcade", arcade.Slug, "err", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to update display name."})
+			return
+		}
+		finalDisplayName = profile.DisplayName
+	}
+
+	if req.AutoSaveSessions != nil {
+		enabled := *req.AutoSaveSessions
+		var enabledAt time.Time
+		if enabled {
+			if existing.AutoSaveSessions && !existing.AutoSaveEnabledAt.IsZero() {
+				enabledAt = existing.AutoSaveEnabledAt
+			} else {
+				enabledAt = time.Now().UTC()
+			}
+		}
+		if err := s.store.SetArcadeProfileAutoSave(r.Context(), arcade.Slug, u.GoogleSub, enabled, enabledAt); err != nil {
+			s.cfg.Logger.Error("SetArcadeProfileAutoSave failed", "arcade", arcade.Slug, "err", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to update auto-save setting."})
+			return
+		}
+		finalAutoSave = enabled
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"display_name":       finalDisplayName,
+		"auto_save_sessions": finalAutoSave,
+	})
 }
 
 func (s *Server) handleDisconnectArcadeYouTube(w http.ResponseWriter, r *http.Request) {
@@ -3055,6 +3111,7 @@ type adminCabView struct {
 	GameType          string                 `json:"game_type,omitempty"`
 	OBSCaptureSource  string                 `json:"obs_capture_source,omitempty"`
 	OBSSources        []string               `json:"obs_sources,omitempty"`
+	AutoSaveDisabled  bool                   `json:"auto_save_disabled,omitempty"`
 	Online            bool                   `json:"online"`
 	OBSConnected      bool                   `json:"obs_connected"`
 	RecordingActive   bool                   `json:"recording_active"`
@@ -3180,6 +3237,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 			GameType:          c.GameType,
 			OBSCaptureSource:  c.OBSCaptureSource,
 			OBSSources:        c.OBSSources,
+			AutoSaveDisabled:  c.AutoSaveDisabled,
 			Online:            c.Online(now),
 			OBSConnected:      c.OBSConnected,
 			RecordingActive:   c.RecordingActive,
@@ -3626,6 +3684,7 @@ func (s *Server) handleAdminUpdateCab(w http.ResponseWriter, r *http.Request) {
 		Name             string  `json:"name"`
 		GameType         *string `json:"game_type"`
 		OBSCaptureSource *string `json:"obs_capture_source"`
+		AutoSaveDisabled *bool   `json:"auto_save_disabled"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
 		s.cfg.Logger.Warn("Invalid JSON in update cab", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
@@ -3654,6 +3713,9 @@ func (s *Server) handleAdminUpdateCab(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		cab.OBSCaptureSource = src
+	}
+	if req.AutoSaveDisabled != nil {
+		cab.AutoSaveDisabled = *req.AutoSaveDisabled
 	}
 	if err := s.store.UpsertCab(r.Context(), cab); err != nil {
 		s.cfg.Logger.Error("UpsertCab failed on update", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
@@ -4238,6 +4300,7 @@ func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Re
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to save DVR timeline."})
 		return
 	}
+	s.processAutoSaveSongs(r.Context(), cab, tl, tl.UpdatedAt)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": len(chunks)})
 }
 

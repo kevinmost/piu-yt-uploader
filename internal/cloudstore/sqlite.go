@@ -81,6 +81,9 @@ CREATE TABLE IF NOT EXISTS arcade_profiles (
 	arcade_slug TEXT NOT NULL,
 	user_sub TEXT NOT NULL,
 	display_name TEXT NOT NULL DEFAULT '',
+	game_tags_json TEXT NOT NULL DEFAULT '',
+	auto_save_sessions INTEGER NOT NULL DEFAULT 0,
+	auto_save_enabled_at INTEGER NOT NULL DEFAULT 0,
 	youtube_refresh_token_enc TEXT NOT NULL DEFAULT '',
 	youtube_access_token_enc TEXT NOT NULL DEFAULT '',
 	youtube_token_expiry INTEGER NOT NULL DEFAULT 0,
@@ -112,6 +115,7 @@ CREATE TABLE IF NOT EXISTS cabs (
 	game_type TEXT NOT NULL DEFAULT '',
 	obs_capture_source TEXT NOT NULL DEFAULT '',
 	obs_sources_json TEXT NOT NULL DEFAULT '',
+	auto_save_disabled INTEGER NOT NULL DEFAULT 0,
 	daemon_token_hash TEXT NOT NULL,
 	join_pin_hash TEXT NOT NULL DEFAULT '',
 	obs_connected INTEGER NOT NULL DEFAULT 0,
@@ -170,12 +174,19 @@ CREATE TABLE IF NOT EXISTS clips (
 	status_detail TEXT NOT NULL DEFAULT '',
 	video_blob_key TEXT NOT NULL DEFAULT '',
 	error_message TEXT NOT NULL DEFAULT '',
+	auto_saved INTEGER NOT NULL DEFAULT 0,
 	created_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL,
 	expires_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_clips_user_arcade ON clips(user_sub, arcade_slug, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_clips_cab_status ON clips(cab_id, status, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS auto_save_claims (
+	id TEXT PRIMARY KEY,
+	expires_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_auto_save_claims_expires ON auto_save_claims(expires_at);
 
 CREATE TABLE IF NOT EXISTS jobs (
 	id TEXT PRIMARY KEY,
@@ -224,11 +235,15 @@ CREATE INDEX IF NOT EXISTS idx_commands_cab_status ON commands(cab_id, status, c
 		`ALTER TABLE arcade_profiles ADD COLUMN youtube_access_token_enc TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE arcade_profiles ADD COLUMN youtube_token_expiry INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE arcade_profiles ADD COLUMN game_tags_json TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE arcade_profiles ADD COLUMN auto_save_sessions INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE arcade_profiles ADD COLUMN auto_save_enabled_at INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE cabs ADD COLUMN game_type TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE cabs ADD COLUMN obs_capture_source TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE cabs ADD COLUMN obs_sources_json TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE cabs ADD COLUMN auto_save_disabled INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE cab_timelines ADD COLUMN annotations_json TEXT NOT NULL DEFAULT '[]'`,
 		`ALTER TABLE cab_timelines ADD COLUMN songs_json TEXT NOT NULL DEFAULT '[]'`,
+		`ALTER TABLE clips ADD COLUMN auto_saved INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE commands ADD COLUMN result_json TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE jobs ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`,
 	}
@@ -774,18 +789,19 @@ func (s *SQLiteStore) UpsertCab(ctx context.Context, c Cab) error {
 	}
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO cabs (
-	id, arcade_slug, name, game_type, obs_capture_source, obs_sources_json, daemon_token_hash,
+	id, arcade_slug, name, game_type, obs_capture_source, obs_sources_json, auto_save_disabled, daemon_token_hash,
 	obs_connected, recording_active, split_supported, recording_error,
 	dvr_retention_hours, dvr_chunk_count, dvr_span_sec,
 	obs_version, daemon_version, last_seen_at, active_until, last_split_at, created_at, updated_at
 )
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
 	arcade_slug=excluded.arcade_slug, name=excluded.name,
 	game_type=excluded.game_type, obs_capture_source=excluded.obs_capture_source,
+	auto_save_disabled=excluded.auto_save_disabled,
 	daemon_token_hash=excluded.daemon_token_hash,
 	updated_at=excluded.updated_at`,
-		c.ID, c.ArcadeSlug, c.Name, c.GameType, c.OBSCaptureSource, sourcesJSON, c.DaemonTokenHash,
+		c.ID, c.ArcadeSlug, c.Name, c.GameType, c.OBSCaptureSource, sourcesJSON, boolToInt(c.AutoSaveDisabled), c.DaemonTokenHash,
 		boolToInt(c.OBSConnected), boolToInt(c.RecordingActive), boolToInt(c.SplitSupported), c.RecordingError,
 		c.DVRRetentionHours, c.DVRChunkCount, c.DVRSpanSec,
 		c.OBSVersion, c.DaemonVersion, unixNanoOrZero(c.LastSeenAt), unixNanoOrZero(c.ActiveUntil), unixNanoOrZero(c.LastSplitAt),
@@ -793,7 +809,7 @@ ON CONFLICT(id) DO UPDATE SET
 	return err
 }
 
-const cabSelectCols = `id, arcade_slug, name, game_type, obs_capture_source, obs_sources_json, daemon_token_hash,
+const cabSelectCols = `id, arcade_slug, name, game_type, obs_capture_source, obs_sources_json, auto_save_disabled, daemon_token_hash,
 	obs_connected, recording_active, split_supported, recording_error,
 	dvr_retention_hours, dvr_chunk_count, dvr_span_sec,
 	obs_version, daemon_version, last_seen_at, active_until, last_split_at, created_at, updated_at`
@@ -966,13 +982,15 @@ func (s *SQLiteStore) GetArcadeProfile(ctx context.Context, arcadeSlug, userSub 
 		p                      ArcadeProfile
 		refreshEnc, accessEnc  string
 		gameTagsJSON           string
+		autoSaveInt            int
+		autoSaveEnabledAt      int64
 		ytExpiry               int64
 		created, updated       int64
 	)
 	err := s.db.QueryRowContext(ctx, `
-SELECT arcade_slug, user_sub, display_name, game_tags_json, youtube_refresh_token_enc, youtube_access_token_enc, youtube_token_expiry, created_at, updated_at
+SELECT arcade_slug, user_sub, display_name, game_tags_json, auto_save_sessions, auto_save_enabled_at, youtube_refresh_token_enc, youtube_access_token_enc, youtube_token_expiry, created_at, updated_at
 FROM arcade_profiles WHERE arcade_slug = ? AND user_sub = ?`, arcadeSlug, userSub).
-		Scan(&p.ArcadeSlug, &p.UserSub, &p.DisplayName, &gameTagsJSON, &refreshEnc, &accessEnc, &ytExpiry, &created, &updated)
+		Scan(&p.ArcadeSlug, &p.UserSub, &p.DisplayName, &gameTagsJSON, &autoSaveInt, &autoSaveEnabledAt, &refreshEnc, &accessEnc, &ytExpiry, &created, &updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ArcadeProfile{}, ErrNotFound
 	}
@@ -986,6 +1004,8 @@ FROM arcade_profiles WHERE arcade_slug = ? AND user_sub = ?`, arcadeSlug, userSu
 		return ArcadeProfile{}, fmt.Errorf("decrypt arcade youtube access token: %w", err)
 	}
 	p.GameTags = decodeGameTagsJSON(gameTagsJSON)
+	p.AutoSaveSessions = autoSaveInt != 0
+	p.AutoSaveEnabledAt = fromUnixNano(autoSaveEnabledAt)
 	p.YouTubeTokenExpiry = fromUnixNano(ytExpiry)
 	p.CreatedAt = fromUnixNano(created)
 	p.UpdatedAt = fromUnixNano(updated)
@@ -1029,6 +1049,24 @@ ON CONFLICT(arcade_slug, user_sub) DO UPDATE SET
 	game_tags_json=excluded.game_tags_json,
 	updated_at=excluded.updated_at`,
 		arcadeSlug, userSub, tagsJSON, unixNanoOrZero(now), unixNanoOrZero(now))
+	return err
+}
+
+func (s *SQLiteStore) SetArcadeProfileAutoSave(ctx context.Context, arcadeSlug, userSub string, enabled bool, enabledAt time.Time) error {
+	arcadeSlug = strings.ToLower(strings.TrimSpace(arcadeSlug))
+	userSub = strings.TrimSpace(userSub)
+	if arcadeSlug == "" || userSub == "" {
+		return errors.New("arcade_slug and user_sub are required")
+	}
+	now := time.Now().UTC()
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO arcade_profiles (arcade_slug, user_sub, display_name, auto_save_sessions, auto_save_enabled_at, created_at, updated_at)
+VALUES (?, ?, '', ?, ?, ?, ?)
+ON CONFLICT(arcade_slug, user_sub) DO UPDATE SET
+	auto_save_sessions=excluded.auto_save_sessions,
+	auto_save_enabled_at=excluded.auto_save_enabled_at,
+	updated_at=excluded.updated_at`,
+		arcadeSlug, userSub, boolToInt(enabled), unixNanoOrZero(enabledAt), unixNanoOrZero(now), unixNanoOrZero(now))
 	return err
 }
 
@@ -1096,7 +1134,7 @@ func (s *SQLiteStore) ListArcadeProfiles(ctx context.Context, arcadeSlug string)
 		return []ArcadeProfile{}, nil
 	}
 	rows, err := s.db.QueryContext(ctx, `
-SELECT arcade_slug, user_sub, display_name, game_tags_json, created_at, updated_at
+SELECT arcade_slug, user_sub, display_name, game_tags_json, auto_save_sessions, auto_save_enabled_at, created_at, updated_at
 FROM arcade_profiles WHERE arcade_slug = ? ORDER BY display_name ASC, user_sub ASC`, arcadeSlug)
 	if err != nil {
 		return nil, err
@@ -1105,14 +1143,18 @@ FROM arcade_profiles WHERE arcade_slug = ? ORDER BY display_name ASC, user_sub A
 	out := []ArcadeProfile{}
 	for rows.Next() {
 		var (
-			p                ArcadeProfile
-			gameTagsJSON     string
-			created, updated int64
+			p                 ArcadeProfile
+			gameTagsJSON      string
+			autoSaveInt       int
+			autoSaveEnabledAt int64
+			created, updated  int64
 		)
-		if err := rows.Scan(&p.ArcadeSlug, &p.UserSub, &p.DisplayName, &gameTagsJSON, &created, &updated); err != nil {
+		if err := rows.Scan(&p.ArcadeSlug, &p.UserSub, &p.DisplayName, &gameTagsJSON, &autoSaveInt, &autoSaveEnabledAt, &created, &updated); err != nil {
 			return nil, err
 		}
 		p.GameTags = decodeGameTagsJSON(gameTagsJSON)
+		p.AutoSaveSessions = autoSaveInt != 0
+		p.AutoSaveEnabledAt = fromUnixNano(autoSaveEnabledAt)
 		p.CreatedAt = fromUnixNano(created)
 		p.UpdatedAt = fromUnixNano(updated)
 		out = append(out, p)
@@ -1379,7 +1421,7 @@ FROM cab_timelines WHERE cab_id = ?`, cabID).Scan(&tl.CabID, &tl.ArcadeSlug, &ch
 
 const clipSelectCols = `id, arcade_slug, cab_id, cab_name, user_sub, title,
 	start_time, end_time, duration_sec, size_bytes, bytes_uploaded,
-	status, status_detail, video_blob_key, error_message, created_at, updated_at, expires_at`
+	status, status_detail, video_blob_key, error_message, auto_saved, created_at, updated_at, expires_at`
 
 func (s *SQLiteStore) CreateClip(ctx context.Context, c Clip) error {
 	now := time.Now().UTC()
@@ -1393,10 +1435,10 @@ func (s *SQLiteStore) CreateClip(ctx context.Context, c Clip) error {
 	}
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO clips (`+clipSelectCols+`)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		c.ID, c.ArcadeSlug, c.CabID, c.CabName, c.UserSub, c.Title,
 		unixNanoOrZero(c.StartTime), unixNanoOrZero(c.EndTime), c.DurationSec, c.SizeBytes, c.BytesUploaded,
-		string(statusVal), c.StatusDetail, c.VideoBlobKey, c.ErrorMessage,
+		string(statusVal), c.StatusDetail, c.VideoBlobKey, c.ErrorMessage, boolToInt(c.AutoSaved),
 		unixNanoOrZero(created), unixNanoOrZero(now), unixNanoOrZero(c.ExpiresAt))
 	return err
 }
@@ -1406,11 +1448,11 @@ func (s *SQLiteStore) UpdateClip(ctx context.Context, c Clip) error {
 UPDATE clips SET
 	arcade_slug=?, cab_name=?, title=?, start_time=?, end_time=?, duration_sec=?,
 	size_bytes=?, bytes_uploaded=?, status=?, status_detail=?, video_blob_key=?,
-	error_message=?, updated_at=?, expires_at=?
+	error_message=?, auto_saved=?, updated_at=?, expires_at=?
 WHERE id=?`,
 		c.ArcadeSlug, c.CabName, c.Title, unixNanoOrZero(c.StartTime), unixNanoOrZero(c.EndTime), c.DurationSec,
 		c.SizeBytes, c.BytesUploaded, string(c.Status), c.StatusDetail, c.VideoBlobKey,
-		c.ErrorMessage, unixNanoOrZero(time.Now().UTC()), unixNanoOrZero(c.ExpiresAt), c.ID)
+		c.ErrorMessage, boolToInt(c.AutoSaved), unixNanoOrZero(time.Now().UTC()), unixNanoOrZero(c.ExpiresAt), c.ID)
 	if err != nil {
 		return err
 	}
@@ -1477,7 +1519,7 @@ func (s *SQLiteStore) ListPendingClipsByCab(ctx context.Context, cabID string, l
 		limit = 5
 	}
 	rows, err := s.db.QueryContext(ctx, `
-SELECT `+clipSelectCols+` FROM clips WHERE cab_id = ? AND status = ? ORDER BY created_at ASC LIMIT ?`,
+SELECT `+clipSelectCols+` FROM clips WHERE cab_id = ? AND status = ? ORDER BY auto_saved ASC, created_at ASC LIMIT ?`,
 		cabID, string(ClipStatusQueued), limit)
 	if err != nil {
 		return nil, err
@@ -1492,6 +1534,35 @@ SELECT `+clipSelectCols+` FROM clips WHERE cab_id = ? AND status = ? ORDER BY cr
 		out = append(out, c)
 	}
 	return out, rows.Err()
+}
+
+// --- Auto-save claims ---
+
+func (s *SQLiteStore) RecordAutoSaveClaim(ctx context.Context, claimID string, expiresAt time.Time) (bool, error) {
+	claimID = strings.TrimSpace(claimID)
+	if claimID == "" {
+		return false, errors.New("claim id is required")
+	}
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM auto_save_claims WHERE expires_at > 0 AND expires_at < ?`, unixNanoOrZero(time.Now().UTC()))
+	res, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO auto_save_claims (id, expires_at) VALUES (?, ?)`,
+		claimID, unixNanoOrZero(expiresAt))
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+func (s *SQLiteStore) DeleteAutoSaveClaim(ctx context.Context, claimID string) error {
+	claimID = strings.TrimSpace(claimID)
+	if claimID == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM auto_save_claims WHERE id = ?`, claimID)
+	return err
 }
 
 // --- Upload jobs ---
@@ -1716,11 +1787,12 @@ func scanSQLiteCab(sc rowScanner) (Cab, error) {
 	var (
 		c                                                  Cab
 		obsSourcesJSON                                     string
+		autoSaveDisabled                                   int
 		obsConn, recAct, splitSup                          int
 		lastSeen, activeUntil, lastSplit, created, updated int64
 	)
 	err := sc.Scan(
-		&c.ID, &c.ArcadeSlug, &c.Name, &c.GameType, &c.OBSCaptureSource, &obsSourcesJSON, &c.DaemonTokenHash,
+		&c.ID, &c.ArcadeSlug, &c.Name, &c.GameType, &c.OBSCaptureSource, &obsSourcesJSON, &autoSaveDisabled, &c.DaemonTokenHash,
 		&obsConn, &recAct, &splitSup, &c.RecordingError,
 		&c.DVRRetentionHours, &c.DVRChunkCount, &c.DVRSpanSec,
 		&c.OBSVersion, &c.DaemonVersion, &lastSeen, &activeUntil, &lastSplit, &created, &updated,
@@ -1734,6 +1806,7 @@ func scanSQLiteCab(sc rowScanner) (Cab, error) {
 	if strings.TrimSpace(obsSourcesJSON) != "" && obsSourcesJSON != "[]" {
 		_ = json.Unmarshal([]byte(obsSourcesJSON), &c.OBSSources)
 	}
+	c.AutoSaveDisabled = autoSaveDisabled != 0
 	c.OBSConnected = obsConn != 0
 	c.RecordingActive = recAct != 0
 	c.SplitSupported = splitSup != 0
@@ -1769,12 +1842,13 @@ func scanSQLiteClip(sc rowScanner) (Clip, error) {
 	var (
 		c                                     Clip
 		status                                string
+		autoSaved                             int
 		start, end, created, updated, expires int64
 	)
 	err := sc.Scan(
 		&c.ID, &c.ArcadeSlug, &c.CabID, &c.CabName, &c.UserSub, &c.Title,
 		&start, &end, &c.DurationSec, &c.SizeBytes, &c.BytesUploaded,
-		&status, &c.StatusDetail, &c.VideoBlobKey, &c.ErrorMessage, &created, &updated, &expires,
+		&status, &c.StatusDetail, &c.VideoBlobKey, &c.ErrorMessage, &autoSaved, &created, &updated, &expires,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Clip{}, ErrNotFound
@@ -1783,6 +1857,7 @@ func scanSQLiteClip(sc rowScanner) (Clip, error) {
 		return Clip{}, err
 	}
 	c.Status = ClipStatus(status)
+	c.AutoSaved = autoSaved != 0
 	c.StartTime = fromUnixNano(start)
 	c.EndTime = fromUnixNano(end)
 	c.CreatedAt = fromUnixNano(created)

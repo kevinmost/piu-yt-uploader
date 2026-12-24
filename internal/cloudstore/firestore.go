@@ -59,6 +59,8 @@ type fsArcadeProfileDoc struct {
 	UserSub                string            `firestore:"user_sub"`
 	DisplayName            string            `firestore:"display_name"`
 	GameTags               map[string]string `firestore:"game_tags,omitempty"`
+	AutoSaveSessions       bool              `firestore:"auto_save_sessions,omitempty"`
+	AutoSaveEnabledAt      time.Time         `firestore:"auto_save_enabled_at,omitempty"`
 	YouTubeRefreshTokenEnc string            `firestore:"youtube_refresh_token_enc"`
 	YouTubeAccessTokenEnc  string            `firestore:"youtube_access_token_enc"`
 	YouTubeTokenExpiry     time.Time         `firestore:"youtube_token_expiry"`
@@ -89,6 +91,7 @@ type fsClipDoc struct {
 	StatusDetail  string    `firestore:"status_detail"`
 	VideoBlobKey  string    `firestore:"video_blob_key"`
 	ErrorMessage  string    `firestore:"error_message"`
+	AutoSaved     bool      `firestore:"auto_saved,omitempty"`
 	CreatedAt     time.Time `firestore:"created_at"`
 	UpdatedAt     time.Time `firestore:"updated_at"`
 	ExpiresAt     time.Time `firestore:"expires_at"`
@@ -991,8 +994,12 @@ func (s *FirestoreStore) GetArcadeProfile(ctx context.Context, arcadeSlug, userS
 		UserSub:             userSub,
 		DisplayName:         doc.DisplayName,
 		GameTags:            doc.GameTags,
+		AutoSaveSessions:    doc.AutoSaveSessions,
 		YouTubeRefreshToken: refresh,
 		YouTubeAccessToken:  access,
+	}
+	if !doc.AutoSaveEnabledAt.IsZero() {
+		p.AutoSaveEnabledAt = doc.AutoSaveEnabledAt.UTC()
 	}
 	if !doc.YouTubeTokenExpiry.IsZero() {
 		p.YouTubeTokenExpiry = doc.YouTubeTokenExpiry.UTC()
@@ -1038,6 +1045,35 @@ func (s *FirestoreStore) SetArcadeProfileGameTag(ctx context.Context, arcadeSlug
 		"game_tags":   tags,
 		"created_at":  created.UTC(),
 		"updated_at":  now,
+	}, firestore.MergeAll)
+	return err
+}
+
+func (s *FirestoreStore) SetArcadeProfileAutoSave(ctx context.Context, arcadeSlug, userSub string, enabled bool, enabledAt time.Time) error {
+	arcadeSlug = strings.ToLower(strings.TrimSpace(arcadeSlug))
+	userSub = strings.TrimSpace(userSub)
+	if arcadeSlug == "" || userSub == "" {
+		return errors.New("arcade_slug and user_sub are required")
+	}
+	now := time.Now().UTC()
+	created := now
+	if existing, err := s.GetArcadeProfile(ctx, arcadeSlug, userSub); err == nil {
+		if !existing.CreatedAt.IsZero() {
+			created = existing.CreatedAt
+		}
+	} else if !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	if !enabledAt.IsZero() {
+		enabledAt = enabledAt.UTC()
+	}
+	_, err := s.client.Collection("arcades").Doc(arcadeSlug).Collection("profiles").Doc(userSub).Set(ctx, map[string]any{
+		"arcade_slug":          arcadeSlug,
+		"user_sub":             userSub,
+		"auto_save_sessions":   enabled,
+		"auto_save_enabled_at": enabledAt,
+		"created_at":           created.UTC(),
+		"updated_at":           now,
 	}, firestore.MergeAll)
 	return err
 }
@@ -1123,6 +1159,9 @@ func (s *FirestoreStore) ListArcadeProfiles(ctx context.Context, arcadeSlug stri
 		p.ArcadeSlug = arcadeSlug
 		if p.UserSub == "" {
 			p.UserSub = snap.Ref.ID
+		}
+		if !p.AutoSaveEnabledAt.IsZero() {
+			p.AutoSaveEnabledAt = p.AutoSaveEnabledAt.UTC()
 		}
 		if !p.CreatedAt.IsZero() {
 			p.CreatedAt = p.CreatedAt.UTC()
@@ -1428,7 +1467,7 @@ func (s *FirestoreStore) ListPendingClipsByCab(ctx context.Context, cabID string
 		limit = 5
 	}
 	key := cabID + ":" + string(ClipStatusQueued)
-	it := s.client.Collection("clips").Where("cab_status_key", "==", key).Limit(limit).Documents(ctx)
+	it := s.client.Collection("clips").Where("cab_status_key", "==", key).Documents(ctx)
 	defer it.Stop()
 
 	var out []Clip
@@ -1446,8 +1485,53 @@ func (s *FirestoreStore) ListPendingClipsByCab(ctx context.Context, cabID string
 		}
 		out = append(out, fromFSClip(doc))
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].AutoSaved != out[j].AutoSaved {
+			return !out[i].AutoSaved
+		}
+		return out[i].CreatedAt.Before(out[j].CreatedAt)
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
 	return out, nil
+}
+
+// --- Auto-save claims ---
+
+type fsAutoSaveClaimDoc struct {
+	ExpiresAt time.Time `firestore:"expires_at"`
+}
+
+func (s *FirestoreStore) RecordAutoSaveClaim(ctx context.Context, claimID string, expiresAt time.Time) (bool, error) {
+	claimID = strings.TrimSpace(claimID)
+	if claimID == "" {
+		return false, errors.New("claim id is required")
+	}
+	var exp time.Time
+	if !expiresAt.IsZero() {
+		exp = expiresAt.UTC()
+	}
+	_, err := s.client.Collection("auto_save_claims").Doc(claimID).Create(ctx, fsAutoSaveClaimDoc{ExpiresAt: exp})
+	if isAlreadyExistsErr(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *FirestoreStore) DeleteAutoSaveClaim(ctx context.Context, claimID string) error {
+	claimID = strings.TrimSpace(claimID)
+	if claimID == "" {
+		return nil
+	}
+	_, err := s.client.Collection("auto_save_claims").Doc(claimID).Delete(ctx)
+	if isNotFoundErr(err) {
+		return nil
+	}
+	return err
 }
 
 // --- Upload jobs ---
@@ -1635,6 +1719,7 @@ func toFSClip(c Clip) fsClipDoc {
 		StatusDetail:  c.StatusDetail,
 		VideoBlobKey:  c.VideoBlobKey,
 		ErrorMessage:  c.ErrorMessage,
+		AutoSaved:     c.AutoSaved,
 		CreatedAt:     c.CreatedAt.UTC(),
 		UpdatedAt:     c.UpdatedAt.UTC(),
 		ExpiresAt:     exp,
@@ -1662,6 +1747,7 @@ func fromFSClip(d fsClipDoc) Clip {
 		StatusDetail:  d.StatusDetail,
 		VideoBlobKey:  d.VideoBlobKey,
 		ErrorMessage:  d.ErrorMessage,
+		AutoSaved:     d.AutoSaved,
 		CreatedAt:     d.CreatedAt.UTC(),
 		UpdatedAt:     d.UpdatedAt.UTC(),
 		ExpiresAt:     exp,
