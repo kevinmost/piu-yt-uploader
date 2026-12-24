@@ -316,21 +316,12 @@ func TestPIUPhoenix2StageResultAndSongTracking(t *testing.T) {
 		t.Fatal("expected piu_phoenix_2 detector to be registered")
 	}
 
-	// Score parsing handles leading zeros & OCR digit lookalikes.
-	if got := parsePIUScore("0853216"); got != 853216 {
-		t.Fatalf("parsePIUScore(0853216) = %d, want 853216", got)
-	}
-	if got := parsePIUScore("O66S429"); got != 665429 {
-		t.Fatalf("parsePIUScore(O66S429) = %d, want 665429", got)
-	}
-	if got := parsePIUScore("0000000"); got != 0 {
-		t.Fatalf("parsePIUScore(0000000) = %d, want 0", got)
-	}
-
 	// Case 1: 2P Stage Result returns song title + both players' charts & scores.
 	frame := image.NewRGBA(image.Rect(0, 0, 1920, 1080))
-	fillSpec(frame, piuPhoenix2Regions.P1Chart, color.RGBA{200, 25, 25, 255}) // red = Single
-	fillSpec(frame, piuPhoenix2Regions.P2Chart, color.RGBA{25, 190, 45, 255}) // green = Double
+	paintChart(frame, piuPhoenix2Regions.P1Chart, color.RGBA{200, 25, 25, 255}, "21") // red = Single
+	paintChart(frame, piuPhoenix2Regions.P2Chart, color.RGBA{25, 190, 45, 255}, "21") // green = Double
+	paintDigits(frame, piuPhoenix2Regions.P1Score, [4]float64{0, 0, 1, 1}, "665429")
+	paintDigits(frame, piuPhoenix2Regions.P2Score, [4]float64{0, 0, 1, 1}, "853216")
 
 	res, err := det.Detect(context.Background(), frame, mockOCR{texts: map[string]string{
 		"p1_banner":     "[S] ADVANCED LV.5",
@@ -339,10 +330,6 @@ func TestPIUPhoenix2StageResultAndSongTracking(t *testing.T) {
 		"p2_tag":        "NAXY #7510",
 		"result_marker": "PERFECT",
 		"song_title":    "Gargoyle - FULL SONG -",
-		"p1_chart":      "SINGLE 21",
-		"p1_score":      "0665429",
-		"p2_chart":      "21", // test green badge color fallback -> D21
-		"p2_score":      "0853216",
 	}}, true)
 	if err != nil {
 		t.Fatalf("Detect 2P Stage Result: %v", err)
@@ -371,15 +358,11 @@ func TestPIUPhoenix2StageResultAndSongTracking(t *testing.T) {
 		"p2_tag":        "CHARURUN #2868",
 		"result_marker": "GREAT",
 		"song_title":    "Onslaught",
-		"p1_chart":      "SINGLE 21",
-		"p1_score":      "0912345",
-		"p2_chart":      "SINGLE 21",
-		"p2_score":      "0999999",
 	}}, false)
 	if err != nil {
 		t.Fatalf("Detect Rival Stage Result: %v", err)
 	}
-	if resRival.Song == nil || len(resRival.Song.Players) != 1 || resRival.Song.Players[0].RawTag != "OCTANE#5357" || resRival.Song.Players[0].Score != 912345 {
+	if resRival.Song == nil || len(resRival.Song.Players) != 1 || resRival.Song.Players[0].RawTag != "OCTANE#5357" || resRival.Song.Players[0].Score != 665429 {
 		t.Fatalf("expected only OCTANE#5357 (rival ignored), got %+v", resRival.Song)
 	}
 
@@ -505,38 +488,11 @@ func TestStageResultMarkerWhiteTextAndIndependentSides(t *testing.T) {
 	}
 }
 
-func TestPIUScoreDeltaChartLookalikesAndScoreVoting(t *testing.T) {
-	// Score parsing strips +delta suffixes and normalizes lookalikes.
-	if got := parsePIUScore("0960820\n+722,270"); got != 960820 {
-		t.Fatalf("parsePIUScore(multiline delta) = %d, want 960820", got)
-	}
-	if got := parsePIUScore("0960820 +722,270"); got != 960820 {
-		t.Fatalf("parsePIUScore(inline delta) = %d, want 960820", got)
-	}
-	if got := parsePIUScore("096082O"); got != 960820 {
-		t.Fatalf("parsePIUScore(O lookalike) = %d, want 960820", got)
-	}
-
-	// Chart parsing handles PIU square open-top '4' ('U'), spaced digits ("1 4"), and badge color fallback.
-	greenBadge := image.NewRGBA(image.Rect(0, 0, 80, 80))
-	fillRect(greenBadge, 10, 10, 70, 70, color.RGBA{55, 145, 55, 255})
-	redBadge := image.NewRGBA(image.Rect(0, 0, 80, 80))
-	fillRect(redBadge, 10, 10, 70, 70, color.RGBA{200, 30, 30, 255})
-
-	if got := parsePIUChart("1U", greenBadge); got != "D14" {
-		t.Fatalf("parsePIUChart(1U, green) = %q, want D14", got)
-	}
-	if got := parsePIUChart("1 4", greenBadge); got != "D14" {
-		t.Fatalf("parsePIUChart(1 4, green) = %q, want D14", got)
-	}
-	if got := parsePIUChart("14", redBadge); got != "S14" {
-		t.Fatalf("parsePIUChart(14, red) = %q, want S14", got)
-	}
-
-	// Majority-vote score settling: mid-roll-up 55123 -> settled 960820 x2 -> glitch 999111 => 960820.
+func TestPIUScoreKeepsLargestValue(t *testing.T) {
+	// The score ticks up, so the largest value wins even if a later read is lower.
 	tr := NewAnnotationTracker("")
 	t0 := time.Date(2026, 12, 23, 22, 0, 0, 0, time.UTC)
-	for i, sc := range []int{55123, 960820, 960820, 999111} {
+	for i, sc := range []int{551230, 960820, 874000, 0} {
 		tr.RecordFrame(t0.Add(time.Duration(i*3)*time.Second), DetectionResult{
 			Tags:          []string{"SASHA#4880"},
 			P1Tag:         "SASHA#4880",
@@ -553,38 +509,6 @@ func TestPIUScoreDeltaChartLookalikesAndScoreVoting(t *testing.T) {
 	}
 	if songs[0].Players[0].Score != 960820 || songs[0].Players[0].Chart != "D14" {
 		t.Fatalf("got score=%d chart=%q, want 960820 D14", songs[0].Players[0].Score, songs[0].Players[0].Chart)
-	}
-}
-
-type sequenceOCR struct {
-	calls *[]map[string]string
-}
-
-func (s sequenceOCR) RecognizeBatch(_ context.Context, _ map[string]image.Image) (map[string]string, error) {
-	next := (*s.calls)[0]
-	*s.calls = (*s.calls)[1:]
-	return next, nil
-}
-
-func TestPIUScoreRejectsDroppedDigitsAndRetries(t *testing.T) {
-	for raw, want := range map[string]int{"95400": 0, "095400": 0, "§85400": 0, "985400": 985400, "0985400": 985400, "1000000": 1000000} {
-		if got := parsePIUScore(raw); got != want {
-			t.Errorf("parsePIUScore(%q) = %d, want %d", raw, got, want)
-		}
-	}
-
-	det, _ := ForGame(GamePIUPhoenix2)
-	calls := []map[string]string{
-		{"p1_tag": "ANNA #5713", "result_marker": "PERFECT"},
-		{"p1_chart": "DOUBLE 18", "p1_score": "095400"},
-		{"p1_score": "985400"},
-	}
-	res, err := det.Detect(context.Background(), image.NewRGBA(image.Rect(0, 0, 1920, 1080)), sequenceOCR{&calls}, false)
-	if err != nil {
-		t.Fatalf("Detect: %v", err)
-	}
-	if res.Song == nil || len(res.Song.Players) != 1 || res.Song.Players[0].Score != 985400 {
-		t.Fatalf("expected retried score 985400, got %+v", res.Song)
 	}
 }
 

@@ -8,7 +8,6 @@ import (
 	"image/color"
 	"image/jpeg"
 	"math"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -43,9 +42,9 @@ var piuPhoenix2Regions = struct {
 	ResultMarker: RegionSpec{Key: "result_marker", Label: "Result Marker (MAX COMBO)", X: 0.415, Y: 0.648, W: 0.170, H: 0.068},
 	SongTitle:    RegionSpec{Key: "song_title", Label: "Song Title", X: 0.150, Y: 0.148, W: 0.700, H: 0.062},
 	P1Chart:      RegionSpec{Key: "p1_chart", Label: "P1 Chart", X: 0.298, Y: 0.250, W: 0.086, H: 0.130},
-	P1Score:      RegionSpec{Key: "p1_score", Label: "P1 Score", X: 0.080, Y: 0.378, W: 0.210, H: 0.058},
+	P1Score:      RegionSpec{Key: "p1_score", Label: "P1 Score", X: 0.080, Y: 0.378, W: 0.210, H: 0.068},
 	P2Chart:      RegionSpec{Key: "p2_chart", Label: "P2 Chart", X: 0.616, Y: 0.250, W: 0.086, H: 0.130},
-	P2Score:      RegionSpec{Key: "p2_score", Label: "P2 Score", X: 0.710, Y: 0.378, W: 0.210, H: 0.058},
+	P2Score:      RegionSpec{Key: "p2_score", Label: "P2 Score", X: 0.710, Y: 0.378, W: 0.210, H: 0.068},
 }
 
 const (
@@ -53,7 +52,16 @@ const (
 	p2TagCodeKey = "p2_tag_code"
 )
 
-var chartLevelRe = regexp.MustCompile(`([0-9OILlZUSGBqg]{1,2})`)
+// Areas of the chart badge, as fractions of the chart region: the level digits, and
+// patches of plain badge background whose color gives the chart type.
+var (
+	chartLevelArea    = [4]float64{0.18, 0.40, 0.82, 0.78}
+	chartColorPatches = [][4]float64{
+		{0.19, 0.46, 0.25, 0.73},
+		{0.75, 0.46, 0.81, 0.73},
+		{0.35, 0.79, 0.66, 0.86},
+	}
+)
 
 func (piuPhoenix2Detector) ID() string          { return GamePIUPhoenix2 }
 func (piuPhoenix2Detector) DisplayName() string { return "Pump It Up Phoenix 2" }
@@ -182,55 +190,31 @@ func (piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, ocr OC
 	// Test Detection reads the Stage Result regions on every frame so their positions
 	// can be checked; only real Stage Results produce song metadata.
 	if isStageResult || includeDebug {
-		stageCrops := make(map[string]image.Image, 5)
-		addStageCrop := func(spec RegionSpec, isChart bool) {
-			c := cropNormalized(frame, spec)
-			rawCrops[spec.Key] = c
-			ocrInput := c
-			if isChart {
-				ocrInput = isolateChartLevelCrop(c)
-			}
-			stageCrops[spec.Key] = preprocessWhiteTextForOCR(ocrInput)
-			stageDebugSpecs = append(stageDebugSpecs, spec)
-		}
-		addStageCrop(piuPhoenix2Regions.SongTitle, false)
-		if !p1Rival || includeDebug {
-			addStageCrop(piuPhoenix2Regions.P1Chart, true)
-			addStageCrop(piuPhoenix2Regions.P1Score, false)
-		}
-		if !p2Rival || includeDebug {
-			addStageCrop(piuPhoenix2Regions.P2Chart, true)
-			addStageCrop(piuPhoenix2Regions.P2Score, false)
-		}
-		stageTexts, err = ocr.RecognizeBatch(ctx, stageCrops)
+		// Only the title goes to OCR; charts and scores are read from pixels.
+		spec := piuPhoenix2Regions.SongTitle
+		rawCrops[spec.Key] = cropNormalized(frame, spec)
+		stageDebugSpecs = append(stageDebugSpecs, spec)
+		stageTexts, err = ocr.RecognizeBatch(ctx, map[string]image.Image{
+			spec.Key: preprocessWhiteTextForOCR(rawCrops[spec.Key]),
+		})
 		if err != nil {
 			return DetectionResult{}, err
 		}
-
-		// A rejected score is usually a dropped digit, so read it once more with a
-		// hard-thresholded image.
-		retryCrops := make(map[string]image.Image, 2)
-		queueRetry := func(isRival bool, tag string, chartSpec, scoreSpec RegionSpec) {
-			present := tag != "" || parsePIUChart(stageTexts[chartSpec.Key], rawCrops[chartSpec.Key]) != ""
-			if isStageResult && !isRival && present && parsePIUScore(stageTexts[scoreSpec.Key]) == 0 {
-				retryCrops[scoreSpec.Key] = thresholdWhiteTextForOCR(rawCrops[scoreSpec.Key])
-			}
+		if stageTexts == nil {
+			stageTexts = make(map[string]string, 5)
 		}
-		queueRetry(p1Rival, p1Tag, piuPhoenix2Regions.P1Chart, piuPhoenix2Regions.P1Score)
-		queueRetry(p2Rival, p2Tag, piuPhoenix2Regions.P2Chart, piuPhoenix2Regions.P2Score)
-		retryNotes := make(map[string]string, len(retryCrops))
-		if len(retryCrops) > 0 {
-			retryTexts, retryErr := ocr.RecognizeBatch(ctx, retryCrops)
-			if retryErr != nil {
-				return DetectionResult{}, retryErr
+		readSide := func(isRival bool, chartSpec, scoreSpec RegionSpec) {
+			if isRival && !includeDebug {
+				return
 			}
-			for key := range retryCrops {
-				retryNotes[key] = strings.TrimSpace(stageTexts[key]) + " → retry: " + strings.TrimSpace(retryTexts[key])
-				if parsePIUScore(retryTexts[key]) > 0 {
-					stageTexts[key] = retryTexts[key]
-				}
-			}
+			rawCrops[chartSpec.Key] = cropNormalized(frame, chartSpec)
+			rawCrops[scoreSpec.Key] = cropNormalized(frame, scoreSpec)
+			stageTexts[chartSpec.Key] = readPIUChart(rawCrops[chartSpec.Key])
+			stageTexts[scoreSpec.Key] = readPIUDigits(rawCrops[scoreSpec.Key])
+			stageDebugSpecs = append(stageDebugSpecs, chartSpec, scoreSpec)
 		}
+		readSide(p1Rival, piuPhoenix2Regions.P1Chart, piuPhoenix2Regions.P1Score)
+		readSide(p2Rival, piuPhoenix2Regions.P2Chart, piuPhoenix2Regions.P2Score)
 
 		title := cleanSongTitle(stageTexts[piuPhoenix2Regions.SongTitle.Key])
 		var songPlayers []DetectedSongPlayer
@@ -238,7 +222,7 @@ func (piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, ocr OC
 			if isRival {
 				return
 			}
-			chart := parsePIUChart(stageTexts[chartSpec.Key], rawCrops[chartSpec.Key])
+			chart := stageTexts[chartSpec.Key]
 			score := parsePIUScore(stageTexts[scoreSpec.Key])
 			if rawTag != "" || (chart != "" && score > 0) {
 				songPlayers = append(songPlayers, DetectedSongPlayer{
@@ -257,9 +241,6 @@ func (piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, ocr OC
 				Title:   title,
 				Players: songPlayers,
 			}
-		}
-		for key, note := range retryNotes {
-			stageTexts[key] = note
 		}
 	}
 
@@ -290,17 +271,14 @@ func (piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, ocr OC
 			appendRegion(spec, strings.TrimSpace(stageTexts[spec.Key]))
 			// Also outline the smaller part of the badge that is actually read for the level.
 			if spec.Key == piuPhoenix2Regions.P1Chart.Key || spec.Key == piuPhoenix2Regions.P2Chart.Key {
-				crop := rawCrops[spec.Key]
-				inner := chartLevelRect(crop)
-				cw, ch := float64(crop.Bounds().Dx()), float64(crop.Bounds().Dy())
 				appendRegion(RegionSpec{
 					Key:   spec.Key + "_level",
 					Label: spec.Label + " (level digits)",
-					X:     spec.X + spec.W*float64(inner.Min.X)/cw,
-					Y:     spec.Y + spec.H*float64(inner.Min.Y)/ch,
-					W:     spec.W * float64(inner.Dx()) / cw,
-					H:     spec.H * float64(inner.Dy()) / ch,
-				}, strings.TrimSpace(stageTexts[spec.Key]))
+					X:     spec.X + spec.W*chartLevelArea[0],
+					Y:     spec.Y + spec.H*chartLevelArea[1],
+					W:     spec.W * (chartLevelArea[2] - chartLevelArea[0]),
+					H:     spec.H * (chartLevelArea[3] - chartLevelArea[1]),
+				}, readPIUDigits(cropFraction(rawCrops[spec.Key], chartLevelArea)))
 			}
 		}
 	}
@@ -347,56 +325,12 @@ func cleanSongTitle(raw string) string {
 	return title
 }
 
-// normalizePIUDigits maps OCR lookalikes from PIU's square display font into ASCII digits
-// (including open-top '4' -> 'U', 'G' -> '6', and 'q'/'g' -> '9').
-func normalizePIUDigits(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		switch r {
-		case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
-			b.WriteRune(r)
-		case 'O', 'o':
-			b.WriteByte('0')
-		case 'I', 'i', 'l', 'L':
-			b.WriteByte('1')
-		case 'Z', 'z':
-			b.WriteByte('2')
-		case 'U', 'u':
-			b.WriteByte('4')
-		case 'S', 's':
-			b.WriteByte('5')
-		case 'G':
-			b.WriteByte('6')
-		case 'B', 'b':
-			b.WriteByte('8')
-		case 'q', 'g':
-			b.WriteByte('9')
-		}
-	}
-	return b.String()
-}
-
-func parsePIUScore(raw string) int {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return 0
-	}
-	// Strip anything after a newline or personal-best delta marker (+/-) so "+722,270" never leaks in.
-	if idx := strings.IndexAny(s, "\r\n+-"); idx >= 0 {
-		s = strings.TrimSpace(s[:idx])
-	}
-	digits := normalizePIUDigits(s)
-	if digits == "" {
-		return 0
-	}
-	if len(digits) > 7 {
-		digits = digits[:7]
-	}
+// parsePIUScore validates the digits read from a score box.
+func parsePIUScore(digits string) int {
 	val, err := strconv.Atoi(digits)
-	// Fewer than 6 significant digits almost always means OCR dropped one (985400
-	// read as 95400), so report no score rather than a wrong one.
-	if err != nil || val < 100_000 || val > 1_000_000 {
+	// Fewer than 6 significant digits means part of the score is missing or still
+	// animating, so report no score rather than a wrong one.
+	if err != nil || len(digits) > 7 || val < 100_000 || val > 1_000_000 {
 		return 0
 	}
 	return val
@@ -420,68 +354,22 @@ func encodeDebugFrame(frame image.Image) string {
 	return ""
 }
 
-// thresholdWhiteTextForOCR keeps only bright neutral pixels as black ink on white.
-func thresholdWhiteTextForOCR(src image.Image) image.Image {
-	b := src.Bounds()
-	sw, sh := b.Dx(), b.Dy()
-	if sw <= 0 || sh <= 0 {
-		return image.NewGray(image.Rect(0, 0, 1, 1))
-	}
-	gray := make([]uint8, sw*sh)
-	for y := 0; y < sh; y++ {
-		for x := 0; x < sw; x++ {
-			r, g, bl, _ := src.At(b.Min.X+x, b.Min.Y+y).RGBA()
-			if min(r, g, bl)>>8 < 160 {
-				gray[y*sw+x] = 255
-			}
-		}
-	}
-	return bilinearUpscaleWithBorder(gray, sw, sh, 3, 28)
+func cropFraction(src image.Image, area [4]float64) image.Image {
+	return cropNormalized(src, RegionSpec{X: area[0], Y: area[1], W: area[2] - area[0], H: area[3] - area[1]})
 }
 
-// parsePIUChart parses a PIU Phoenix 2 chart badge OCR string (e.g. "SINGLE 21", "DOUBLE 18", "1U", "1 4")
-// into compact form ("S21", "D18", "CO-OP"). If the mode word is missed, it falls back to the badge hue
-// (red = S, green = D, yellow/amber = CO-OP).
-func parsePIUChart(raw string, badgeCrop image.Image) string {
-	upper := strings.ToUpper(strings.TrimSpace(raw))
-	mode := ""
-	switch {
-	case strings.Contains(upper, "CO-OP") || strings.Contains(upper, "COOP") || strings.Contains(upper, "CO OP"):
-		mode = "CO-OP"
-	case strings.Contains(upper, "DOUBLE") || strings.Contains(upper, "DBL"):
-		mode = "D"
-	case strings.Contains(upper, "SINGLE") || strings.Contains(upper, "SGL"):
-		mode = "S"
+// readPIUChart returns the chart badge as "S21", "D18" or "CO-OP", or "" if unreadable.
+// The mode comes from the badge color (red = S, green = D, yellow = CO-OP).
+func readPIUChart(badgeCrop image.Image) string {
+	mode := detectChartBadgeColorMode(badgeCrop)
+	if mode == "" || mode == "CO-OP" {
+		return mode
 	}
-
-	level := 0
-	// Strip mode words and whitespace so spaced digits like "1 4" parse cleanly as "14".
-	levelSrc := upper
-	for _, word := range []string{"SINGLE", "DOUBLE", "CO-OP", "COOP", "CO OP", "DBL", "SGL"} {
-		levelSrc = strings.ReplaceAll(levelSrc, word, " ")
+	level, err := strconv.Atoi(readPIUDigits(cropFraction(badgeCrop, chartLevelArea)))
+	if err != nil || level < 1 || level > 28 {
+		return ""
 	}
-	levelSrc = strings.Join(strings.Fields(levelSrc), "")
-	for _, m := range chartLevelRe.FindAllString(levelSrc, -1) {
-		norm := normalizePIUDigits(m)
-		if len(norm) == 0 || len(norm) != len(m) {
-			continue
-		}
-		if v, err := strconv.Atoi(norm); err == nil && v >= 1 && v <= 28 {
-			level = v
-			break
-		}
-	}
-
-	if mode == "" && badgeCrop != nil {
-		mode = detectChartBadgeColorMode(badgeCrop)
-	}
-	if mode == "CO-OP" {
-		return "CO-OP"
-	}
-	if mode != "" && level > 0 {
-		return mode + strconv.Itoa(level)
-	}
-	return ""
+	return mode + strconv.Itoa(level)
 }
 
 func classifyBadgePixel(r8, g8, b8 int) (isRed, isGreen, isYellow bool) {
@@ -497,96 +385,27 @@ func classifyBadgePixel(r8, g8, b8 int) (isRed, isGreen, isYellow bool) {
 	return false, false, false
 }
 
-// isolateChartLevelCrop locates the colored badge circle (red/green/yellow) and crops
-// strictly the bold inner level digits, avoiding the metallic rim and curved mode text.
-func isolateChartLevelCrop(badgeCrop image.Image) image.Image {
-	if badgeCrop == nil {
-		return nil
-	}
-	b := badgeCrop.Bounds()
-	r := chartLevelRect(badgeCrop)
-	if r.Dx() == b.Dx() && r.Dy() == b.Dy() {
-		return badgeCrop
-	}
-	out := image.NewRGBA(image.Rect(0, 0, r.Dx(), r.Dy()))
-	for y := r.Min.Y; y < r.Max.Y; y++ {
-		for x := r.Min.X; x < r.Max.X; x++ {
-			out.Set(x-r.Min.X, y-r.Min.Y, badgeCrop.At(b.Min.X+x, b.Min.Y+y))
-		}
-	}
-	return out
-}
-
-// chartLevelRect returns the level-digit area relative to the badge crop's origin,
-// or the whole crop when no colored badge is found.
-func chartLevelRect(badgeCrop image.Image) image.Rectangle {
-	b := badgeCrop.Bounds()
-	w := b.Dx()
-	h := b.Dy()
-	whole := image.Rect(0, 0, w, h)
-	if w < 16 || h < 16 {
-		return whole
-	}
-	bx0, by0 := w, h
-	bx1, by1 := -1, -1
-	count := 0
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			r, g, bl, _ := badgeCrop.At(b.Min.X+x, b.Min.Y+y).RGBA()
-			isR, isG, isY := classifyBadgePixel(int(r>>8), int(g>>8), int(bl>>8))
-			if isR || isG || isY {
-				count++
-				if x < bx0 {
-					bx0 = x
-				}
-				if x > bx1 {
-					bx1 = x
-				}
-				if y < by0 {
-					by0 = y
-				}
-				if y > by1 {
-					by1 = y
-				}
-			}
-		}
-	}
-	if count < 12 || bx1 <= bx0 || by1 <= by0 {
-		return whole
-	}
-	bw := float64(bx1 - bx0 + 1)
-	bh := float64(by1 - by0 + 1)
-	cx0 := max(0, bx0+int(bw*0.14))
-	cx1 := min(w, bx0+int(bw*0.88))
-	cy0 := max(0, by0+int(bh*0.30))
-	cy1 := min(h, by0+int(bh*0.82))
-	if cx1-cx0 < 12 || cy1-cy0 < 12 {
-		return whole
-	}
-	return image.Rect(cx0, cy0, cx1, cy1)
-}
-
 func detectChartBadgeColorMode(img image.Image) string {
-	b := img.Bounds()
-	if b.Dx() <= 0 || b.Dy() <= 0 {
-		return ""
-	}
-	var red, green, yellow int
-	for y := b.Min.Y; y < b.Max.Y; y++ {
-		for x := b.Min.X; x < b.Max.X; x++ {
-			r, g, bl, _ := img.At(x, y).RGBA()
-			isR, isG, isY := classifyBadgePixel(int(r>>8), int(g>>8), int(bl>>8))
-			if isR {
-				red++
-			} else if isG {
-				green++
-			} else if isY {
-				yellow++
+	var red, green, yellow, total int
+	for _, patch := range chartColorPatches {
+		p := cropFraction(img, patch)
+		b := p.Bounds()
+		total += b.Dx() * b.Dy()
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			for x := b.Min.X; x < b.Max.X; x++ {
+				r, g, bl, _ := p.At(x, y).RGBA()
+				isR, isG, isY := classifyBadgePixel(int(r>>8), int(g>>8), int(bl>>8))
+				if isR {
+					red++
+				} else if isG {
+					green++
+				} else if isY {
+					yellow++
+				}
 			}
 		}
 	}
-	total := b.Dx() * b.Dy()
-	minPixels := max(8, total/12)
+	minPixels := max(8, total/3)
 	if red >= green && red >= yellow && red >= minPixels {
 		return "S"
 	}

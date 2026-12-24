@@ -40,7 +40,6 @@ type AnnotationTracker struct {
 	songs         []cloudstore.DVRSongAnnotation
 	lastPreSongAt    time.Time
 	inStageResult    bool
-	activeScoreVotes map[int]map[int]int
 }
 
 // NewAnnotationTracker creates a tracker optionally backed by path.
@@ -267,10 +266,7 @@ func (t *AnnotationTracker) recordSongLocked(now time.Time, song *DetectedSongRe
 				last.Title = title
 				changed = true
 			}
-			if t.activeScoreVotes == nil {
-				t.activeScoreVotes = seedScoreVotes(last.Players)
-			}
-			if mergeSongPlayers(last, players, t.activeScoreVotes) {
+			if mergeSongPlayers(last, players) {
 				changed = true
 			}
 			return changed
@@ -290,7 +286,6 @@ func (t *AnnotationTracker) recordSongLocked(now time.Time, song *DetectedSongRe
 			start = now
 		}
 	}
-	t.activeScoreVotes = seedScoreVotes(players)
 	t.songs = append(t.songs, cloudstore.DVRSongAnnotation{
 		StartTime: start,
 		EndTime:   now,
@@ -303,41 +298,9 @@ func (t *AnnotationTracker) recordSongLocked(now time.Time, song *DetectedSongRe
 	return true
 }
 
-func seedScoreVotes(players []cloudstore.DVRSongPlayer) map[int]map[int]int {
-	votes := make(map[int]map[int]int, len(players))
-	for _, p := range players {
-		if p.Score <= 0 {
-			continue
-		}
-		if votes[p.Side] == nil {
-			votes[p.Side] = make(map[int]int)
-		}
-		votes[p.Side][p.Score] = 1
-	}
-	return votes
-}
-
-func pickVotedScore(sideVotes map[int]int) int {
-	bestScore := 0
-	bestCount := 0
-	for score, count := range sideVotes {
-		if count > bestCount || (count == bestCount && score > bestScore) {
-			bestScore = score
-			bestCount = count
-		}
-	}
-	return bestScore
-}
-
-func mergeSongPlayers(dst *cloudstore.DVRSongAnnotation, incoming []cloudstore.DVRSongPlayer, votes map[int]map[int]int) bool {
+func mergeSongPlayers(dst *cloudstore.DVRSongAnnotation, incoming []cloudstore.DVRSongPlayer) bool {
 	changed := false
 	for _, in := range incoming {
-		if in.Score > 0 {
-			if votes[in.Side] == nil {
-				votes[in.Side] = make(map[int]int)
-			}
-			votes[in.Side][in.Score]++
-		}
 		idx := -1
 		for i := range dst.Players {
 			if dst.Players[i].Side == in.Side {
@@ -346,9 +309,6 @@ func mergeSongPlayers(dst *cloudstore.DVRSongAnnotation, incoming []cloudstore.D
 			}
 		}
 		if idx < 0 {
-			if in.Score > 0 && votes[in.Side] != nil {
-				in.Score = pickVotedScore(votes[in.Side])
-			}
 			dst.Players = append(dst.Players, in)
 			changed = true
 			continue
@@ -358,15 +318,15 @@ func mergeSongPlayers(dst *cloudstore.DVRSongAnnotation, incoming []cloudstore.D
 			cur.RawTag = in.RawTag
 			changed = true
 		}
-		if cur.Chart == "" && in.Chart != "" {
+		// The result screen animates in, so later frames are more complete.
+		if in.Chart != "" && cur.Chart != in.Chart {
 			cur.Chart = in.Chart
 			changed = true
 		}
-		if len(votes[in.Side]) > 0 {
-			if best := pickVotedScore(votes[in.Side]); best != cur.Score {
-				cur.Score = best
-				changed = true
-			}
+		// The score ticks up to its final value.
+		if in.Score > cur.Score {
+			cur.Score = in.Score
+			changed = true
 		}
 	}
 	if changed {
