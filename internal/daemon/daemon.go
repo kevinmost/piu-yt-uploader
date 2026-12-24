@@ -437,10 +437,13 @@ func (d *Daemon) splitActiveChunk(ctx context.Context) (string, error) {
 	closedPath, err := d.obs.SplitRecordFile(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
-			d.mu.Lock()
-			d.splitSupported = false
-			d.recordingError = splitUnsupportedErrMsg
-			d.mu.Unlock()
+			obsSt := d.obs.Status()
+			if obsSt.Connected && obsSt.RecordingActive {
+				d.mu.Lock()
+				d.splitSupported = false
+				d.recordingError = splitUnsupportedErrMsg
+				d.mu.Unlock()
+			}
 		}
 		return "", err
 	}
@@ -875,6 +878,13 @@ func (d *Daemon) PollOnce(ctx context.Context) (time.Duration, error) {
 		}
 		if obsSt.ConfigWarning != "" {
 			recordingError = obsSt.ConfigWarning
+		}
+	}
+	if obsSt.Connected && !obsSt.RecordingActive && obsSt.Error != "" {
+		if recordingError == "" {
+			recordingError = obsSt.Error
+		} else if !strings.Contains(recordingError, obsSt.Error) {
+			recordingError = obsSt.Error + "; " + recordingError
 		}
 	}
 

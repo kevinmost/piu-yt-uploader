@@ -493,3 +493,634 @@ func TestOBSClientSplitRecordFile(t *testing.T) {
 		t.Fatalf("OnRecordChunkClosed = %q, want %q", gotClosed, chunk1)
 	}
 }
+
+func TestOBSClientAutoRestartsAfterRecordingStops(t *testing.T) {
+	const (
+		chunk1 = "/recordings/part1.mkv"
+		chunk2 = "/recordings/part2.mkv"
+	)
+
+	upgrader := websocket.Upgrader{}
+	var (
+		mu          sync.Mutex
+		active      = true
+		outputPath  = chunk1
+		startCalls  = 0
+		stoppedSent = false
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		_ = conn.WriteJSON(map[string]any{
+			"op": opHello,
+			"d":  map[string]any{"obsWebSocketVersion": "5.5.0", "rpcVersion": 1},
+		})
+		var env wsEnvelope
+		if err := conn.ReadJSON(&env); err != nil || env.Op != opIdentify {
+			return
+		}
+		_ = conn.WriteJSON(map[string]any{
+			"op": opIdentified,
+			"d":  map[string]any{"negotiatedRpcVersion": 1},
+		})
+
+		for {
+			var msg wsEnvelope
+			if err := conn.ReadJSON(&msg); err != nil {
+				return
+			}
+			if msg.Op != opRequest {
+				continue
+			}
+			var req requestData
+			_ = json.Unmarshal(msg.D, &req)
+
+			switch req.RequestType {
+			case "GetRecordStatus":
+				mu.Lock()
+				a, p := active, outputPath
+				mu.Unlock()
+				_ = conn.WriteJSON(map[string]any{
+					"op": opRequestResponse,
+					"d": map[string]any{
+						"requestType":   req.RequestType,
+						"requestId":     req.RequestID,
+						"requestStatus": map[string]any{"result": true, "code": 100},
+						"responseData":  map[string]any{"outputActive": a, "outputPaused": false, "outputPath": p},
+					},
+				})
+			case "GetRecordDirectory":
+				_ = conn.WriteJSON(map[string]any{
+					"op": opRequestResponse,
+					"d": map[string]any{
+						"requestType":   req.RequestType,
+						"requestId":     req.RequestID,
+						"requestStatus": map[string]any{"result": true, "code": 100},
+						"responseData":  map[string]any{"recordDirectory": "/recordings"},
+					},
+				})
+				mu.Lock()
+				shouldSendStop := !stoppedSent
+				if shouldSendStop {
+					stoppedSent = true
+					active = false
+					outputPath = ""
+				}
+				mu.Unlock()
+				if shouldSendStop {
+					_ = conn.WriteJSON(map[string]any{
+						"op": opEvent,
+						"d": map[string]any{
+							"eventType": "RecordStateChanged",
+							"eventData": map[string]any{
+								"outputActive": false,
+								"outputState":  "OBS_WEBSOCKET_OUTPUT_STOPPED",
+								"outputPath":   chunk1,
+							},
+						},
+					})
+				}
+			case "StartRecord":
+				mu.Lock()
+				startCalls++
+				active = true
+				outputPath = chunk2
+				mu.Unlock()
+				_ = conn.WriteJSON(map[string]any{
+					"op": opRequestResponse,
+					"d": map[string]any{
+						"requestType":   req.RequestType,
+						"requestId":     req.RequestID,
+						"requestStatus": map[string]any{"result": true, "code": 100},
+					},
+				})
+				_ = conn.WriteJSON(map[string]any{
+					"op": opEvent,
+					"d": map[string]any{
+						"eventType": "RecordStateChanged",
+						"eventData": map[string]any{
+							"outputActive": true,
+							"outputState":  "OBS_WEBSOCKET_OUTPUT_STARTED",
+							"outputPath":   chunk2,
+						},
+					},
+				})
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var (
+		closedMu sync.Mutex
+		closed   []string
+	)
+	client := NewClient(wsURL, "", nil)
+	client.SetAutoStartRecording(true)
+	client.recordRestartDelay = 20 * time.Millisecond
+	client.recordRetryBase = 30 * time.Millisecond
+	client.recordCheckInterval = 1 * time.Second
+	client.OnRecordChunkClosed(func(path string) {
+		closedMu.Lock()
+		closed = append(closed, path)
+		closedMu.Unlock()
+	})
+	go client.Run(ctx)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		st := client.Status()
+		mu.Lock()
+		calls := startCalls
+		mu.Unlock()
+		closedMu.Lock()
+		closedCount := len(closed)
+		closedMu.Unlock()
+		if calls == 1 && closedCount == 1 && st.RecordingActive && st.CurrentRecordPath == chunk2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	st := client.Status()
+	mu.Lock()
+	calls := startCalls
+	mu.Unlock()
+	closedMu.Lock()
+	defer closedMu.Unlock()
+	if calls != 1 || !st.RecordingActive || st.CurrentRecordPath != chunk2 {
+		t.Fatalf("expected auto-restart to recover recording: startCalls=%d status=%+v", calls, st)
+	}
+	if len(closed) != 1 || closed[0] != chunk1 {
+		t.Fatalf("OnRecordChunkClosed = %v, want [%q]", closed, chunk1)
+	}
+}
+
+func TestOBSClientRetriesAutoStartAfterTransientFailure(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	var (
+		mu         sync.Mutex
+		active     = false
+		outputPath = ""
+		startCalls = 0
+		sawErr     = false
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		_ = conn.WriteJSON(map[string]any{
+			"op": opHello,
+			"d":  map[string]any{"obsWebSocketVersion": "5.5.0", "rpcVersion": 1},
+		})
+		var env wsEnvelope
+		if err := conn.ReadJSON(&env); err != nil || env.Op != opIdentify {
+			return
+		}
+		_ = conn.WriteJSON(map[string]any{
+			"op": opIdentified,
+			"d":  map[string]any{"negotiatedRpcVersion": 1},
+		})
+
+		for {
+			var msg wsEnvelope
+			if err := conn.ReadJSON(&msg); err != nil {
+				return
+			}
+			if msg.Op != opRequest {
+				continue
+			}
+			var req requestData
+			_ = json.Unmarshal(msg.D, &req)
+
+			switch req.RequestType {
+			case "GetRecordStatus":
+				mu.Lock()
+				a, p := active, outputPath
+				mu.Unlock()
+				_ = conn.WriteJSON(map[string]any{
+					"op": opRequestResponse,
+					"d": map[string]any{
+						"requestType":   req.RequestType,
+						"requestId":     req.RequestID,
+						"requestStatus": map[string]any{"result": true, "code": 100},
+						"responseData":  map[string]any{"outputActive": a, "outputPaused": false, "outputPath": p},
+					},
+				})
+			case "GetRecordDirectory":
+				_ = conn.WriteJSON(map[string]any{
+					"op": opRequestResponse,
+					"d": map[string]any{
+						"requestType":   req.RequestType,
+						"requestId":     req.RequestID,
+						"requestStatus": map[string]any{"result": true, "code": 100},
+						"responseData":  map[string]any{"recordDirectory": "/recordings"},
+					},
+				})
+			case "StartRecord":
+				mu.Lock()
+				startCalls++
+				n := startCalls
+				if n >= 2 {
+					active = true
+					outputPath = "/recordings/recovered.mkv"
+				}
+				mu.Unlock()
+				if n == 1 {
+					_ = conn.WriteJSON(map[string]any{
+						"op": opRequestResponse,
+						"d": map[string]any{
+							"requestType":   req.RequestType,
+							"requestId":     req.RequestID,
+							"requestStatus": map[string]any{"result": false, "code": 500, "comment": "encoder warming up"},
+						},
+					})
+					continue
+				}
+				_ = conn.WriteJSON(map[string]any{
+					"op": opRequestResponse,
+					"d": map[string]any{
+						"requestType":   req.RequestType,
+						"requestId":     req.RequestID,
+						"requestStatus": map[string]any{"result": true, "code": 100},
+					},
+				})
+				_ = conn.WriteJSON(map[string]any{
+					"op": opEvent,
+					"d": map[string]any{
+						"eventType": "RecordStateChanged",
+						"eventData": map[string]any{
+							"outputActive": true,
+							"outputState":  "OBS_WEBSOCKET_OUTPUT_STARTED",
+							"outputPath":   "/recordings/recovered.mkv",
+						},
+					},
+				})
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	client := NewClient(wsURL, "", nil)
+	client.SetAutoStartRecording(true)
+	client.recordRestartDelay = 20 * time.Millisecond
+	client.recordRetryBase = 40 * time.Millisecond
+	client.recordCheckInterval = 1 * time.Second
+	client.OnStatusChange(func(st Status) {
+		if strings.Contains(st.Error, "encoder warming up") {
+			mu.Lock()
+			sawErr = true
+			mu.Unlock()
+		}
+	})
+	go client.Run(ctx)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		st := client.Status()
+		mu.Lock()
+		calls := startCalls
+		mu.Unlock()
+		if calls >= 2 && st.RecordingActive && st.Error == "" && st.CurrentRecordPath == "/recordings/recovered.mkv" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	st := client.Status()
+	mu.Lock()
+	calls := startCalls
+	hadErr := sawErr
+	mu.Unlock()
+	if !hadErr {
+		t.Fatalf("expected transient StartRecord error to be surfaced before retry")
+	}
+	if calls < 2 || !st.RecordingActive || st.Error != "" || st.CurrentRecordPath != "/recordings/recovered.mkv" {
+		t.Fatalf("expected retry to recover and clear error: calls=%d status=%+v", calls, st)
+	}
+}
+
+func TestOBSClientAutoResumesPausedRecording(t *testing.T) {
+	const activeChunk = "/recordings/active.mkv"
+
+	upgrader := websocket.Upgrader{}
+	var (
+		mu          sync.Mutex
+		paused      = false
+		resumeCalls = 0
+		pausedSent  = false
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		_ = conn.WriteJSON(map[string]any{
+			"op": opHello,
+			"d":  map[string]any{"obsWebSocketVersion": "5.5.0", "rpcVersion": 1},
+		})
+		var env wsEnvelope
+		if err := conn.ReadJSON(&env); err != nil || env.Op != opIdentify {
+			return
+		}
+		_ = conn.WriteJSON(map[string]any{
+			"op": opIdentified,
+			"d":  map[string]any{"negotiatedRpcVersion": 1},
+		})
+
+		for {
+			var msg wsEnvelope
+			if err := conn.ReadJSON(&msg); err != nil {
+				return
+			}
+			if msg.Op != opRequest {
+				continue
+			}
+			var req requestData
+			_ = json.Unmarshal(msg.D, &req)
+
+			switch req.RequestType {
+			case "GetRecordStatus":
+				mu.Lock()
+				p := paused
+				mu.Unlock()
+				_ = conn.WriteJSON(map[string]any{
+					"op": opRequestResponse,
+					"d": map[string]any{
+						"requestType":   req.RequestType,
+						"requestId":     req.RequestID,
+						"requestStatus": map[string]any{"result": true, "code": 100},
+						"responseData":  map[string]any{"outputActive": true, "outputPaused": p, "outputPath": activeChunk},
+					},
+				})
+			case "GetRecordDirectory":
+				_ = conn.WriteJSON(map[string]any{
+					"op": opRequestResponse,
+					"d": map[string]any{
+						"requestType":   req.RequestType,
+						"requestId":     req.RequestID,
+						"requestStatus": map[string]any{"result": true, "code": 100},
+						"responseData":  map[string]any{"recordDirectory": "/recordings"},
+					},
+				})
+				mu.Lock()
+				shouldPause := !pausedSent
+				if shouldPause {
+					pausedSent = true
+					paused = true
+				}
+				mu.Unlock()
+				if shouldPause {
+					_ = conn.WriteJSON(map[string]any{
+						"op": opEvent,
+						"d": map[string]any{
+							"eventType": "RecordStateChanged",
+							"eventData": map[string]any{
+								"outputActive": true,
+								"outputState":  "OBS_WEBSOCKET_OUTPUT_PAUSED",
+								"outputPath":   activeChunk,
+							},
+						},
+					})
+				}
+			case "ResumeRecord":
+				mu.Lock()
+				resumeCalls++
+				paused = false
+				mu.Unlock()
+				_ = conn.WriteJSON(map[string]any{
+					"op": opRequestResponse,
+					"d": map[string]any{
+						"requestType":   req.RequestType,
+						"requestId":     req.RequestID,
+						"requestStatus": map[string]any{"result": true, "code": 100},
+					},
+				})
+				_ = conn.WriteJSON(map[string]any{
+					"op": opEvent,
+					"d": map[string]any{
+						"eventType": "RecordStateChanged",
+						"eventData": map[string]any{
+							"outputActive": true,
+							"outputState":  "OBS_WEBSOCKET_OUTPUT_RESUMED",
+							"outputPath":   activeChunk,
+						},
+					},
+				})
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var (
+		closedMu sync.Mutex
+		closed   []string
+	)
+	client := NewClient(wsURL, "", nil)
+	client.SetAutoStartRecording(true)
+	client.recordRestartDelay = 20 * time.Millisecond
+	client.recordRetryBase = 30 * time.Millisecond
+	client.recordCheckInterval = 1 * time.Second
+	client.OnRecordChunkClosed(func(path string) {
+		closedMu.Lock()
+		closed = append(closed, path)
+		closedMu.Unlock()
+	})
+	go client.Run(ctx)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		st := client.Status()
+		mu.Lock()
+		calls := resumeCalls
+		mu.Unlock()
+		if calls == 1 && st.RecordingActive && st.CurrentRecordPath == activeChunk {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	st := client.Status()
+	mu.Lock()
+	calls := resumeCalls
+	mu.Unlock()
+	closedMu.Lock()
+	defer closedMu.Unlock()
+	if calls != 1 || !st.RecordingActive || st.CurrentRecordPath != activeChunk {
+		t.Fatalf("expected auto-resume to restore recording: resumeCalls=%d status=%+v", calls, st)
+	}
+	if len(closed) != 0 {
+		t.Fatalf("expected paused recording not to close active chunk, got %v", closed)
+	}
+}
+
+func TestOBSClientPeriodicCheckStartsRecordingIfMissedEvent(t *testing.T) {
+	const (
+		chunk1 = "/recordings/chunk1.mkv"
+		chunk2 = "/recordings/chunk2.mkv"
+	)
+
+	upgrader := websocket.Upgrader{}
+	var (
+		mu         sync.Mutex
+		statusReqs = 0
+		active     = true
+		outputPath = chunk1
+		startCalls = 0
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		_ = conn.WriteJSON(map[string]any{
+			"op": opHello,
+			"d":  map[string]any{"obsWebSocketVersion": "5.5.0", "rpcVersion": 1},
+		})
+		var env wsEnvelope
+		if err := conn.ReadJSON(&env); err != nil || env.Op != opIdentify {
+			return
+		}
+		_ = conn.WriteJSON(map[string]any{
+			"op": opIdentified,
+			"d":  map[string]any{"negotiatedRpcVersion": 1},
+		})
+
+		for {
+			var msg wsEnvelope
+			if err := conn.ReadJSON(&msg); err != nil {
+				return
+			}
+			if msg.Op != opRequest {
+				continue
+			}
+			var req requestData
+			_ = json.Unmarshal(msg.D, &req)
+
+			switch req.RequestType {
+			case "GetRecordStatus":
+				mu.Lock()
+				statusReqs++
+				// Simulate recording silently stopping after initial status check without sending RecordStateChanged.
+				if statusReqs == 2 && startCalls == 0 {
+					active = false
+					outputPath = ""
+				}
+				a, p := active, outputPath
+				mu.Unlock()
+				_ = conn.WriteJSON(map[string]any{
+					"op": opRequestResponse,
+					"d": map[string]any{
+						"requestType":   req.RequestType,
+						"requestId":     req.RequestID,
+						"requestStatus": map[string]any{"result": true, "code": 100},
+						"responseData":  map[string]any{"outputActive": a, "outputPaused": false, "outputPath": p},
+					},
+				})
+			case "GetRecordDirectory":
+				_ = conn.WriteJSON(map[string]any{
+					"op": opRequestResponse,
+					"d": map[string]any{
+						"requestType":   req.RequestType,
+						"requestId":     req.RequestID,
+						"requestStatus": map[string]any{"result": true, "code": 100},
+						"responseData":  map[string]any{"recordDirectory": "/recordings"},
+					},
+				})
+			case "StartRecord":
+				mu.Lock()
+				startCalls++
+				active = true
+				outputPath = chunk2
+				mu.Unlock()
+				_ = conn.WriteJSON(map[string]any{
+					"op": opRequestResponse,
+					"d": map[string]any{
+						"requestType":   req.RequestType,
+						"requestId":     req.RequestID,
+						"requestStatus": map[string]any{"result": true, "code": 100},
+					},
+				})
+				_ = conn.WriteJSON(map[string]any{
+					"op": opEvent,
+					"d": map[string]any{
+						"eventType": "RecordStateChanged",
+						"eventData": map[string]any{
+							"outputActive": true,
+							"outputState":  "OBS_WEBSOCKET_OUTPUT_STARTED",
+							"outputPath":   chunk2,
+						},
+					},
+				})
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var (
+		closedMu sync.Mutex
+		closed   []string
+	)
+	client := NewClient(wsURL, "", nil)
+	client.SetAutoStartRecording(true)
+	client.recordCheckInterval = 30 * time.Millisecond
+	client.recordRestartDelay = 10 * time.Millisecond
+	client.recordRetryBase = 30 * time.Millisecond
+	client.OnRecordChunkClosed(func(path string) {
+		closedMu.Lock()
+		closed = append(closed, path)
+		closedMu.Unlock()
+	})
+	go client.Run(ctx)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		st := client.Status()
+		mu.Lock()
+		calls := startCalls
+		mu.Unlock()
+		if calls == 1 && st.RecordingActive && st.CurrentRecordPath == chunk2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	st := client.Status()
+	mu.Lock()
+	calls := startCalls
+	mu.Unlock()
+	closedMu.Lock()
+	defer closedMu.Unlock()
+	if calls != 1 || !st.RecordingActive || st.CurrentRecordPath != chunk2 {
+		t.Fatalf("expected periodic check to restart silently stopped recording: startCalls=%d status=%+v", calls, st)
+	}
+	if len(closed) != 1 || closed[0] != chunk1 {
+		t.Fatalf("expected periodic check to close previous chunk %q, got %v", chunk1, closed)
+	}
+}

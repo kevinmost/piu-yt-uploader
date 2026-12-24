@@ -72,7 +72,8 @@ func cloneStatus(s Status) Status {
 
 // Client maintains a persistent OBS WebSocket v5 connection.
 // It auto-detects OBS's recording directory, tracks active recording files across
-// SplitRecordFile / RecordFileChanged rollovers, optionally auto-starts recording on connect,
+// SplitRecordFile / RecordFileChanged rollovers, optionally keeps recording active
+// (auto-starting on connect, auto-restarting after stop, and auto-resuming from pause),
 // checks active profile DVR settings for drift, and notifies listeners when a recording chunk closes.
 type Client struct {
 	url      string
@@ -81,18 +82,22 @@ type Client struct {
 
 	saveMu sync.Mutex
 
-	mu                 sync.RWMutex
-	conn               *websocket.Conn
-	writeMu            sync.Mutex
-	status             Status
-	autoStartRecording bool
-	targetChunkMinutes int
-	pendingReqs        map[string]chan requestResponseData
-	splitWaiter        chan string
-	onStatus           func(Status)
-	onRecordDir        func(string)
-	onChunkClosed      func(string)
-	reqSeq             atomic.Uint64
+	mu                  sync.RWMutex
+	conn                *websocket.Conn
+	writeMu             sync.Mutex
+	status              Status
+	autoStartRecording  bool
+	targetChunkMinutes  int
+	recordCheckInterval time.Duration
+	recordRestartDelay  time.Duration
+	recordRetryBase     time.Duration
+	recordWake          chan struct{}
+	pendingReqs         map[string]chan requestResponseData
+	splitWaiter         chan string
+	onStatus            func(Status)
+	onRecordDir         func(string)
+	onChunkClosed       func(string)
+	reqSeq              atomic.Uint64
 }
 
 // NewClient constructs an OBS WebSocket v5 client. Call Run(ctx) in a goroutine to connect.
@@ -105,15 +110,63 @@ func NewClient(wsURL, password string, logger *slog.Logger) *Client {
 		password:           password,
 		logger:             logger,
 		targetChunkMinutes: 5,
+		recordWake:         make(chan struct{}, 1),
 		pendingReqs:        make(map[string]chan requestResponseData),
 	}
 }
 
-// SetAutoStartRecording configures whether the client starts recording on connect if idle.
+// SetAutoStartRecording configures whether the client keeps recording active
+// (auto-starting on connect, auto-restarting after stop, and auto-resuming from pause).
 func (c *Client) SetAutoStartRecording(enabled bool) {
 	c.mu.Lock()
 	c.autoStartRecording = enabled
 	c.mu.Unlock()
+}
+
+func (c *Client) isAutoStartRecording() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.autoStartRecording
+}
+
+func (c *Client) getRecordCheckInterval() time.Duration {
+	c.mu.RLock()
+	d := c.recordCheckInterval
+	c.mu.RUnlock()
+	if d <= 0 {
+		return 15 * time.Second
+	}
+	return d
+}
+
+func (c *Client) getRecordRestartDelay() time.Duration {
+	c.mu.RLock()
+	d := c.recordRestartDelay
+	c.mu.RUnlock()
+	if d <= 0 {
+		return 3 * time.Second
+	}
+	return d
+}
+
+func (c *Client) getRecordRetryBase() time.Duration {
+	c.mu.RLock()
+	d := c.recordRetryBase
+	c.mu.RUnlock()
+	if d <= 0 {
+		return 5 * time.Second
+	}
+	return d
+}
+
+func (c *Client) wakeRecordWatchdog() {
+	if !c.isAutoStartRecording() || c.recordWake == nil {
+		return
+	}
+	select {
+	case c.recordWake <- struct{}{}:
+	default:
+	}
 }
 
 // SetTargetChunkMinutes configures the target recording split interval checked against the OBS profile.
@@ -390,17 +443,14 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	connCtx, connCancel := context.WithCancel(ctx)
 	defer c.detachConn(conn)
+	defer connCancel()
 
-	// Close websocket when context is canceled.
-	done := make(chan struct{})
-	defer close(done)
+	// Close websocket when connection or parent context is canceled.
 	go func() {
-		select {
-		case <-ctx.Done():
-			_ = conn.Close()
-		case <-done:
-		}
+		<-connCtx.Done()
+		_ = conn.Close()
 	}()
 
 	c.mu.Lock()
@@ -417,21 +467,27 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 		s.Error = ""
 	})
 
-	// Query initial recording status, recording directory, auto-start, and profile config asynchronously.
-	go c.syncInitialState(ctx)
+	// Query initial state and run recording watchdog for the lifetime of this connection.
+	go c.runConnectedTasks(connCtx)
 
 	return c.readLoop(conn)
 }
 
-func (c *Client) syncInitialState(ctx context.Context) {
-	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
+func (c *Client) runConnectedTasks(ctx context.Context) {
+	needRetry := c.syncInitialState(ctx)
+	c.watchRecording(ctx, needRetry)
+}
 
+func (c *Client) syncInitialState(ctx context.Context) (needRetry bool) {
+	autoStart := c.isAutoStartRecording()
 	gotStatus := false
 	outputActive := false
+	outputPaused := false
 
 	// 1. Recording status.
-	active, outputPath, err := c.GetRecordStatus(reqCtx)
+	statusCtx, statusCancel := context.WithTimeout(ctx, 5*time.Second)
+	active, paused, outputPath, err := c.getRecordState(statusCtx)
+	statusCancel()
 	if err != nil {
 		c.logger.Warn("GetRecordStatus failed", "err", err)
 		if strings.Contains(err.Error(), "OBS GetRecordStatus failed") {
@@ -441,12 +497,20 @@ func (c *Client) syncInitialState(ctx context.Context) {
 				s.Error = err.Error()
 			})
 		}
+		if autoStart {
+			needRetry = true
+		}
 	} else {
 		gotStatus = true
 		outputActive = active
+		outputPaused = paused
 		c.updateStatus(func(s *Status) {
-			s.RecordingActive = active
-			s.CurrentRecordPath = outputPath
+			s.RecordingActive = active && !paused
+			if active {
+				s.CurrentRecordPath = outputPath
+			} else {
+				s.CurrentRecordPath = ""
+			}
 			s.Error = ""
 		})
 		if outputPath != "" {
@@ -455,29 +519,242 @@ func (c *Client) syncInitialState(ctx context.Context) {
 	}
 
 	// 2. Recording output directory.
-	c.refreshRecordDirectory(reqCtx)
+	dirCtx, dirCancel := context.WithTimeout(ctx, 5*time.Second)
+	c.refreshRecordDirectory(dirCtx)
+	dirCancel()
 
-	// 3. Auto-start recording when configured and idle.
-	c.mu.RLock()
-	autoStart := c.autoStartRecording
-	c.mu.RUnlock()
-	if gotStatus && autoStart && !outputActive {
-		c.logger.Info("OBS recording is not active; auto-starting recording")
-		if err := c.StartRecord(reqCtx); err != nil {
-			c.logger.Warn("Auto-start OBS recording failed", "err", err)
-			c.updateStatus(func(s *Status) {
-				s.Error = err.Error()
-			})
+	// 3. Auto-start or auto-resume recording when configured and not actively recording.
+	if autoStart {
+		if !gotStatus {
+			needRetry = true
+		} else if outputActive && outputPaused {
+			c.logger.Info("OBS recording is paused; auto-resuming recording")
+			resumeCtx, resumeCancel := context.WithTimeout(ctx, 5*time.Second)
+			if err := c.ResumeRecord(resumeCtx); err != nil {
+				c.logger.Warn("Auto-resume OBS recording failed", "err", err)
+				c.updateStatus(func(s *Status) {
+					s.Error = err.Error()
+				})
+				needRetry = true
+			}
+			resumeCancel()
+		} else if !outputActive {
+			c.logger.Info("OBS recording is not active; auto-starting recording")
+			startCtx, startCancel := context.WithTimeout(ctx, 5*time.Second)
+			if err := c.StartRecord(startCtx); err != nil {
+				c.logger.Warn("Auto-start OBS recording failed", "err", err)
+				c.updateStatus(func(s *Status) {
+					s.Error = err.Error()
+				})
+				needRetry = true
+			}
+			startCancel()
 		}
 	}
 
-	// 4. Inspect active OBS profile for DVR configuration drift.
-	profCtx, profCancel := context.WithTimeout(ctx, 5*time.Second)
-	defer profCancel()
-	c.refreshProfileConfig(profCtx)
+	// 4 & 5. Inspect active OBS profile and input sources asynchronously so slow metadata RPCs
+	// do not delay the recording watchdog.
+	go func() {
+		profCtx, profCancel := context.WithTimeout(ctx, 5*time.Second)
+		c.refreshProfileConfig(profCtx)
+		profCancel()
 
-	// 5. Fetch OBS input sources for game detection source picker.
-	c.refreshInputSources(profCtx)
+		inpCtx, inpCancel := context.WithTimeout(ctx, 5*time.Second)
+		c.refreshInputSources(inpCtx)
+		inpCancel()
+	}()
+
+	return needRetry
+}
+
+func (c *Client) watchRecording(ctx context.Context, initialRetry bool) {
+	ticker := time.NewTicker(c.getRecordCheckInterval())
+	defer ticker.Stop()
+
+	baseBackoff := c.getRecordRetryBase()
+	maxBackoff := 6 * baseBackoff
+	backoff := baseBackoff
+
+	var (
+		retryTimer *time.Timer
+		retryCh    <-chan time.Time
+	)
+	stopRetry := func() {
+		if retryTimer != nil {
+			if !retryTimer.Stop() {
+				select {
+				case <-retryTimer.C:
+				default:
+				}
+			}
+			retryTimer = nil
+		}
+		retryCh = nil
+		backoff = baseBackoff
+	}
+	scheduleRetry := func() {
+		if retryTimer != nil {
+			if !retryTimer.Stop() {
+				select {
+				case <-retryTimer.C:
+				default:
+				}
+			}
+			retryTimer.Reset(backoff)
+		} else {
+			retryTimer = time.NewTimer(backoff)
+		}
+		retryCh = retryTimer.C
+		backoff *= 2
+		if backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+	}
+	defer stopRetry()
+
+	if initialRetry {
+		scheduleRetry()
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.recordWake:
+			delay := c.getRecordRestartDelay()
+			t := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return
+			case <-t.C:
+			}
+			// Drain any extra wake signals coalesced during the debounce delay.
+			select {
+			case <-c.recordWake:
+			default:
+			}
+			if c.reconcileRecording(ctx) {
+				stopRetry()
+			} else {
+				scheduleRetry()
+			}
+		case <-retryCh:
+			retryCh = nil
+			if c.reconcileRecording(ctx) {
+				stopRetry()
+			} else {
+				scheduleRetry()
+			}
+		case <-ticker.C:
+			if c.reconcileRecording(ctx) {
+				stopRetry()
+			} else if retryCh == nil {
+				scheduleRetry()
+			}
+		}
+	}
+}
+
+func (c *Client) reconcileRecording(ctx context.Context) bool {
+	statusCtx, statusCancel := context.WithTimeout(ctx, 5*time.Second)
+	active, paused, outputPath, err := c.getRecordState(statusCtx)
+	statusCancel()
+	if err != nil {
+		if ctx.Err() != nil {
+			return true
+		}
+		c.logger.Warn("Periodic OBS GetRecordStatus check failed", "err", err)
+		return !c.isAutoStartRecording()
+	}
+
+	if active && !paused {
+		if outputPath != "" {
+			c.setRecordDirectory(parentDir(outputPath))
+		}
+		c.updateStatus(func(s *Status) {
+			s.RecordingActive = true
+			if outputPath != "" {
+				s.CurrentRecordPath = outputPath
+			}
+			s.Error = ""
+		})
+		return true
+	}
+
+	if active && paused {
+		c.updateStatus(func(s *Status) {
+			s.RecordingActive = false
+			if outputPath != "" {
+				s.CurrentRecordPath = outputPath
+			}
+		})
+		if !c.isAutoStartRecording() {
+			return true
+		}
+		c.logger.Info("OBS recording is paused; auto-resuming recording")
+		resumeCtx, resumeCancel := context.WithTimeout(ctx, 5*time.Second)
+		err := c.ResumeRecord(resumeCtx)
+		resumeCancel()
+		if err != nil {
+			c.logger.Warn("Auto-resume OBS recording failed", "err", err)
+			c.updateStatus(func(s *Status) {
+				s.Error = err.Error()
+			})
+			return false
+		}
+		c.updateStatus(func(s *Status) {
+			s.Error = ""
+		})
+		return true
+	}
+
+	// Recording is stopped (!active). Finalize previous chunk if we hadn't observed the stop event.
+	var (
+		prevStatus Status
+		currStatus Status
+		statusCB   func(Status)
+		closedPath string
+		closedCB   func(string)
+	)
+	c.mu.Lock()
+	prevStatus = cloneStatus(c.status)
+	if c.status.RecordingActive && c.status.CurrentRecordPath != "" {
+		closedPath = c.status.CurrentRecordPath
+		closedCB = c.onChunkClosed
+	}
+	c.status.RecordingActive = false
+	c.status.CurrentRecordPath = ""
+	currStatus = cloneStatus(c.status)
+	statusCB = c.onStatus
+	c.mu.Unlock()
+
+	if !statusEqual(prevStatus, currStatus) && statusCB != nil {
+		statusCB(currStatus)
+	}
+	if closedPath != "" && closedCB != nil {
+		closedCB(closedPath)
+	}
+
+	if !c.isAutoStartRecording() {
+		return true
+	}
+
+	c.logger.Info("OBS recording is not active; auto-starting recording")
+	startCtx, startCancel := context.WithTimeout(ctx, 5*time.Second)
+	err = c.StartRecord(startCtx)
+	startCancel()
+	if err != nil {
+		c.logger.Warn("Auto-start OBS recording failed", "err", err)
+		c.updateStatus(func(s *Status) {
+			s.Error = err.Error()
+		})
+		return false
+	}
+	c.updateStatus(func(s *Status) {
+		s.Error = ""
+	})
+	return true
 }
 
 func (c *Client) refreshInputSources(ctx context.Context) {
@@ -555,6 +832,7 @@ func (c *Client) handleEvent(ev eventData) {
 			defer cancel()
 			c.refreshRecordDirectory(ctx)
 			c.refreshProfileConfig(ctx)
+			c.wakeRecordWatchdog()
 		}()
 
 	case "InputCreated", "InputRemoved", "InputNameChanged":
@@ -587,18 +865,21 @@ func (c *Client) handleEvent(ev eventData) {
 			becameRecording bool
 		)
 		isStopping := payload.OutputState == "OBS_WEBSOCKET_OUTPUT_STOPPING"
+		isStarting := payload.OutputState == "OBS_WEBSOCKET_OUTPUT_STARTING"
+		isPaused := payload.OutputState == "OBS_WEBSOCKET_OUTPUT_PAUSED"
+		effectiveActive := payload.OutputActive && !isPaused
 
 		c.mu.Lock()
 		prevStatus = cloneStatus(c.status)
 		prevPath := c.status.CurrentRecordPath
-		becameRecording = payload.OutputActive && !prevStatus.RecordingActive
-		c.status.RecordingActive = payload.OutputActive
-		if payload.OutputActive {
+		becameRecording = effectiveActive && !prevStatus.RecordingActive
+		c.status.RecordingActive = effectiveActive
+		if effectiveActive {
 			c.status.Error = ""
 			if payload.OutputPath != "" {
 				c.status.CurrentRecordPath = payload.OutputPath
 			}
-		} else if !isStopping {
+		} else if !payload.OutputActive && !isStopping && !isStarting && !isPaused {
 			closedPath = payload.OutputPath
 			if closedPath == "" {
 				closedPath = prevPath
@@ -615,6 +896,9 @@ func (c *Client) handleEvent(ev eventData) {
 		}
 		if closedPath != "" && closedCB != nil {
 			closedCB(closedPath)
+		}
+		if isPaused || (!payload.OutputActive && !isStopping && !isStarting) {
+			c.wakeRecordWatchdog()
 		}
 		if becameRecording {
 			go func() {
@@ -666,21 +950,27 @@ func (c *Client) handleEvent(ev eventData) {
 
 // GetRecordStatus queries OBS for whether recording is active and its current output path.
 func (c *Client) GetRecordStatus(ctx context.Context) (bool, string, error) {
+	active, _, outputPath, err := c.getRecordState(ctx)
+	return active, outputPath, err
+}
+
+func (c *Client) getRecordState(ctx context.Context) (bool, bool, string, error) {
 	resp, err := c.sendRequest(ctx, "GetRecordStatus", nil)
 	if err != nil {
-		return false, "", fmt.Errorf("send GetRecordStatus: %w", err)
+		return false, false, "", fmt.Errorf("send GetRecordStatus: %w", err)
 	}
 	if !resp.RequestStatus.Result {
-		return false, "", fmt.Errorf("OBS GetRecordStatus failed (code %d): %s", resp.RequestStatus.Code, resp.RequestStatus.Comment)
+		return false, false, "", fmt.Errorf("OBS GetRecordStatus failed (code %d): %s", resp.RequestStatus.Code, resp.RequestStatus.Comment)
 	}
 	var payload struct {
 		OutputActive bool   `json:"outputActive"`
+		OutputPaused bool   `json:"outputPaused"`
 		OutputPath   string `json:"outputPath"`
 	}
 	if err := json.Unmarshal(resp.ResponseData, &payload); err != nil {
-		return false, "", fmt.Errorf("parse GetRecordStatus response: %w", err)
+		return false, false, "", fmt.Errorf("parse GetRecordStatus response: %w", err)
 	}
-	return payload.OutputActive, payload.OutputPath, nil
+	return payload.OutputActive, payload.OutputPaused, payload.OutputPath, nil
 }
 
 // StartRecord sends an OBS StartRecord request and verifies the request status.
@@ -691,6 +981,18 @@ func (c *Client) StartRecord(ctx context.Context) error {
 	}
 	if !resp.RequestStatus.Result {
 		return fmt.Errorf("OBS StartRecord failed (code %d): %s", resp.RequestStatus.Code, resp.RequestStatus.Comment)
+	}
+	return nil
+}
+
+// ResumeRecord sends an OBS ResumeRecord request and verifies the request status.
+func (c *Client) ResumeRecord(ctx context.Context) error {
+	resp, err := c.sendRequest(ctx, "ResumeRecord", nil)
+	if err != nil {
+		return fmt.Errorf("send ResumeRecord: %w", err)
+	}
+	if !resp.RequestStatus.Result {
+		return fmt.Errorf("OBS ResumeRecord failed (code %d): %s", resp.RequestStatus.Code, resp.RequestStatus.Comment)
 	}
 	return nil
 }
