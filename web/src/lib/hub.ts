@@ -3,6 +3,12 @@ import type { ArcadeMode, HubPageConfig, RecentArcade } from "../types";
 export const RECENT_PLAYER_KEY = "stream_cab_recent_player";
 export const RECENT_ADMIN_KEY = "stream_cab_recent_admin";
 
+/** Thousands rounded down ("950k"), or "PG" for a perfect game. */
+export function formatScoreShort(score?: number): string {
+  if (!score || score <= 0) return "";
+  return score >= 1_000_000 ? "PG" : `${Math.floor(score / 1000)}k`;
+}
+
 export function trimTrailingSlash(url: string): string {
   return url.replace(/\/+$/, "");
 }

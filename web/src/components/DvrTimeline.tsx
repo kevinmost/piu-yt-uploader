@@ -7,7 +7,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { formatClockTime, formatDuration, formatSpanDuration } from "../lib/hub";
+import { formatClockTime, formatDuration, formatScoreShort, formatSpanDuration } from "../lib/hub";
 import type { CabView, DVRAnnotationItem, DVRChunkItem, DVRSongItem } from "../types";
 
 export interface SplitBannerStatus {
@@ -238,9 +238,6 @@ export function DvrTimeline({
   const minSelectionMs = Math.min(MIN_CLIP_MS, Math.max(1000, spanMs));
 
   const { sideLanes, mySets } = useMemo(() => {
-    const formatScoreK = (score?: number): string =>
-      score && score > 0 ? `${Math.round(score / 1000)}k` : "";
-
     type SidePlayerPill = {
       key: string;
       startMs: number;
@@ -349,7 +346,7 @@ export function DvrTimeline({
         const emptyTitleOnly = !p && s === 1 && song.players.length === 0 && Boolean(baseTitle);
         if (!p && !emptyTitleOnly) return;
 
-        const scoreK = formatScoreK(p?.score);
+        const scoreK = formatScoreShort(p?.score);
         const statsPart = [p?.chart, scoreK].filter(Boolean).join(" ");
         const clipTitle = [baseTitle, statsPart].filter(Boolean).join(" ").slice(0, 100);
         const pillLabel = clipTitle || baseTitle || "Song";

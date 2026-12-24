@@ -83,7 +83,7 @@ func formatAutoSaveClipTitle(songTitle, chart string, score int, fallbackPrefix 
 		parts = append(parts, c)
 	}
 	if score > 0 {
-		parts = append(parts, fmt.Sprintf("%dk", (score+500)/1000))
+		parts = append(parts, gamedetect.FormatScoreShort(score))
 	}
 	if len(parts) == 0 {
 		return fmt.Sprintf("%s — %s", fallbackPrefix, clipStart.In(loc).Format("2006-01-02 3:04 PM"))

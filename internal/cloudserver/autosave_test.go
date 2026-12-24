@@ -226,7 +226,7 @@ func TestAutoSaveEndToEndAndDeduplication(t *testing.T) {
 	if !cl.AutoSaved || cl.Status != cloudstore.ClipStatusQueued {
 		t.Fatalf("unexpected clip status/flag: %+v", cl)
 	}
-	wantTitle := "Gargoyle - FULL SONG - S21 854k"
+	wantTitle := "Gargoyle - FULL SONG - S21 853k"
 	if cl.Title != wantTitle {
 		t.Fatalf("clip title = %q, want %q", cl.Title, wantTitle)
 	}
@@ -398,7 +398,7 @@ func TestAutoSaveTwoPlayerCapAndFallbacks(t *testing.T) {
 	if len(aliceClips) != 1 || aliceClips[0].Title != "Dignity S22 901k" {
 		t.Fatalf("unexpected alice 2P clip: %+v", aliceClips)
 	}
-	if len(bobClips) != 1 || bobClips[0].Title != "Dignity D20 989k" {
+	if len(bobClips) != 1 || bobClips[0].Title != "Dignity D20 988k" {
 		t.Fatalf("unexpected bob 2P clip: %+v", bobClips)
 	}
 	if aliceClips[0].ID == bobClips[0].ID {

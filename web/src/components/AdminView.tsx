@@ -4,6 +4,7 @@ import {
   copyToClipboard,
   formatExpiresIn,
   formatRelativeTime,
+  formatScoreShort,
   formatSeenAgo,
   formatSpanDuration,
   trimTrailingSlash,
@@ -1767,7 +1768,7 @@ export function AdminView({
                                       const parts: string[] = [];
                                       if (p.chart) parts.push(p.chart);
                                       if (p.score && p.score > 0) {
-                                        parts.push(`${Math.round(p.score / 1000)}k`);
+                                        parts.push(formatScoreShort(p.score));
                                       }
                                       return parts.join(" ");
                                     })
