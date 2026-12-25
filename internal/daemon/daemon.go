@@ -22,6 +22,7 @@ import (
 	"github.com/kevinmost/stream-cab/internal/gamedetect"
 	"github.com/kevinmost/stream-cab/internal/media"
 	"github.com/kevinmost/stream-cab/internal/obs"
+	"github.com/kevinmost/stream-cab/internal/tunnel"
 	"github.com/kevinmost/stream-cab/internal/updater"
 	"github.com/kevinmost/stream-cab/internal/youtube"
 )
@@ -198,8 +199,9 @@ func (d *Daemon) NotifyDVRChanged() {
 	}
 }
 
-// Run starts the DVR sync loop, auto-split loop, game detection loop, cache pruning, and adaptive heartbeat loop until ctx is canceled.
+// Run starts the server tunnel, DVR sync loop, auto-split loop, game detection loop, cache pruning, and adaptive heartbeat loop until ctx is canceled.
 func (d *Daemon) Run(ctx context.Context) {
+	go d.newTunnelClient().Run(ctx)
 	go d.dvrSyncLoop(ctx)
 	go d.autoSplitLoop(ctx)
 	go d.gameDetectionLoop(ctx)
@@ -243,6 +245,24 @@ func (d *Daemon) Run(ctx context.Context) {
 		case <-t.C:
 		}
 	}
+}
+
+// newTunnelClient builds the persistent outbound connection over which the server reads local media.
+// It runs independently of the heartbeat, so a tunnel failure cannot affect other work.
+func (d *Daemon) newTunnelClient() *tunnel.Client {
+	roots := map[string]tunnel.Root{}
+	if d.dvr != nil {
+		// The recording directory can be the user's general Videos folder, so only serve video.
+		roots[tunnel.RootDVR] = tunnel.Root{Dir: d.dvr.Dir, Allow: media.IsVideoFile}
+		roots[tunnel.RootClips] = tunnel.Root{Dir: d.dvr.ClipsDir}
+		roots[tunnel.RootSprites] = tunnel.Root{Dir: d.dvr.SpritesDir}
+	}
+	return tunnel.NewClient(tunnel.ClientConfig{
+		ServerURL: d.cfg.ServerURL,
+		Token:     d.cfg.CabToken,
+		Roots:     roots,
+		Logger:    d.logger,
+	})
 }
 
 func (d *Daemon) dvrSyncLoop(ctx context.Context) {

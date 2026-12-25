@@ -31,6 +31,7 @@ import (
 	"github.com/kevinmost/stream-cab/internal/cloudstore"
 	"github.com/kevinmost/stream-cab/internal/crypto"
 	"github.com/kevinmost/stream-cab/internal/gamedetect"
+	"github.com/kevinmost/stream-cab/internal/tunnel"
 	"github.com/kevinmost/stream-cab/internal/updater"
 	"github.com/kevinmost/stream-cab/internal/webui"
 )
@@ -86,6 +87,7 @@ type Config struct {
 	ReleaseRepo     string
 	ReleaseAPIBase  string
 	ReleaseCheckTTL time.Duration
+	TunnelRecheck   time.Duration // how often a live cab tunnel's token is re-validated
 	ContactEmail    string
 }
 
@@ -97,6 +99,7 @@ type Server struct {
 	cfg         Config
 	mux         *http.ServeMux
 	stateMACKey []byte
+	tunnels     *tunnel.Hub
 
 	releaseMu        sync.Mutex
 	cachedLatestTag  string
@@ -127,6 +130,9 @@ func New(st cloudstore.Store, blobs cloudstore.BlobStore, g *auth.GoogleClient, 
 	if cfg.ReleaseCheckTTL <= 0 {
 		cfg.ReleaseCheckTTL = releaseCacheTTL
 	}
+	if cfg.TunnelRecheck <= 0 {
+		cfg.TunnelRecheck = defaultTunnelRecheck
+	}
 	cfg.PublicBaseURL = strings.TrimRight(strings.TrimSpace(cfg.PublicBaseURL), "/")
 	cfg.ContactEmail = strings.TrimSpace(cfg.ContactEmail)
 	if len(cfg.SigningSecret) == 0 {
@@ -152,6 +158,7 @@ func New(st cloudstore.Store, blobs cloudstore.BlobStore, g *auth.GoogleClient, 
 		cfg:         cfg,
 		mux:         http.NewServeMux(),
 		stateMACKey: stateKey,
+		tunnels:     tunnel.NewHub(tunnel.HubConfig{Logger: cfg.Logger}),
 	}
 	s.registerRoutes()
 	return s
@@ -382,6 +389,7 @@ func (s *Server) registerRoutes() {
 
 	// Outbound Cab Daemon APIs (authenticated via per-cab Bearer token).
 	s.mux.HandleFunc("POST /daemon/v1/heartbeat", s.handleDaemonHeartbeat)
+	s.mux.HandleFunc("GET "+tunnel.Path, s.handleDaemonTunnel)
 	s.mux.HandleFunc("POST /daemon/v1/dvr/chunks/{chunkId}/presign", s.handleDaemonPresignDVRChunk)
 	s.mux.HandleFunc("PUT /daemon/v1/dvr/chunks/{chunkId}/sprite", s.handleDaemonUploadDVRChunkSprite)
 	s.mux.HandleFunc("POST /daemon/v1/dvr/timeline", s.handleDaemonUploadDVRTimeline)
@@ -1626,7 +1634,9 @@ func (s *Server) handlePlatformDeleteArcade(w http.ResponseWriter, r *http.Reque
 	for _, c := range cabs {
 		if delErr := s.store.DeleteCab(r.Context(), c.ID); delErr != nil && !errors.Is(delErr, cloudstore.ErrNotFound) {
 			s.cfg.Logger.Warn("DeleteCab failed while deleting arcade", "slug", slug, "cab_id", c.ID, "err", delErr)
+			continue
 		}
+		s.tunnels.Disconnect(c.ID)
 	}
 	if err := s.store.DeleteArcade(r.Context(), slug); err != nil {
 		if errors.Is(err, cloudstore.ErrNotFound) {
@@ -3893,6 +3903,7 @@ func (s *Server) handleAdminRotateToken(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to rotate token."})
 		return
 	}
+	s.tunnels.Disconnect(cab.ID)
 	writeJSON(w, http.StatusOK, map[string]any{"cab_token": rawToken})
 }
 
@@ -3930,6 +3941,7 @@ func (s *Server) handleAdminDeleteCab(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to delete cab."})
 		return
 	}
+	s.tunnels.Disconnect(cabID)
 	s.cfg.Logger.Info("Deleted cab", "arcade", arcade.Slug, "cab_id", cabID)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

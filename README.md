@@ -40,7 +40,7 @@ Player's Phone ──HTTPS──▶ Stream Cab Cloud Run (https://stream.cab/a/<
                             │  • Cloudflare R2 (24h auto-expire): packed 720p
                             │    preview frames, filmstrips & private MP4 clips
                             ▲
-                            │ outbound HTTPS only (adaptive polling; no port forwarding)
+                            │ outbound HTTPS only (adaptive polling + persistent tunnel; no port forwarding)
                             │
 Windows OBS PC (stream-cab-daemon.exe)
    ├─ Windows DPAPI vault: cab_token + obs_ws_password (no OAuth secrets on disk)

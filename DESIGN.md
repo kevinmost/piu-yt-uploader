@@ -22,7 +22,8 @@ Player's Phone ──HTTPS──▶ Stream Cab Cloud Run (cmd/server)
                             │      - 5-second JPEG timeline sprite sheets
                             │      - private extracted MP4 clips (multipart upload, presigned GET)
                             ▲
-                            │ Outbound HTTPS only (adaptive 15s idle / 2s active heartbeat)
+                            │ Outbound HTTPS only (adaptive 15s idle / 2s active heartbeat
+                            │   + one persistent WebSocket tunnel for server file requests)
                             │ Authenticated with one revocable per-cab Bearer token
                             │
 Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
@@ -71,7 +72,7 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
 6. **Cloudflare R2 (24h Auto-Expiry) & Direct YouTube Uploads:**
    - Cloudflare R2 stores both sprite sheets and private extracted MP4 clips with zero egress fees and a **1-day (24-hour)** object lifecycle rule (`expire-media-24h`).
    - All R2 operations use pure-stdlib AWS SigV4 signing (`internal/cloudstore/r2.go`), including `PresignGetWithDisposition`, `CreateMultipartUpload`, `PresignUploadPart`, `CompleteMultipartUpload`, and `AbortMultipartUpload`.
-   - Raw video never transits Cloud Run: extraction uploads go directly daemon → R2, and optional YouTube uploads stream directly daemon → YouTube resumable API using a short-lived access token minted per job.
+   - Clip delivery and uploads do not send raw video through Cloud Run: extraction uploads go directly daemon → R2, and optional YouTube uploads stream directly daemon → YouTube resumable API using a short-lived access token minted per job.
    - Locally (or when R2 is unconfigured), `cmd/server` falls back to `DiskBlobStore` under `DATA_DIR/blobs`.
 
 7. **Zero Custom Firestore Composite Indexes:**
@@ -88,6 +89,14 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
 9. **Embedded Web UI & Hermetic Ops:**
    - All browser views (`index`, `users`, `adminHome`, `privacy`, `terms`) live in `web/` (React 19, TypeScript, Vite, Tailwind CSS v4, `pnpm`) and compile into `internal/webui/dist/`, embedded directly into `cmd/server`.
    - Deployment uses only `mise` (pinned toolchain + hermetic `.gcloud/`) and `fnox` (`age`-encrypted config in `fnox.toml`). CI/CD deploys to Cloud Run via GitHub Actions OIDC Workload Identity Federation (`FNOX_AGE_KEY`).
+
+10. **Cab Tunnel (`internal/tunnel`):**
+    - The daemon dials `GET /daemon/v1/tunnel` as a WebSocket with its `cab_token` and reconnects with jittered backoff (1s to 60s). HTTP/2 runs over it with roles reversed: the daemon serves, the server requests. This provides multiplexing, flow control, cancellation, and keepalive pings in pure Go.
+    - The server can only read files, by flat name, from the DVR (video files only), clips, and sprites directories. Byte ranges are supported and files are streamed, never buffered whole.
+    - `Server.OpenCabFile` is the internal entry point; no player or admin route exposes it yet.
+    - Rotating a token or deleting a cab drops its tunnel. Tokens are also re-checked every 60s to catch revocations made on another instance.
+    - The tunnel is independent of the heartbeat, which still carries status and pending work.
+    - A tunnel is registered only on the instance that accepted it, and Cloud Run ends it at the service's request timeout, after which the daemon reconnects.
 
 ## Repo Layout
 
@@ -108,6 +117,7 @@ stream-cab/
 │   ├── media/              # DVR chunk manager, retention pruning, 5s sprite sheets, concat extractor
 │   ├── obs/                # OBS WebSocket v5 client (GetRecordStatus, StartRecord, SplitRecordFile)
 │   ├── secrets/            # Windows DPAPI vault
+│   ├── tunnel/             # Persistent outbound cab connection: server-initiated file & byte-range reads
 │   ├── updater/            # SHA-256 verified GitHub Releases tag-pinned updater
 │   └── youtube/            # YouTube Data API v3 resumable chunked uploader
 ├── Dockerfile              # Multi-stage Vite + distroless Cloud Run container for cmd/server

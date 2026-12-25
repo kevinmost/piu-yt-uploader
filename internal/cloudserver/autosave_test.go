@@ -20,6 +20,7 @@ import (
 
 type autoSaveTestEnv struct {
 	ts       *httptest.Server
+	srv      *Server
 	store    cloudstore.Store
 	arcade   cloudstore.Arcade
 	cab      cloudstore.Cab
@@ -104,6 +105,7 @@ func newAutoSaveTestEnv(t *testing.T) *autoSaveTestEnv {
 
 	return &autoSaveTestEnv{
 		ts:       ts,
+		srv:      srv,
 		store:    st,
 		arcade:   arcade,
 		cab:      cab,

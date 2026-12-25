@@ -5,9 +5,13 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
+
+// IsVideoFile reports whether name has a recognized video extension.
+func IsVideoFile(name string) bool { return isVideoExt(filepath.Ext(name)) }
 
 func isVideoExt(ext string) bool {
 	switch strings.ToLower(ext) {

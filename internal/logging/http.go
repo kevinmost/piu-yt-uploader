@@ -1,6 +1,7 @@
 package logging
 
 import (
+	"bufio"
 	"log/slog"
 	"net"
 	"net/http"
@@ -11,7 +12,7 @@ import (
 
 // HTTPMiddleware wraps an http.Handler with panic recovery and structured request logging.
 // It logs 5xx at ERROR, 4xx at WARN, /healthz 2xx at DEBUG, and other 2xx/3xx at INFO,
-// while preserving http.Flusher and http.ResponseController Unwrap support.
+// while preserving http.Flusher, http.Hijacker, and http.ResponseController Unwrap support.
 func HTTPMiddleware(logger *slog.Logger, next http.Handler) http.Handler {
 	if logger == nil {
 		logger = slog.Default()
@@ -125,6 +126,16 @@ func (w *statusResponseWriter) Write(b []byte) (int, error) {
 	n, err := w.ResponseWriter.Write(b)
 	w.bytes += int64(n)
 	return n, err
+}
+
+// Hijack supports WebSocket upgrades, whose libraries type-assert http.Hijacker directly.
+func (w *statusResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err == nil {
+		w.status = http.StatusSwitchingProtocols
+		w.wroteHeader = true
+	}
+	return conn, rw, err
 }
 
 func (w *statusResponseWriter) Unwrap() http.ResponseWriter {
