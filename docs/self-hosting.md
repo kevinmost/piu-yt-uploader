@@ -143,7 +143,7 @@ On every deploy, `deploy/deploy-hub.sh`:
 4. Auto-ensures a persistent 32-byte hex AES-GCM encryption key secret (`stream-cab-encryption-key`) in Secret Manager—created **once** if missing and **never overwritten**—and binds `ENCRYPTION_KEY_HEX` to Cloud Run.
 5. Syncs `HUB_GOOGLE_CLIENT_ID` / `HUB_GOOGLE_CLIENT_SECRET` to Secret Manager (`GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`).
 6. If R2 secrets are configured, syncs `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` to Secret Manager and sets `R2_ACCOUNT_ID` and `R2_BUCKET`.
-7. Deploys Cloud Run with `STORE_BACKEND=firestore`, `GCP_PROJECT_ID`, `PUBLIC_BASE_URL`, and `GITHUB_REPO`.
+7. Deploys Cloud Run with `STORE_BACKEND=firestore`, `GCP_PROJECT_ID`, `PUBLIC_BASE_URL`, and `GITHUB_REPO`. It allows one instance, because cab tunnels are held in memory, and a 60-minute request timeout, the Cloud Run maximum. A connected tunnel keeps that instance active and billed.
 8. Verifies public invoker access (`allUsers` → `roles/run.invoker`), alerting if a Google Workspace org policy blocks it.
 9. Checks/creates the Cloud Run domain mapping (when `HUB_BASE_URL` is a custom domain) and auto-syncs Cloudflare DNS records in **DNS Only** mode if `HUB_CLOUDFLARE_API_TOKEN` is set.
 10. Prints the exact OAuth Authorized redirect URI (`<PUBLIC_BASE_URL>/auth/google/callback`) and first-time bootstrap instructions.

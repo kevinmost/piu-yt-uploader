@@ -241,6 +241,8 @@ if [ "${#SECRET_PAIRS[@]}" -gt 0 ]; then
   SECRET_ARGS+=(--set-secrets="${SECRET_JOINED}")
 fi
 
+# Cab tunnels live in one instance's memory, so run a single instance. Cloud Run also counts a
+# tunnel as one long request: 3600s is the maximum timeout, after which daemons reconnect.
 echo "==> Deploying Cloud Run service ${SERVICE_NAME} in ${REGION}..."
 gcloud run deploy "${SERVICE_NAME}" \
   --image="${IMAGE_URI}" \
@@ -249,7 +251,8 @@ gcloud run deploy "${SERVICE_NAME}" \
   --platform=managed \
   --allow-unauthenticated \
   --min-instances=0 \
-  --max-instances=2 \
+  --max-instances=1 \
+  --timeout=3600 \
   --memory=256Mi \
   --set-env-vars="${ENV_JOINED}" \
   ${SECRET_ARGS[@]+"${SECRET_ARGS[@]}"} \
