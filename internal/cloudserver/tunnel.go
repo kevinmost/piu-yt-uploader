@@ -33,6 +33,10 @@ func (s *Server) handleDaemonTunnel(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token."})
 		return
 	}
+	if !cab.TunnelEnabled {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "The tunnel is turned off for this cab."})
+		return
+	}
 	upgrader := websocket.Upgrader{HandshakeTimeout: 10 * time.Second}
 	ws, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -48,10 +52,10 @@ func (s *Server) handleDaemonTunnel(w http.ResponseWriter, r *http.Request) {
 	s.cfg.Logger.Info("Cab tunnel connected", "cab_id", cab.ID)
 
 	// The first check closes the gap between authenticating and attaching. Later ones catch
-	// revocations made through another instance or by deleting the arcade.
+	// changes made through another instance or by deleting the arcade.
 	ticker := time.NewTicker(s.cfg.TunnelRecheck)
 	defer ticker.Stop()
-	for s.tunnelTokenValid(r.Context(), cab) {
+	for s.tunnelAllowed(r.Context(), cab) {
 		select {
 		case <-session.Done():
 			s.cfg.Logger.Info("Cab tunnel disconnected", "cab_id", cab.ID)
@@ -59,11 +63,12 @@ func (s *Server) handleDaemonTunnel(w http.ResponseWriter, r *http.Request) {
 		case <-ticker.C:
 		}
 	}
-	s.cfg.Logger.Info("Cab tunnel dropped: token revoked", "cab_id", cab.ID)
+	s.cfg.Logger.Info("Cab tunnel dropped: token revoked or tunnel turned off", "cab_id", cab.ID)
 }
 
-// tunnelTokenValid treats store failures as valid so an outage does not drop working tunnels.
-func (s *Server) tunnelTokenValid(ctx context.Context, cab cloudstore.Cab) bool {
+// tunnelAllowed rechecks the cab's token and tunnel switch. Store failures count as allowed so an
+// outage does not drop working tunnels.
+func (s *Server) tunnelAllowed(ctx context.Context, cab cloudstore.Cab) bool {
 	ctx, cancel := context.WithTimeout(ctx, tunnelRecheckTimeout)
 	defer cancel()
 	current, err := s.store.GetCabByTokenHash(ctx, cab.DaemonTokenHash)
@@ -71,8 +76,8 @@ func (s *Server) tunnelTokenValid(ctx context.Context, cab cloudstore.Cab) bool 
 		return false
 	}
 	if err != nil {
-		s.cfg.Logger.Warn("Cab tunnel token recheck failed", "cab_id", cab.ID, "err", err)
+		s.cfg.Logger.Warn("Cab tunnel recheck failed", "cab_id", cab.ID, "err", err)
 		return true
 	}
-	return current.ID == cab.ID
+	return current.ID == cab.ID && current.TunnelEnabled
 }

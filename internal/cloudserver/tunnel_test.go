@@ -32,6 +32,10 @@ type tunnelEnv struct {
 func newTunnelEnv(t *testing.T) *tunnelEnv {
 	t.Helper()
 	e := &tunnelEnv{autoSaveTestEnv: newAutoSaveTestEnv(t)}
+	e.cab.TunnelEnabled = true
+	if err := e.store.UpsertCab(t.Context(), e.cab); err != nil {
+		t.Fatal(err)
+	}
 	e.srv.cfg.IdlePollSec = 1
 	e.srv.cfg.TunnelRecheck = 50 * time.Millisecond
 	inner := logging.HTTPMiddleware(slog.New(slog.DiscardHandler), e.srv)
@@ -171,12 +175,104 @@ func TestTunnelBadTokenKeepsHeartbeatPolling(t *testing.T) {
 	}
 	start := e.handshakes.Load()
 	startDaemon(t, url, "wrong")
-	eventually(t, "handshake", func() bool { return e.handshakes.Load() == start+1 })
 	// The daemon polls every 10s after a refused heartbeat, so this waits for the second one.
-	eventually(t, "heartbeats with a refused tunnel", func() bool { return e.heartbeats.Load() >= 2 })
-	if e.connected() || e.handshakes.Load() != start+1 {
+	eventually(t, "heartbeats with a bad token", func() bool { return e.heartbeats.Load() >= 2 })
+	// It only dials once an accepted heartbeat says the tunnel is on.
+	if e.connected() || e.handshakes.Load() != start {
 		t.Fatalf("connected=%v handshakes=%d", e.connected(), e.handshakes.Load()-start)
 	}
+}
+
+// A bare client ignores the heartbeat, so only the server's recheck can drop it.
+func TestTunnelDroppedWhenSwitchedOffElsewhere(t *testing.T) {
+	e := newTunnelEnv(t)
+	client := tunnel.NewClient(tunnel.ClientConfig{
+		ServerURL: e.serve(t), Token: e.cabToken, Logger: slog.New(slog.DiscardHandler),
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { defer close(done); client.Run(ctx) }()
+	t.Cleanup(func() { cancel(); <-done })
+	eventually(t, "tunnel", e.connected)
+
+	before := e.handshakes.Load()
+	e.cab.TunnelEnabled = false
+	if err := e.store.UpsertCab(t.Context(), e.cab); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "drop", func() bool { return !e.connected() })
+	eventually(t, "refused reconnect", func() bool { return e.handshakes.Load() > before })
+	time.Sleep(100 * time.Millisecond)
+	if e.connected() {
+		t.Fatal("switched-off cab reconnected")
+	}
+}
+
+func TestTunnelSwitch(t *testing.T) {
+	e := newTunnelEnv(t)
+	e.srv.cfg.TunnelRecheck = time.Hour // the admin action itself must drop the tunnel
+	path := "/api/arcades/club-piu/admin/cabs/piu-1"
+	e.cab.TunnelEnabled = false
+	if err := e.store.UpsertCab(t.Context(), e.cab); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.store.AddSuperAdmin(t.Context(), "sub-super"); err != nil {
+		t.Fatal(err)
+	}
+	superCl, _ := loginClient(t, e.ts.URL, "super", "return_to=/admin")
+	set := func(cl *http.Client, payload map[string]any, want int) {
+		t.Helper()
+		if code, out := e.putJSON(t, cl, path, payload); code != want {
+			t.Fatalf("update %v = %d %v, want %d", payload, code, out, want)
+		}
+	}
+
+	// Off: the daemon does not dial, and the server refuses a daemon that does.
+	url := e.serve(t)
+	startDaemon(t, url, e.cabToken)
+	e.awaitHeartbeats(t, "while off")
+	if n := e.handshakes.Load(); n != 0 || e.connected() {
+		t.Fatalf("switched off: handshakes=%d connected=%v", n, e.connected())
+	}
+	req, _ := http.NewRequest(http.MethodGet, url+tunnel.Path, nil)
+	req.Header.Set("Authorization", "Bearer "+e.cabToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("handshake while off = %d, want 403", resp.StatusCode)
+	}
+
+	// An arcade owner cannot turn it on, and a refused update changes nothing.
+	set(e.ownerCl, map[string]any{"name": "Renamed", "tunnel_enabled": true}, http.StatusForbidden)
+	if cab, err := e.store.GetCab(t.Context(), e.cab.ID); err != nil || cab.TunnelEnabled || cab.Name != e.cab.Name {
+		t.Fatalf("cab after refused update = (%+v, %v)", cab, err)
+	}
+
+	set(superCl, map[string]any{"tunnel_enabled": true}, http.StatusOK)
+	eventually(t, "tunnel after switching on", e.connected)
+
+	// Unrelated edits by the owner leave the switch and the connection alone.
+	before := e.handshakes.Load()
+	set(e.ownerCl, map[string]any{"name": "Renamed"}, http.StatusOK)
+	e.awaitHeartbeats(t, "after a rename")
+	if !e.connected() || e.handshakes.Load() != before {
+		t.Fatal("renaming the cab disturbed its tunnel")
+	}
+
+	set(superCl, map[string]any{"tunnel_enabled": false}, http.StatusOK)
+	eventually(t, "drop after switching off", func() bool { return !e.connected() })
+	e.awaitHeartbeats(t, "after switching off")
+	settled := e.handshakes.Load()
+	e.awaitHeartbeats(t, "while off again")
+	if e.connected() || e.handshakes.Load() != settled {
+		t.Fatal("daemon kept dialing after the tunnel was switched off")
+	}
+
+	set(superCl, map[string]any{"tunnel_enabled": true}, http.StatusOK)
+	eventually(t, "tunnel after switching on again", e.connected)
 }
 
 func TestTunnelDroppedWhenTokenRevoked(t *testing.T) {

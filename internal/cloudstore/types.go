@@ -178,6 +178,7 @@ type Cab struct {
 	OBSCaptureSource  string    `json:"obs_capture_source,omitempty" firestore:"obs_capture_source,omitempty"`
 	OBSSources        []string  `json:"obs_sources,omitempty" firestore:"obs_sources,omitempty"`
 	AutoSaveDisabled  bool      `json:"auto_save_disabled,omitempty" firestore:"auto_save_disabled,omitempty"`
+	TunnelEnabled     bool      `json:"tunnel_enabled,omitempty" firestore:"tunnel_enabled,omitempty"`
 	DaemonTokenHash   string    `json:"-" firestore:"daemon_token_hash"`
 	OBSConnected      bool      `json:"obs_connected" firestore:"obs_connected"`
 	RecordingActive   bool      `json:"recording_active" firestore:"recording_active"`

@@ -116,6 +116,7 @@ type Daemon struct {
 	wasRecording       bool
 	updating           bool
 	nextUpdateAttempt  time.Time
+	stopTunnel         context.CancelFunc // non-nil while the server tunnel is switched on
 	uploadSem          chan struct{}
 	syncTrigger        chan struct{}
 }
@@ -199,9 +200,8 @@ func (d *Daemon) NotifyDVRChanged() {
 	}
 }
 
-// Run starts the server tunnel, DVR sync loop, auto-split loop, game detection loop, cache pruning, and adaptive heartbeat loop until ctx is canceled.
+// Run starts the DVR sync loop, auto-split loop, game detection loop, cache pruning, and adaptive heartbeat loop until ctx is canceled.
 func (d *Daemon) Run(ctx context.Context) {
-	go d.newTunnelClient().Run(ctx)
 	go d.dvrSyncLoop(ctx)
 	go d.autoSplitLoop(ctx)
 	go d.gameDetectionLoop(ctx)
@@ -247,8 +247,27 @@ func (d *Daemon) Run(ctx context.Context) {
 	}
 }
 
+// setTunnelEnabled starts or stops the server tunnel to match the cab's switch in the last heartbeat.
+// The tunnel runs in its own goroutine, so a tunnel failure cannot affect other work.
+func (d *Daemon) setTunnelEnabled(ctx context.Context, enabled bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if enabled == (d.stopTunnel != nil) {
+		return
+	}
+	if !enabled {
+		d.logger.Info("Cab tunnel turned off by the server")
+		d.stopTunnel()
+		d.stopTunnel = nil
+		return
+	}
+	d.logger.Info("Cab tunnel turned on by the server")
+	tunnelCtx, cancel := context.WithCancel(ctx)
+	d.stopTunnel = cancel
+	go d.newTunnelClient().Run(tunnelCtx)
+}
+
 // newTunnelClient builds the persistent outbound connection over which the server reads local media.
-// It runs independently of the heartbeat, so a tunnel failure cannot affect other work.
 func (d *Daemon) newTunnelClient() *tunnel.Client {
 	roots := map[string]tunnel.Root{}
 	if d.dvr != nil {
@@ -858,6 +877,7 @@ type heartbeatResponse struct {
 	CabName          string               `json:"cab_name"`
 	GameType         string               `json:"game_type"`
 	OBSCaptureSource string               `json:"obs_capture_source"`
+	TunnelEnabled    bool                 `json:"tunnel_enabled"`
 	NextPollSec      int                  `json:"next_poll_sec"`
 	ServerVersion    string               `json:"server_version"`
 	DesiredVersion   string               `json:"desired_version"`
@@ -952,6 +972,7 @@ func (d *Daemon) PollOnce(ctx context.Context) (time.Duration, error) {
 	d.gameType = strings.TrimSpace(strings.ToLower(hb.GameType))
 	d.obsCaptureSource = strings.TrimSpace(hb.OBSCaptureSource)
 	d.mu.Unlock()
+	d.setTunnelEnabled(ctx, hb.TunnelEnabled)
 
 	versionMismatch := d.cfg.ApplyUpdate != nil && updater.IsValidTag(hb.DesiredVersion) && hb.DesiredVersion != d.cfg.DaemonVersion
 	if versionMismatch {

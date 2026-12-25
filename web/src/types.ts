@@ -349,6 +349,7 @@ export interface AdminCabSummary {
   obs_capture_source?: string;
   obs_sources?: string[];
   auto_save_disabled?: boolean;
+  tunnel_enabled?: boolean;
   online: boolean;
   obs_connected: boolean;
   recording_active: boolean;
@@ -387,6 +388,7 @@ export interface AdminOverviewResponse {
   arcade: AdminArcadeSettings;
   is_arcade_admin: boolean;
   is_arcade_owner: boolean;
+  is_super_admin?: boolean;
   admin_users?: ArcadeAdminUser[];
   coadmin_invites?: InviteCodeItem[];
   supported_games?: GameProfile[];
@@ -423,6 +425,7 @@ export interface UpdateCabRequest {
   game_type?: string;
   obs_capture_source?: string;
   auto_save_disabled?: boolean;
+  tunnel_enabled?: boolean;
 }
 
 export interface UpdateCabResponse {

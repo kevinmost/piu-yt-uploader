@@ -95,7 +95,8 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
     - The server can only read files, by flat name, from the DVR (video files only), clips, and sprites directories. Byte ranges are supported and files are streamed, never buffered whole.
     - `Server.OpenCabFile` is the internal entry point; no player or admin route exposes it yet.
     - Rotating a token or deleting a cab drops its tunnel. Tokens are also re-checked every 60s to catch revocations made on another instance.
-    - The tunnel is independent of the heartbeat, which still carries status and pending work.
+    - Each cab has a `tunnel_enabled` switch, off by default, that only super-admins can change because open tunnels add hosting cost. The heartbeat response carries it and the daemon starts or stops dialing to match; the server also refuses and drops tunnels for cabs that are switched off.
+    - Apart from that switch, the tunnel is independent of the heartbeat, which still carries status and pending work.
     - A tunnel is registered only on the instance that accepted it, and Cloud Run ends it at the service's request timeout, after which the daemon reconnects.
 
 ## Repo Layout

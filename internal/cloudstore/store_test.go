@@ -879,13 +879,14 @@ func TestSQLiteAutoSaveStorage(t *testing.T) {
 		t.Fatalf("profile update wiped auto-save: (%+v, %v)", prof, err)
 	}
 
-	// Cab.AutoSaveDisabled round-trip and preservation across heartbeats.
+	// Cab.AutoSaveDisabled and TunnelEnabled round-trip and preservation across heartbeats.
 	if err := st.UpsertCab(ctx, Cab{
 		ID:               "cab-optout",
 		ArcadeSlug:       "piu-arc",
 		Name:             "PIU 1",
 		GameType:         "piu_phoenix_2",
 		AutoSaveDisabled: true,
+		TunnelEnabled:    true,
 		DaemonTokenHash:  "hash-optout",
 	}); err != nil {
 		t.Fatalf("UpsertCab: %v", err)
@@ -894,7 +895,7 @@ func TestSQLiteAutoSaveStorage(t *testing.T) {
 		t.Fatalf("UpdateCabHeartbeat: %v", err)
 	}
 	cab, err := st.GetCab(ctx, "cab-optout")
-	if err != nil || !cab.AutoSaveDisabled || !cab.OBSConnected {
+	if err != nil || !cab.AutoSaveDisabled || !cab.TunnelEnabled || !cab.OBSConnected {
 		t.Fatalf("unexpected cab after heartbeat: (%+v, %v)", cab, err)
 	}
 

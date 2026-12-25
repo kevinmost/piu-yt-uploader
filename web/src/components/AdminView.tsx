@@ -38,6 +38,7 @@ interface CabDraft {
   gameType: string;
   obsCaptureSource: string;
   autoSaveDisabled: boolean;
+  tunnelEnabled: boolean;
   dirty: boolean;
 }
 
@@ -80,6 +81,7 @@ function draftFromCab(cab: AdminCabSummary): CabDraft {
     gameType: cab.game_type || "",
     obsCaptureSource: cab.obs_capture_source || "",
     autoSaveDisabled: Boolean(cab.auto_save_disabled),
+    tunnelEnabled: Boolean(cab.tunnel_enabled),
     dirty: false,
   };
 }
@@ -182,6 +184,7 @@ export function AdminView({
   const [cabs, setCabs] = useState<AdminCabSummary[]>([]);
   const [drafts, setDrafts] = useState<Record<string, CabDraft>>({});
   const [arcadeAdmin, setArcadeAdmin] = useState(initialIsArcadeAdmin);
+  const [superAdmin, setSuperAdmin] = useState(false);
   const [isArcadeOwner, setIsArcadeOwner] = useState(false);
   const [deletingArcade, setDeletingArcade] = useState(false);
   const [lastUpdated, setLastUpdated] = useState<string>("Auto-refreshing every 5s");
@@ -248,6 +251,7 @@ export function AdminView({
         if (!mountedRef.current) return;
 
         setArcadeAdmin(Boolean(data.is_arcade_admin));
+        setSuperAdmin(Boolean(data.is_super_admin));
         setIsArcadeOwner(Boolean(data.is_arcade_owner));
         setAdminUsers(data.admin_users || []);
         setCoAdminInvites(data.coadmin_invites || []);
@@ -481,6 +485,8 @@ export function AdminView({
         game_type: draft.gameType,
         obs_capture_source: draft.obsCaptureSource.trim(),
         auto_save_disabled: draft.autoSaveDisabled,
+        // The server rejects this field from anyone but a super-admin.
+        ...(superAdmin ? { tunnel_enabled: draft.tunnelEnabled } : {}),
       });
       if (!mountedRef.current) return;
       const merged: AdminCabSummary = {
@@ -489,6 +495,7 @@ export function AdminView({
         game_type: res.cab.game_type ?? draft.gameType,
         obs_capture_source: res.cab.obs_capture_source ?? draft.obsCaptureSource.trim(),
         auto_save_disabled: Boolean(res.cab.auto_save_disabled),
+        tunnel_enabled: Boolean(res.cab.tunnel_enabled),
       };
       setCabs((prev) => prev.map((c) => (c.id === cab.id ? merged : c)));
       setDrafts((prev) => ({
@@ -1733,6 +1740,28 @@ export function AdminView({
                             </span>
                             <span className="mt-0.5 block text-[11px] text-subtle">
                               Approved players with a linked game tag can opt in to automatically save 1 clip per song (24h retention) after each recording chunk finishes.
+                            </span>
+                          </span>
+                        </label>
+                      ) : null}
+
+                      {superAdmin ? (
+                        <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-border/80 bg-surface/60 px-3 py-2.5">
+                          <input
+                            type="checkbox"
+                            checked={draft.tunnelEnabled}
+                            onChange={(e) =>
+                              updateCabDraft(cab.id, cab, { tunnelEnabled: e.target.checked })
+                            }
+                            className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer rounded border-border-strong bg-elevated accent-accent"
+                          />
+                          <span className="min-w-0 text-xs">
+                            <span className="block font-medium text-ink">
+                              Keep a live connection to this cab
+                            </span>
+                            <span className="mt-0.5 block text-[11px] text-subtle">
+                              Super-admins only. Lets the server read recordings, clips and previews
+                              from the cab on demand. An open connection can add hosting cost.
                             </span>
                           </span>
                         </label>

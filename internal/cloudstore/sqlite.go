@@ -116,6 +116,7 @@ CREATE TABLE IF NOT EXISTS cabs (
 	obs_capture_source TEXT NOT NULL DEFAULT '',
 	obs_sources_json TEXT NOT NULL DEFAULT '',
 	auto_save_disabled INTEGER NOT NULL DEFAULT 0,
+	tunnel_enabled INTEGER NOT NULL DEFAULT 0,
 	daemon_token_hash TEXT NOT NULL,
 	join_pin_hash TEXT NOT NULL DEFAULT '',
 	obs_connected INTEGER NOT NULL DEFAULT 0,
@@ -241,6 +242,7 @@ CREATE INDEX IF NOT EXISTS idx_commands_cab_status ON commands(cab_id, status, c
 		`ALTER TABLE cabs ADD COLUMN obs_capture_source TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE cabs ADD COLUMN obs_sources_json TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE cabs ADD COLUMN auto_save_disabled INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE cabs ADD COLUMN tunnel_enabled INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE cab_timelines ADD COLUMN annotations_json TEXT NOT NULL DEFAULT '[]'`,
 		`ALTER TABLE cab_timelines ADD COLUMN songs_json TEXT NOT NULL DEFAULT '[]'`,
 		`ALTER TABLE clips ADD COLUMN auto_saved INTEGER NOT NULL DEFAULT 0`,
@@ -789,19 +791,19 @@ func (s *SQLiteStore) UpsertCab(ctx context.Context, c Cab) error {
 	}
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO cabs (
-	id, arcade_slug, name, game_type, obs_capture_source, obs_sources_json, auto_save_disabled, daemon_token_hash,
+	id, arcade_slug, name, game_type, obs_capture_source, obs_sources_json, auto_save_disabled, tunnel_enabled, daemon_token_hash,
 	obs_connected, recording_active, split_supported, recording_error,
 	dvr_retention_hours, dvr_chunk_count, dvr_span_sec,
 	obs_version, daemon_version, last_seen_at, active_until, last_split_at, created_at, updated_at
 )
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
 	arcade_slug=excluded.arcade_slug, name=excluded.name,
 	game_type=excluded.game_type, obs_capture_source=excluded.obs_capture_source,
-	auto_save_disabled=excluded.auto_save_disabled,
+	auto_save_disabled=excluded.auto_save_disabled, tunnel_enabled=excluded.tunnel_enabled,
 	daemon_token_hash=excluded.daemon_token_hash,
 	updated_at=excluded.updated_at`,
-		c.ID, c.ArcadeSlug, c.Name, c.GameType, c.OBSCaptureSource, sourcesJSON, boolToInt(c.AutoSaveDisabled), c.DaemonTokenHash,
+		c.ID, c.ArcadeSlug, c.Name, c.GameType, c.OBSCaptureSource, sourcesJSON, boolToInt(c.AutoSaveDisabled), boolToInt(c.TunnelEnabled), c.DaemonTokenHash,
 		boolToInt(c.OBSConnected), boolToInt(c.RecordingActive), boolToInt(c.SplitSupported), c.RecordingError,
 		c.DVRRetentionHours, c.DVRChunkCount, c.DVRSpanSec,
 		c.OBSVersion, c.DaemonVersion, unixNanoOrZero(c.LastSeenAt), unixNanoOrZero(c.ActiveUntil), unixNanoOrZero(c.LastSplitAt),
@@ -809,7 +811,7 @@ ON CONFLICT(id) DO UPDATE SET
 	return err
 }
 
-const cabSelectCols = `id, arcade_slug, name, game_type, obs_capture_source, obs_sources_json, auto_save_disabled, daemon_token_hash,
+const cabSelectCols = `id, arcade_slug, name, game_type, obs_capture_source, obs_sources_json, auto_save_disabled, tunnel_enabled, daemon_token_hash,
 	obs_connected, recording_active, split_supported, recording_error,
 	dvr_retention_hours, dvr_chunk_count, dvr_span_sec,
 	obs_version, daemon_version, last_seen_at, active_until, last_split_at, created_at, updated_at`
@@ -1787,12 +1789,12 @@ func scanSQLiteCab(sc rowScanner) (Cab, error) {
 	var (
 		c                                                  Cab
 		obsSourcesJSON                                     string
-		autoSaveDisabled                                   int
+		autoSaveDisabled, tunnelEnabled                    int
 		obsConn, recAct, splitSup                          int
 		lastSeen, activeUntil, lastSplit, created, updated int64
 	)
 	err := sc.Scan(
-		&c.ID, &c.ArcadeSlug, &c.Name, &c.GameType, &c.OBSCaptureSource, &obsSourcesJSON, &autoSaveDisabled, &c.DaemonTokenHash,
+		&c.ID, &c.ArcadeSlug, &c.Name, &c.GameType, &c.OBSCaptureSource, &obsSourcesJSON, &autoSaveDisabled, &tunnelEnabled, &c.DaemonTokenHash,
 		&obsConn, &recAct, &splitSup, &c.RecordingError,
 		&c.DVRRetentionHours, &c.DVRChunkCount, &c.DVRSpanSec,
 		&c.OBSVersion, &c.DaemonVersion, &lastSeen, &activeUntil, &lastSplit, &created, &updated,
@@ -1807,6 +1809,7 @@ func scanSQLiteCab(sc rowScanner) (Cab, error) {
 		_ = json.Unmarshal([]byte(obsSourcesJSON), &c.OBSSources)
 	}
 	c.AutoSaveDisabled = autoSaveDisabled != 0
+	c.TunnelEnabled = tunnelEnabled != 0
 	c.OBSConnected = obsConn != 0
 	c.RecordingActive = recAct != 0
 	c.SplitSupported = splitSup != 0

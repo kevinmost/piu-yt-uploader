@@ -66,8 +66,10 @@ type rejectedError struct{ status int }
 
 func (e *rejectedError) Error() string {
 	switch e.status {
-	case http.StatusUnauthorized, http.StatusForbidden:
-		return fmt.Sprintf("server rejected the cab token (HTTP %d)", e.status)
+	case http.StatusUnauthorized:
+		return "server rejected the cab token (HTTP 401)"
+	case http.StatusForbidden:
+		return "server refused the cab tunnel (HTTP 403)"
 	case http.StatusNotFound:
 		return "server does not support the cab tunnel (HTTP 404)"
 	default:

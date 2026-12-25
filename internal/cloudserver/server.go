@@ -3122,6 +3122,7 @@ type adminCabView struct {
 	OBSCaptureSource  string                 `json:"obs_capture_source,omitempty"`
 	OBSSources        []string               `json:"obs_sources,omitempty"`
 	AutoSaveDisabled  bool                   `json:"auto_save_disabled,omitempty"`
+	TunnelEnabled     bool                   `json:"tunnel_enabled,omitempty"`
 	Online            bool                   `json:"online"`
 	OBSConnected      bool                   `json:"obs_connected"`
 	RecordingActive   bool                   `json:"recording_active"`
@@ -3248,6 +3249,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 			OBSCaptureSource:  c.OBSCaptureSource,
 			OBSSources:        c.OBSSources,
 			AutoSaveDisabled:  c.AutoSaveDisabled,
+			TunnelEnabled:     c.TunnelEnabled,
 			Online:            c.Online(now),
 			OBSConnected:      c.OBSConnected,
 			RecordingActive:   c.RecordingActive,
@@ -3293,6 +3295,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		"arcade":                 s.toAdminArcadeView(arcade),
 		"is_arcade_admin":        isArcadeAdmin,
 		"is_arcade_owner":        isArcadeOwner,
+		"is_super_admin":         s.isSuperAdmin(r.Context(), u.GoogleSub),
 		"server_version":         s.cfg.ServerVersion,
 		"desired_daemon_version": s.desiredDaemonVersion(r.Context()),
 		"public_url":             s.cfg.PublicBaseURL,
@@ -3695,6 +3698,7 @@ func (s *Server) handleAdminUpdateCab(w http.ResponseWriter, r *http.Request) {
 		GameType         *string `json:"game_type"`
 		OBSCaptureSource *string `json:"obs_capture_source"`
 		AutoSaveDisabled *bool   `json:"auto_save_disabled"`
+		TunnelEnabled    *bool   `json:"tunnel_enabled"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
 		s.cfg.Logger.Warn("Invalid JSON in update cab", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
@@ -3727,10 +3731,21 @@ func (s *Server) handleAdminUpdateCab(w http.ResponseWriter, r *http.Request) {
 	if req.AutoSaveDisabled != nil {
 		cab.AutoSaveDisabled = *req.AutoSaveDisabled
 	}
+	if req.TunnelEnabled != nil {
+		// An open tunnel adds hosting cost for the whole hub, so arcade admins cannot change it.
+		if u, _ := s.currentUser(r); !s.isSuperAdmin(r.Context(), u.GoogleSub) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "Only a super-admin can change the cab tunnel."})
+			return
+		}
+		cab.TunnelEnabled = *req.TunnelEnabled
+	}
 	if err := s.store.UpsertCab(r.Context(), cab); err != nil {
 		s.cfg.Logger.Error("UpsertCab failed on update", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to update cab."})
 		return
+	}
+	if !cab.TunnelEnabled {
+		s.tunnels.Disconnect(cab.ID)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"cab": cab})
 }
@@ -4019,6 +4034,7 @@ func (s *Server) handleDaemonHeartbeat(w http.ResponseWriter, r *http.Request) {
 		"cab_name":           cab.Name,
 		"game_type":          cab.GameType,
 		"obs_capture_source": cab.OBSCaptureSource,
+		"tunnel_enabled":     cab.TunnelEnabled,
 		"next_poll_sec":      nextPoll,
 		"server_version":     s.cfg.ServerVersion,
 		"desired_version":    s.desiredDaemonVersion(r.Context()),
