@@ -811,6 +811,46 @@ ON CONFLICT(id) DO UPDATE SET
 	return err
 }
 
+func (s *SQLiteStore) UpdateCabSettings(ctx context.Context, cabID string, settings CabSettings) error {
+	// A nil pointer binds as NULL, so COALESCE keeps the stored value.
+	res, err := s.db.ExecContext(ctx, `
+UPDATE cabs SET
+	name=COALESCE(?, name), game_type=COALESCE(?, game_type),
+	obs_capture_source=COALESCE(?, obs_capture_source),
+	auto_save_disabled=COALESCE(?, auto_save_disabled), tunnel_enabled=COALESCE(?, tunnel_enabled),
+	updated_at=?
+WHERE id=?`,
+		settings.Name, settings.GameType, settings.OBSCaptureSource, settings.AutoSaveDisabled, settings.TunnelEnabled,
+		unixNanoOrZero(time.Now().UTC()), cabID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *SQLiteStore) SetCabTokenHash(ctx context.Context, cabID, hash string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE cabs SET daemon_token_hash=?, updated_at=? WHERE id=?`,
+		hash, unixNanoOrZero(time.Now().UTC()), cabID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 const cabSelectCols = `id, arcade_slug, name, game_type, obs_capture_source, obs_sources_json, auto_save_disabled, tunnel_enabled, daemon_token_hash,
 	obs_connected, recording_active, split_supported, recording_error,
 	dvr_retention_hours, dvr_chunk_count, dvr_span_sec,

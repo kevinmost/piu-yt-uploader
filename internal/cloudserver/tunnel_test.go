@@ -3,6 +3,7 @@ package cloudserver
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -15,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kevinmost/stream-cab/internal/cloudstore"
+	"github.com/kevinmost/stream-cab/internal/crypto"
 	"github.com/kevinmost/stream-cab/internal/daemon"
 	"github.com/kevinmost/stream-cab/internal/logging"
 	"github.com/kevinmost/stream-cab/internal/media"
@@ -273,6 +276,117 @@ func TestTunnelSwitch(t *testing.T) {
 
 	set(superCl, map[string]any{"tunnel_enabled": true}, http.StatusOK)
 	eventually(t, "tunnel after switching on again", e.connected)
+}
+
+// racingStore runs hook once, after GetCab has loaded a cab and before it returns, so the caller
+// carries on with a stale copy.
+type racingStore struct {
+	cloudstore.Store
+	hook atomic.Pointer[func()]
+}
+
+func (s *racingStore) GetCab(ctx context.Context, cabID string) (cloudstore.Cab, error) {
+	cab, err := s.Store.GetCab(ctx, cabID)
+	if hook := s.hook.Swap(nil); hook != nil {
+		(*hook)()
+	}
+	return cab, err
+}
+
+func TestAdminSavesDoNotRestoreStaleCab(t *testing.T) {
+	const path = "/api/arcades/club-piu/admin/cabs/piu-1"
+	const rotatedHash = "rotated-elsewhere"
+	setSwitch := func(on bool) func(*testing.T, *autoSaveTestEnv) {
+		return func(t *testing.T, e *autoSaveTestEnv) {
+			if err := e.store.UpdateCabSettings(t.Context(), e.cab.ID, cloudstore.CabSettings{TunnelEnabled: &on}); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	rotate := func(t *testing.T, e *autoSaveTestEnv) {
+		if err := e.store.SetCabTokenHash(t.Context(), e.cab.ID, rotatedHash); err != nil {
+			t.Error(err)
+		}
+	}
+	remove := func(t *testing.T, e *autoSaveTestEnv) {
+		if err := e.store.DeleteCab(t.Context(), e.cab.ID); err != nil {
+			t.Error(err)
+		}
+	}
+	for _, tc := range []struct {
+		name       string
+		method     string
+		path       string
+		initial    bool
+		meanwhile  func(*testing.T, *autoSaveTestEnv)
+		wantStatus int
+		wantTunnel bool
+	}{
+		{"rename while switched off", http.MethodPut, path, true, setSwitch(false), http.StatusOK, false},
+		{"rename while switched on", http.MethodPut, path, false, setSwitch(true), http.StatusOK, true},
+		{"rotate while switched off", http.MethodPost, path + "/rotate-token", true, setSwitch(false), http.StatusOK, false},
+		{"rotate while switched on", http.MethodPost, path + "/rotate-token", false, setSwitch(true), http.StatusOK, true},
+		{"rename while token rotated", http.MethodPut, path, true, rotate, http.StatusOK, true},
+		{"rename while deleted", http.MethodPut, path, true, remove, http.StatusNotFound, false},
+		{"rotate while deleted", http.MethodPost, path + "/rotate-token", true, remove, http.StatusNotFound, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newAutoSaveTestEnv(t)
+			setSwitch(tc.initial)(t, e)
+			racing := &racingStore{Store: e.store}
+			hook := func() { tc.meanwhile(t, e) }
+			racing.hook.Store(&hook)
+			e.srv.store = racing
+
+			req, _ := http.NewRequest(tc.method, e.ts.URL+tc.path, bytes.NewBufferString(`{"name":"Renamed"}`))
+			resp, err := e.ownerCl.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			var out struct {
+				Cab      cloudstore.Cab `json:"cab"`
+				CabToken string         `json:"cab_token"`
+			}
+			if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+				t.Fatal(err)
+			}
+			if racing.hook.Load() != nil {
+				t.Fatal("the concurrent change never ran")
+			}
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, tc.wantStatus)
+			}
+			cab, err := e.store.GetCab(t.Context(), e.cab.ID)
+			if tc.wantStatus == http.StatusNotFound {
+				if !errors.Is(err, cloudstore.ErrNotFound) {
+					t.Fatalf("deleted cab came back: (%+v, %v)", cab, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cab.TunnelEnabled != tc.wantTunnel {
+				t.Errorf("tunnel enabled = %v, want %v", cab.TunnelEnabled, tc.wantTunnel)
+			}
+
+			wantHash := e.cab.DaemonTokenHash
+			if tc.method == http.MethodPost {
+				wantHash = crypto.HashToken(out.CabToken)
+			} else {
+				if tc.name == "rename while token rotated" {
+					wantHash = rotatedHash
+				}
+				if cab.Name != "Renamed" || out.Cab.Name != "Renamed" || out.Cab.TunnelEnabled != tc.wantTunnel {
+					t.Errorf("stored name %q, response %+v", cab.Name, out.Cab)
+				}
+			}
+			if cab.DaemonTokenHash != wantHash {
+				t.Errorf("token hash = %q, want %q", cab.DaemonTokenHash, wantHash)
+			}
+		})
+	}
 }
 
 func TestTunnelDroppedWhenTokenRevoked(t *testing.T) {

@@ -3705,12 +3705,16 @@ func (s *Server) handleAdminUpdateCab(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
 		return
 	}
+	// Save only the submitted fields: cab may be stale by now, and writing it back whole could undo
+	// a tunnel switch change or restore a rotated token.
+	settings := cloudstore.CabSettings{AutoSaveDisabled: req.AutoSaveDisabled, TunnelEnabled: req.TunnelEnabled}
 	if name := strings.TrimSpace(req.Name); name != "" {
 		if len([]rune(name)) > 80 {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Cab name must be 80 characters or fewer."})
 			return
 		}
 		cab.Name = name
+		settings.Name = &name
 	}
 	if req.GameType != nil {
 		gt := strings.ToLower(strings.TrimSpace(*req.GameType))
@@ -3719,6 +3723,7 @@ func (s *Server) handleAdminUpdateCab(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		cab.GameType = gt
+		settings.GameType = &gt
 	}
 	if req.OBSCaptureSource != nil {
 		src := strings.TrimSpace(*req.OBSCaptureSource)
@@ -3727,6 +3732,7 @@ func (s *Server) handleAdminUpdateCab(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		cab.OBSCaptureSource = src
+		settings.OBSCaptureSource = &src
 	}
 	if req.AutoSaveDisabled != nil {
 		cab.AutoSaveDisabled = *req.AutoSaveDisabled
@@ -3739,13 +3745,24 @@ func (s *Server) handleAdminUpdateCab(w http.ResponseWriter, r *http.Request) {
 		}
 		cab.TunnelEnabled = *req.TunnelEnabled
 	}
-	if err := s.store.UpsertCab(r.Context(), cab); err != nil {
-		s.cfg.Logger.Error("UpsertCab failed on update", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
+	err := s.store.UpdateCabSettings(r.Context(), cab.ID, settings)
+	if errors.Is(err, cloudstore.ErrNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Cab not found."})
+		return
+	}
+	if err != nil {
+		s.cfg.Logger.Error("UpdateCabSettings failed", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to update cab."})
 		return
 	}
-	if !cab.TunnelEnabled {
+	if req.TunnelEnabled != nil && !*req.TunnelEnabled {
 		s.tunnels.Disconnect(cab.ID)
+	}
+	// The save already succeeded, so a failed re-read falls back to the loaded cab plus the edits.
+	if stored, err := s.store.GetCab(r.Context(), cab.ID); err != nil {
+		s.cfg.Logger.Warn("GetCab failed after update", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
+	} else {
+		cab = stored
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"cab": cab})
 }
@@ -3912,9 +3929,13 @@ func (s *Server) handleAdminRotateToken(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to generate token."})
 		return
 	}
-	cab.DaemonTokenHash = crypto.HashToken(rawToken)
-	if err := s.store.UpsertCab(r.Context(), cab); err != nil {
-		s.cfg.Logger.Error("UpsertCab failed on rotate token", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
+	err = s.store.SetCabTokenHash(r.Context(), cab.ID, crypto.HashToken(rawToken))
+	if errors.Is(err, cloudstore.ErrNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Cab not found."})
+		return
+	}
+	if err != nil {
+		s.cfg.Logger.Error("SetCabTokenHash failed on rotate token", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to rotate token."})
 		return
 	}

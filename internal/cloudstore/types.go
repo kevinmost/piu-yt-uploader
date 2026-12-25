@@ -201,6 +201,16 @@ func (c Cab) Online(now time.Time) bool {
 	return !c.LastSeenAt.IsZero() && now.Sub(c.LastSeenAt) < 45*time.Second
 }
 
+// CabSettings lists the admin-editable cab settings to change. A nil field leaves the stored
+// value alone; a non-nil empty string or false is stored.
+type CabSettings struct {
+	Name             *string
+	GameType         *string
+	OBSCaptureSource *string
+	AutoSaveDisabled *bool
+	TunnelEnabled    *bool
+}
+
 // DVRChunkMeta describes one completed local recording chunk and its R2 sprite sheet metadata.
 type DVRChunkMeta struct {
 	ID                 string    `json:"id" firestore:"id"`
@@ -392,7 +402,15 @@ type Store interface {
 	DeleteSession(ctx context.Context, rawToken string) error
 
 	// Cabs
+	// UpsertCab creates a cab or replaces an existing one's values. It must not be used to save a
+	// loaded cab, because that can restore stale settings or an old token.
 	UpsertCab(ctx context.Context, c Cab) error
+	// UpdateCabSettings changes only the supplied settings and updated_at. It never creates a cab
+	// and returns ErrNotFound if the cab is missing.
+	UpdateCabSettings(ctx context.Context, cabID string, settings CabSettings) error
+	// SetCabTokenHash changes only the daemon token hash and updated_at. It never creates a cab
+	// and returns ErrNotFound if the cab is missing.
+	SetCabTokenHash(ctx context.Context, cabID, hash string) error
 	GetCab(ctx context.Context, cabID string) (Cab, error)
 	GetCabByTokenHash(ctx context.Context, tokenHash string) (Cab, error)
 	ListCabs(ctx context.Context) ([]Cab, error)

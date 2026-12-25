@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -329,6 +330,122 @@ func TestSQLiteArcadesUsersAndSessions(t *testing.T) {
 		if err == nil {
 			t.Fatalf("legacy table %q unexpectedly exists", legacy)
 		}
+	}
+}
+
+// seedFullCab stores a cab with every settable and heartbeat field non-zero, so clobbering shows.
+func seedFullCab(t *testing.T, st *SQLiteStore) Cab {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if err := st.UpsertCab(ctx, Cab{
+		ID:               "cab-1",
+		ArcadeSlug:       "arcade-a",
+		Name:             "Cab A1",
+		GameType:         "piu_phoenix_2",
+		OBSCaptureSource: "Capture Card",
+		AutoSaveDisabled: true,
+		TunnelEnabled:    true,
+		DaemonTokenHash:  "hash-old",
+		ActiveUntil:      now.Add(time.Minute),
+		LastSplitAt:      now,
+	}); err != nil {
+		t.Fatalf("UpsertCab: %v", err)
+	}
+	if err := st.UpdateCabHeartbeat(ctx, "cab-1", CabHeartbeat{
+		OBSConnected:    true,
+		RecordingActive: true,
+		OBSSources:      []string{"Capture Card"},
+		SeenAt:          now,
+	}); err != nil {
+		t.Fatalf("UpdateCabHeartbeat: %v", err)
+	}
+	cab, err := st.GetCab(ctx, "cab-1")
+	if err != nil {
+		t.Fatalf("GetCab: %v", err)
+	}
+	return cab
+}
+
+// assertCabChanged checks that the stored cab equals want apart from a newer updated_at.
+func assertCabChanged(t *testing.T, st *SQLiteStore, want Cab) {
+	t.Helper()
+	got, err := st.GetCab(context.Background(), want.ID)
+	if err != nil {
+		t.Fatalf("GetCab: %v", err)
+	}
+	if !got.UpdatedAt.After(want.UpdatedAt) {
+		t.Fatalf("UpdatedAt = %v, want after %v", got.UpdatedAt, want.UpdatedAt)
+	}
+	want.UpdatedAt = got.UpdatedAt
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("cab = %+v, want %+v", got, want)
+	}
+}
+
+func TestSQLiteUpdateCabSettings(t *testing.T) {
+	tests := []struct {
+		name     string
+		settings CabSettings
+		apply    func(*Cab)
+	}{
+		{"name", CabSettings{Name: new("Renamed")}, func(c *Cab) { c.Name = "Renamed" }},
+		{"game type", CabSettings{GameType: new("other_game")}, func(c *Cab) { c.GameType = "other_game" }},
+		{"capture source", CabSettings{OBSCaptureSource: new("Pad Cam")}, func(c *Cab) { c.OBSCaptureSource = "Pad Cam" }},
+		{"empty name", CabSettings{Name: new("")}, func(c *Cab) { c.Name = "" }},
+		{"empty game type", CabSettings{GameType: new("")}, func(c *Cab) { c.GameType = "" }},
+		{"empty capture source", CabSettings{OBSCaptureSource: new("")}, func(c *Cab) { c.OBSCaptureSource = "" }},
+		{"auto save disabled false", CabSettings{AutoSaveDisabled: new(false)}, func(c *Cab) { c.AutoSaveDisabled = false }},
+		{"tunnel enabled false", CabSettings{TunnelEnabled: new(false)}, func(c *Cab) { c.TunnelEnabled = false }},
+		{"nothing supplied", CabSettings{}, func(*Cab) {}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			st := openTestSQLite(t)
+			want := seedFullCab(t, st)
+			time.Sleep(5 * time.Millisecond)
+			if err := st.UpdateCabSettings(context.Background(), want.ID, tt.settings); err != nil {
+				t.Fatalf("UpdateCabSettings: %v", err)
+			}
+			tt.apply(&want)
+			assertCabChanged(t, st, want)
+		})
+	}
+}
+
+func TestSQLiteSetCabTokenHash(t *testing.T) {
+	ctx := context.Background()
+	st := openTestSQLite(t)
+	want := seedFullCab(t, st)
+	time.Sleep(5 * time.Millisecond)
+
+	if err := st.SetCabTokenHash(ctx, want.ID, "hash-new"); err != nil {
+		t.Fatalf("SetCabTokenHash: %v", err)
+	}
+	if _, err := st.GetCabByTokenHash(ctx, "hash-old"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetCabByTokenHash old = %v, want ErrNotFound", err)
+	}
+	got, err := st.GetCabByTokenHash(ctx, "hash-new")
+	if err != nil || got.ID != want.ID {
+		t.Fatalf("GetCabByTokenHash new = (%+v, %v), want %s", got, err, want.ID)
+	}
+	want.DaemonTokenHash = "hash-new"
+	assertCabChanged(t, st, want)
+}
+
+func TestSQLiteCabFieldWritesMissingCab(t *testing.T) {
+	ctx := context.Background()
+	st := openTestSQLite(t)
+
+	if err := st.UpdateCabSettings(ctx, "missing", CabSettings{Name: new("Ghost")}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("UpdateCabSettings = %v, want ErrNotFound", err)
+	}
+	if err := st.SetCabTokenHash(ctx, "missing", "hash-ghost"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("SetCabTokenHash = %v, want ErrNotFound", err)
+	}
+	cabs, err := st.ListCabs(ctx)
+	if err != nil || len(cabs) != 0 {
+		t.Fatalf("ListCabs = (%+v, %v), want none", cabs, err)
 	}
 }
 

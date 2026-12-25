@@ -38,7 +38,7 @@ interface CabDraft {
   gameType: string;
   obsCaptureSource: string;
   autoSaveDisabled: boolean;
-  tunnelEnabled: boolean;
+  tunnelEnabled?: boolean; // set only once the super-admin changes the checkbox
   dirty: boolean;
 }
 
@@ -81,7 +81,6 @@ function draftFromCab(cab: AdminCabSummary): CabDraft {
     gameType: cab.game_type || "",
     obsCaptureSource: cab.obs_capture_source || "",
     autoSaveDisabled: Boolean(cab.auto_save_disabled),
-    tunnelEnabled: Boolean(cab.tunnel_enabled),
     dirty: false,
   };
 }
@@ -485,8 +484,11 @@ export function AdminView({
         game_type: draft.gameType,
         obs_capture_source: draft.obsCaptureSource.trim(),
         auto_save_disabled: draft.autoSaveDisabled,
+        // Sent only when changed, so an out-of-date page cannot undo someone else's change.
         // The server rejects this field from anyone but a super-admin.
-        ...(superAdmin ? { tunnel_enabled: draft.tunnelEnabled } : {}),
+        ...(superAdmin && draft.tunnelEnabled !== undefined
+          ? { tunnel_enabled: draft.tunnelEnabled }
+          : {}),
       });
       if (!mountedRef.current) return;
       const merged: AdminCabSummary = {
@@ -498,10 +500,15 @@ export function AdminView({
         tunnel_enabled: Boolean(res.cab.tunnel_enabled),
       };
       setCabs((prev) => prev.map((c) => (c.id === cab.id ? merged : c)));
-      setDrafts((prev) => ({
-        ...prev,
-        [cab.id]: draftFromCab(merged),
-      }));
+      setDrafts((prev) => {
+        const current = prev[cab.id];
+        // Keep edits made while the save was in flight. The tunnel checkbox is disabled during a
+        // save, so its value has just been saved.
+        if (current?.dirty && current !== draft) {
+          return { ...prev, [cab.id]: { ...current, tunnelEnabled: undefined } };
+        }
+        return { ...prev, [cab.id]: draftFromCab(merged) };
+      });
       setSavingCabs((prev) => ({ ...prev, [cab.id]: "saved" }));
       onCabsChanged?.();
     } catch (err) {
@@ -1749,9 +1756,16 @@ export function AdminView({
                         <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-border/80 bg-surface/60 px-3 py-2.5">
                           <input
                             type="checkbox"
-                            checked={draft.tunnelEnabled}
+                            checked={draft.tunnelEnabled ?? Boolean(cab.tunnel_enabled)}
+                            disabled={saveState === "saving"}
                             onChange={(e) =>
-                              updateCabDraft(cab.id, cab, { tunnelEnabled: e.target.checked })
+                              updateCabDraft(cab.id, cab, {
+                                // Changing it back counts as unchanged, so it is not sent.
+                                tunnelEnabled:
+                                  e.target.checked === Boolean(cab.tunnel_enabled)
+                                    ? undefined
+                                    : e.target.checked,
+                              })
                             }
                             className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer rounded border-border-strong bg-elevated accent-accent"
                           />

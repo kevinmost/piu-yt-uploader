@@ -913,6 +913,48 @@ func (s *FirestoreStore) TouchCabSplit(ctx context.Context, cabID string, splitA
 	return err
 }
 
+func (s *FirestoreStore) UpdateCabSettings(ctx context.Context, cabID string, settings CabSettings) error {
+	// Doc("") yields a nil ref, which would not report as not-found.
+	if strings.TrimSpace(cabID) == "" {
+		return ErrNotFound
+	}
+	updates := []firestore.Update{{Path: "updated_at", Value: time.Now().UTC()}}
+	if settings.Name != nil {
+		updates = append(updates, firestore.Update{Path: "name", Value: *settings.Name})
+	}
+	if settings.GameType != nil {
+		updates = append(updates, firestore.Update{Path: "game_type", Value: *settings.GameType})
+	}
+	if settings.OBSCaptureSource != nil {
+		updates = append(updates, firestore.Update{Path: "obs_capture_source", Value: *settings.OBSCaptureSource})
+	}
+	if settings.AutoSaveDisabled != nil {
+		updates = append(updates, firestore.Update{Path: "auto_save_disabled", Value: *settings.AutoSaveDisabled})
+	}
+	if settings.TunnelEnabled != nil {
+		updates = append(updates, firestore.Update{Path: "tunnel_enabled", Value: *settings.TunnelEnabled})
+	}
+	_, err := s.client.Collection("cabs").Doc(cabID).Update(ctx, updates)
+	if isNotFoundErr(err) {
+		return ErrNotFound
+	}
+	return err
+}
+
+func (s *FirestoreStore) SetCabTokenHash(ctx context.Context, cabID, hash string) error {
+	if strings.TrimSpace(cabID) == "" {
+		return ErrNotFound
+	}
+	_, err := s.client.Collection("cabs").Doc(cabID).Update(ctx, []firestore.Update{
+		{Path: "daemon_token_hash", Value: hash},
+		{Path: "updated_at", Value: time.Now().UTC()},
+	})
+	if isNotFoundErr(err) {
+		return ErrNotFound
+	}
+	return err
+}
+
 func normalizeCab(c Cab, id string) Cab {
 	c.ID = id
 	if !c.LastSeenAt.IsZero() {
