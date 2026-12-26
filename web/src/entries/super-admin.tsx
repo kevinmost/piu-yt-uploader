@@ -4,6 +4,7 @@ import { type FormEvent, StrictMode, useCallback, useEffect, useMemo, useState }
 import { createRoot } from "react-dom/client";
 
 import { BrandHeader } from "../components/BrandHeader";
+import { useConfirmDialog } from "../components/ConfirmDialog";
 import {
   AUTH_ERROR_MESSAGES,
   ArcadeCard,
@@ -84,6 +85,7 @@ function InviteCodeList({
 
 function SuperAdminApp() {
   const cfg = useMemo(() => parseHubPageConfig(), []);
+  const { confirm, dialog: confirmDialog } = useConfirmDialog();
 
   const [loading, setLoading] = useState(true);
   const [me, setMe] = useState<PlatformMeResponse | null>(null);
@@ -258,7 +260,12 @@ function SuperAdminApp() {
 
   async function handleRemoveSuperAdmin(targetSub: string) {
     const label = targetSub === me?.user?.sub ? "yourself" : targetSub;
-    if (!window.confirm(`Remove Hub Super-Admin access from ${label}?`)) {
+    const confirmed = await confirm({
+      title: "Remove Super-Admin access?",
+      message: `Remove Hub Super-Admin access from ${label}?`,
+      confirmLabel: "Remove Super-Admin",
+    });
+    if (!confirmed) {
       return;
     }
     setError("");
@@ -280,11 +287,13 @@ function SuperAdminApp() {
   }
 
   async function handleDeleteArcade(arcade: PlatformArcadeSummary) {
-    if (
-      !window.confirm(
-        `Permanently delete arcade "${arcade.name || arcade.slug}" (${arcade.slug})? Its configuration will be removed and players will no longer be able to open /a/${arcade.slug}.`,
-      )
-    ) {
+    const displayName = arcade.name || arcade.slug;
+    const confirmed = await confirm({
+      title: `Delete arcade "${displayName}"?`,
+      message: `Permanently delete arcade "${displayName}" (${arcade.slug})? Its configuration will be removed and players will no longer be able to open /a/${arcade.slug}.`,
+      confirmLabel: "Delete Arcade",
+    });
+    if (!confirmed) {
       return;
     }
     setError("");
@@ -813,6 +822,8 @@ function SuperAdminApp() {
           Terms of Service
         </a>
       </footer>
+
+      {confirmDialog}
     </main>
   );
 }
