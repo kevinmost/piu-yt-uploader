@@ -21,6 +21,7 @@ import type {
   InviteCodeItem,
   TestDetectionResult,
 } from "../types";
+import { useConfirmDialog } from "./ConfirmDialog";
 
 export interface AdminViewProps {
   api: ArcadeAPI;
@@ -222,6 +223,7 @@ export function AdminView({
   const [deletingCabs, setDeletingCabs] = useState<Record<string, boolean>>({});
   const [busyMembers, setBusyMembers] = useState<Record<string, boolean>>({});
 
+  const { confirm, dialog: confirmDialog } = useConfirmDialog();
   const mountedRef = useRef(true);
   const tokenCardRef = useRef<HTMLDivElement | null>(null);
 
@@ -716,11 +718,12 @@ export function AdminView({
   };
 
   const handleRemoveArcadeAdmin = async (admin: ArcadeAdminUser) => {
-    if (
-      !window.confirm(
-        `Remove ${admin.display_name} as an Arcade Admin? They will lose admin access to all cabs in this arcade.`,
-      )
-    ) {
+    const confirmed = await confirm({
+      title: "Remove Arcade Admin?",
+      message: `Remove ${admin.display_name} as an Arcade Admin? They will lose admin access to all cabs in this arcade.`,
+      confirmLabel: "Remove Admin",
+    });
+    if (!confirmed) {
       return;
     }
     onAlert("");
@@ -779,11 +782,13 @@ export function AdminView({
   };
 
   const handleRotateToken = async (cab: AdminCabSummary) => {
-    if (
-      !window.confirm(
-        `Rotate daemon token for ${cab.id}? The existing cab PC will disconnect until updated.`,
-      )
-    ) {
+    const confirmed = await confirm({
+      title: "Rotate daemon token?",
+      message: `Rotate daemon token for ${cab.id}? The existing cab PC will disconnect until updated.`,
+      confirmLabel: "Rotate Token",
+      tone: "warn",
+    });
+    if (!confirmed) {
       return;
     }
     onAlert("");
@@ -804,11 +809,12 @@ export function AdminView({
 
   const handleDeleteCab = async (cab: AdminCabSummary) => {
     const displayName = cab.name || cab.id;
-    if (
-      !window.confirm(
-        `Permanently delete cab "${displayName}" (${cab.id})? Its timeline, memberships, and daemon token will stop working.`,
-      )
-    ) {
+    const confirmed = await confirm({
+      title: `Delete cab "${displayName}"?`,
+      message: `Permanently delete cab "${displayName}" (${cab.id})? Its timeline, memberships, and daemon token will stop working.`,
+      confirmLabel: "Delete Cab",
+    });
+    if (!confirmed) {
       return;
     }
     onAlert("");
@@ -841,11 +847,12 @@ export function AdminView({
 
   const handleDeleteArcade = async () => {
     const displayName = arcade?.name || slug;
-    if (
-      !window.confirm(
-        `Permanently delete arcade "${displayName}" (${slug}) and all of its cabs? Players will no longer be able to open /a/${slug}.`,
-      )
-    ) {
+    const confirmed = await confirm({
+      title: `Delete arcade "${displayName}"?`,
+      message: `Permanently delete arcade "${displayName}" (${slug}) and all of its cabs? Players will no longer be able to open /a/${slug}.`,
+      confirmLabel: "Delete Arcade",
+    });
+    if (!confirmed) {
       return;
     }
     onAlert("");
@@ -2290,6 +2297,8 @@ export function AdminView({
           </div>
         </section>
       ) : null}
+
+      {confirmDialog}
     </div>
   );
 }

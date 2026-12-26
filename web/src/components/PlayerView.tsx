@@ -19,6 +19,7 @@ import type {
   JobItem,
 } from "../types";
 import { ClipPlayer } from "./ClipPlayer";
+import { useConfirmDialog } from "./ConfirmDialog";
 import { DvrTimeline, type SplitBannerStatus } from "./DvrTimeline";
 
 export interface PlayerViewProps {
@@ -193,6 +194,7 @@ export function PlayerView({
   onRefreshMe,
   onAlert,
 }: PlayerViewProps) {
+  const { confirm, dialog: confirmDialog } = useConfirmDialog();
   const [savingAutoSave, setSavingAutoSave] = useState(false);
   const [selectedCabID, setSelectedCabID] = useState<string>(() => {
     const saved = readStoredCabID(slug);
@@ -626,7 +628,12 @@ export function PlayerView({
 
   const handleDeleteClip = async (clip: ClipItem) => {
     const title = clip.title || "this clip";
-    if (!window.confirm(`Delete "${title}"? The extracted MP4 will be removed immediately.`)) {
+    const confirmed = await confirm({
+      title: "Delete clip?",
+      message: `Delete "${title}"? The extracted MP4 will be removed immediately.`,
+      confirmLabel: "Delete Clip",
+    });
+    if (!confirmed) {
       return;
     }
     onAlert("");
@@ -1385,6 +1392,8 @@ export function PlayerView({
           </section>
         );
       })() : null}
+
+      {confirmDialog}
     </div>
   );
 }
