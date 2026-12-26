@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 
 export interface ConfirmDialogOptions {
   title: string;
@@ -34,6 +35,17 @@ export function ConfirmDialog({ options, onResult }: ConfirmDialogProps) {
       dialog.close("");
     }
   }, [options]);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    return () => {
+      // If the owner stops rendering the dialog while it is open (e.g. an early-return branch), cancel the pending
+      // confirm so it neither hangs nor reopens later with stale options. A removed dialog keeps its `open` attribute.
+      if (dialog?.open) {
+        onResult(false);
+      }
+    };
+  }, [onResult]);
 
   const handleClose = () => {
     const dialog = dialogRef.current;
@@ -122,6 +134,8 @@ export function useConfirmDialog() {
 
   return {
     confirm,
-    dialog: <ConfirmDialog options={options} onResult={handleResult} />,
+    // Portal to <body> so the hidden <dialog> never becomes the last child of a `space-y-*` container, which would
+    // give the real last child an unwanted bottom margin.
+    dialog: createPortal(<ConfirmDialog options={options} onResult={handleResult} />, document.body),
   };
 }
